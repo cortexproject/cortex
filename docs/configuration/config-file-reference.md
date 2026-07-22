@@ -4742,9 +4742,10 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # CLI flag: -ingester.max-global-metadata-per-metric
 [max_global_metadata_per_metric: <int> | default = 0]
 
-# [Experimental] Configures the ingester TSDB window for out-of-order samples.
-# Use this to tolerate late samples that are older than the TSDB head minimum
-# time. Disabled (0s) by default.
+# [Experimental] Configures the allowed time window for ingestion of
+# out-of-order samples. When set, ingesters accept out-of-order and late samples
+# up to this far behind the newest sample in the tenant's TSDB head. Disabled
+# (0s) by default.
 # CLI flag: -ingester.out-of-order-time-window
 [out_of_order_time_window: <duration> | default = 0s]
 

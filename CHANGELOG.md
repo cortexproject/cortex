@@ -74,6 +74,7 @@
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
 * [BUGFIX] Ruler: Allow updating an existing rule group through the ruler API when the tenant is at or over `ruler_max_rule_groups_per_tenant`. The update was counted as an additional rule group and rejected with a `400`. #8047
+* [BUGFIX] HATracker: Do not report a sample rejected by the HA tracker from a non-elected replica as a failed KV store CAS operation. It was marking the `CAS` span as failed and increasing `memberlist_client_cas_failure_total`, although the sample was being deduplicated as expected. #7913
 
 ## 1.22.0 2026-11-19
 

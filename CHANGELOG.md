@@ -72,7 +72,7 @@
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
-* [BUGFIX] HATracker: Do not report a sample rejected by the HA tracker from a non-elected replica as a failed KV store CAS operation. It was marking the `CAS` span as failed and increasing `memberlist_client_cas_failure_total`, although the sample was being deduplicated as expected. #7913
+* [BUGFIX] HATracker: Do not report a sample rejected by the HA tracker from a non-elected replica as a failed KV store CAS operation. It was marking the `CAS` span as failed and increasing `memberlist_client_cas_failure_total`, although the sample was being deduplicated as expected. #7914
 
 ## 1.22.0 2026-11-19
 

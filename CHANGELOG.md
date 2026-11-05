@@ -57,7 +57,7 @@
 * [BUGFIX] Alertmanager: Fix `/api/v2/alerts` and `/api/v2/alerts/groups` reporting all alerts as `unprocessed` since the upgrade to Alertmanager v0.33.0. #7988
 * [BUGFIX] Querier: Return `400 bad_data` instead of `500 server_error` for an instant query with an invalid `time` parameter. #7980
 * [BUGFIX] Ingester: Fix `cortex_ingester_active_series`, `cortex_ingester_active_native_histogram_series`, `cortex_ingester_head_metric_names`, `cortex_ingester_active_queried_series`, `cortex_ingester_queried_head_series`, `cortex_ingester_active_series_per_tracker` and the per-labelset usage and limit gauges being exported forever for a tenant whose TSDB was closed. A periodic update running while the TSDB was being closed re-created them after they were deleted. #8000
-* [BUGFIX] HATracker: Do not report a sample rejected by the HA tracker from a non-elected replica as a failed KV store CAS operation. It was marking the `CAS` span as failed and increasing `memberlist_client_cas_failure_total`, although the sample was being deduplicated as expected. #7913
+* [BUGFIX] HATracker: Do not report a sample rejected by the HA tracker from a non-elected replica as a failed KV store CAS operation. It was marking the `CAS` span as failed and increasing `memberlist_client_cas_failure_total`, although the sample was being deduplicated as expected. #7914
 
 ## 1.22.0 2026-11-19
 

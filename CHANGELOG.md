@@ -43,6 +43,7 @@
 * [BUGFIX] Ring: Fix `DoBatch` counting a key more than once when more replicas than the quorum succeed, which in rare cases could hide a write error from a key that did not reach quorum. A distributor push now always waits until every series reaches quorum, so it returns the error of a series that misses quorum, and takes as long as its slowest series to reach quorum. #7975
 * [BUGFIX] Compactor: Stop downloading the parquet files and the `parquet-converter-mark.json` and `parquet-no-convert-mark.json` markers written by the parquet converter under a block's prefix. Compaction never reads them, so they only used local disk and bandwidth until the compaction job ended. #7972
 * [BUGFIX] Ring: Fix shuffle-sharding subrings treating instances with a stale heartbeat as healthy when using the DynamoDB KV store. #7976
+* [BUGFIX] Query Frontend: Apply the tenant's `default_priority` to metadata queries. `/api/v1/labels`, `/api/v1/series` and `/api/v1/label/<name>/values` were left with no priority assigned when none of the configured query attributes matched, so the frontend's own queue ordered them at a hardcoded 0 instead of the configured default, the `priority` label of `cortex_query_frontend_queue_length` reported 0 for them, and the query stats log omitted the field. A metadata query that does match an attribute now takes the first matching priority rather than the last. #7942
 
 ## 1.22.0 2026-11-19
 

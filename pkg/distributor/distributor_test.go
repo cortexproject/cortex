@@ -1394,8 +1394,8 @@ func TestDistributor_Push_ShouldFailWhenASeriesIsRejectedByAllItsIngesters(t *te
 	const userID = "user"
 	replicated := labels.FromStrings(model.MetricNameLabel, "replicated")
 	rejected := labels.FromStrings(model.MetricNameLabel, "rejected")
-	replicatedToken := shardByAllLabels(userID, cortexpb.FromLabelsToLabelAdapters(replicated))
-	rejectedToken := shardByAllLabels(userID, cortexpb.FromLabelsToLabelAdapters(rejected))
+	replicatedToken := client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(replicated))
+	rejectedToken := client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(rejected))
 	require.NotEqual(t, replicatedToken, rejectedToken)
 	require.Less(t, max(replicatedToken, rejectedToken), uint32(math.MaxUint32-3))
 
@@ -1499,7 +1499,7 @@ func TestDistributor_Push_PartialRejectionFailsEverySeriesInTheRPC(t *testing.T)
 	}
 	hashed := make([]hashedSeries, 0, len(series))
 	for _, lbls := range series {
-		hashed = append(hashed, hashedSeries{lbls, shardByAllLabels(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
+		hashed = append(hashed, hashedSeries{lbls, client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
 	}
 	slices.SortFunc(hashed, func(a, b hashedSeries) int { return cmp.Compare(a.token, b.token) })
 	q := []uint32{hashed[0].token, hashed[1].token, hashed[2].token}
@@ -1557,7 +1557,7 @@ func TestDistributor_Push_RejectionsOnTwoIngestersFailASeriesStoredOnAll(t *test
 		hashed = hashed[:0]
 		for i := range 6 {
 			lbls := labels.FromStrings(model.MetricNameLabel, fmt.Sprintf("series_%d_total", base*6+i))
-			hashed = append(hashed, hashedSeries{lbls, shardByAllLabels(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
+			hashed = append(hashed, hashedSeries{lbls, client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
 		}
 		slices.SortFunc(hashed, func(a, b hashedSeries) int { return cmp.Compare(a.token, b.token) })
 		spread := hashed[5].token < uint32(math.MaxUint32-2)
@@ -4112,7 +4112,7 @@ func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opt
 			partialErr = httpgrpc.Errorf(http.StatusBadRequest, "per-metric series limit exceeded")
 			continue
 		}
-		hash := shardByAllLabels(orgid, series.Labels)
+		hash := client.ShardByAllLabelAdapters(orgid, series.Labels)
 		existing, ok := i.timeseries[hash]
 		if !ok {
 			// Make a copy because the request Timeseries are reused
@@ -4131,7 +4131,7 @@ func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opt
 	}
 
 	for _, m := range req.Metadata {
-		hash := shardByMetricName(orgid, m.MetricFamilyName)
+		hash := client.ShardByMetricName(orgid, m.MetricFamilyName)
 		set, ok := i.metadata[hash]
 		if !ok {
 			set = map[cortexpb.MetricMetadata]struct{}{}
@@ -4615,13 +4615,13 @@ func TestRemoveReplicaLabel(t *testing.T) {
 // This is not great, but we deal with unsorted labels when validating labels.
 func TestShardByAllLabelsReturnsWrongResultsForUnsortedLabels(t *testing.T) {
 	t.Parallel()
-	val1 := shardByAllLabels("test", []cortexpb.LabelAdapter{
+	val1 := client.ShardByAllLabelAdapters("test", []cortexpb.LabelAdapter{
 		{Name: "__name__", Value: "foo"},
 		{Name: "bar", Value: "baz"},
 		{Name: "sample", Value: "1"},
 	})
 
-	val2 := shardByAllLabels("test", []cortexpb.LabelAdapter{
+	val2 := client.ShardByAllLabelAdapters("test", []cortexpb.LabelAdapter{
 		{Name: "__name__", Value: "foo"},
 		{Name: "sample", Value: "1"},
 		{Name: "bar", Value: "baz"},
@@ -5286,4 +5286,40 @@ func TestDistributor_ReceivedHistogramBucketsMetric(t *testing.T) {
 	require.Equal(t, uint64(1), m.GetHistogram().GetSampleCount())
 	// GenerateTestHistogram(0): 4 positive + 4 negative + 1 zero = 9 buckets
 	require.Equal(t, float64(9), m.GetHistogram().GetSampleSum())
+}
+
+// The token the distributor routes a series with must be the one the ingester
+// computes from the labels it receives, after sorting and dropping labels.
+func TestSeriesTokenMatchesIngesterToken(t *testing.T) {
+	t.Parallel()
+	const userID = "user"
+	var limits validation.Limits
+	flagext.DefaultValues(&limits)
+	limits.DropLabels = []string{"dropped"}
+	ds, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     2,
+		happyIngesters:   2,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           &limits,
+	})
+	req := &cortexpb.WriteRequest{Timeseries: []cortexpb.PreallocTimeseries{
+		{TimeSeries: &cortexpb.TimeSeries{
+			Labels: []cortexpb.LabelAdapter{
+				{Name: "zone", Value: "z"},
+				{Name: "__name__", Value: "foo"},
+				{Name: "empty", Value: ""},
+				{Name: "dropped", Value: "x"},
+				{Name: "bar", Value: "baz"},
+			},
+			Samples: []cortexpb.Sample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		}},
+	}}
+	ctx := user.InjectOrgID(context.Background(), userID)
+	keys, _, series, _, _, _, _, _, _, err := ds[0].prepareSeriesKeys(ctx, req, userID, &limits, false)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	received := cortexpb.FromLabelAdaptersToLabels(series[0].Labels)
+	assert.Equal(t, labels.FromStrings("__name__", "foo", "bar", "baz", "zone", "z"), received)
+	assert.Equal(t, keys[0], client.ShardByAllLabels(userID, received))
 }

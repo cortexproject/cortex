@@ -44,6 +44,7 @@
 * [BUGFIX] Compactor: Stop downloading the parquet files and the `parquet-converter-mark.json` and `parquet-no-convert-mark.json` markers written by the parquet converter under a block's prefix. Compaction never reads them, so they only used local disk and bandwidth until the compaction job ended. #7972
 * [BUGFIX] Ring: Fix shuffle-sharding subrings treating instances with a stale heartbeat as healthy when using the DynamoDB KV store. #7976
 * [BUGFIX] Ingester Client: Fix a gRPC connection leak when `-distributor.use-stream-push` is enabled and the push streams to an ingester cannot be opened. #7969
+* [BUGFIX] Alertmanager: Fix `/api/v2/alerts` and `/api/v2/alerts/groups` reporting all alerts as `unprocessed` since the upgrade to Alertmanager v0.33.0. #7970
 
 ## 1.22.0 2026-11-19
 

@@ -43,6 +43,7 @@
 * [BUGFIX] Ring: Fix `DoBatch` counting a key more than once when more replicas than the quorum succeed, which in rare cases could hide a write error from a key that did not reach quorum. A distributor push now always waits until every series reaches quorum, so it returns the error of a series that misses quorum, and takes as long as its slowest series to reach quorum. #7975
 * [BUGFIX] Compactor: Stop downloading the parquet files and the `parquet-converter-mark.json` and `parquet-no-convert-mark.json` markers written by the parquet converter under a block's prefix. Compaction never reads them, so they only used local disk and bandwidth until the compaction job ended. #7972
 * [BUGFIX] Ring: Fix shuffle-sharding subrings treating instances with a stale heartbeat as healthy when using the DynamoDB KV store. #7976
+* [BUGFIX] Ingester Client: Fix a gRPC connection leak when `-distributor.use-stream-push` is enabled. A client whose push streams could not be opened was discarded without closing its connection or cancelling its stream context, and because the client pool only records a client once the factory has succeeded, nothing could close it afterwards. Each failure left a connection reconnecting to the ingester address for the lifetime of the process, and the failures cluster while an address is still in the ring but already unreachable. The error the stream workers report is also no longer written to a plain variable from all of them concurrently. #7969
 
 ## 1.22.0 2026-11-19
 

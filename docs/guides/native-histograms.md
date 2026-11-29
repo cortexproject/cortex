@@ -21,7 +21,6 @@ And via yaml:
 limits:
   enable_native_histograms: <bool>
 ```
-<!-- TODO: Update this guide when v1.23.0 is released: native histogram ingestion is enabled by default, document how to disable it and the recommended limits. -->
 It is enabled by default since v1.23.0 and disabled by default in earlier versions. Set it to `false` to discard native histogram samples.
 
 When a `write request` contains both `samples` and `native histogram`, the ingestion behavior is as follows:

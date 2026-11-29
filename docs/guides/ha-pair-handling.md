@@ -45,10 +45,14 @@ global:
 
 Both should `remote_write` to the same Cortex distributor endpoint.
 
-**Important:** Prometheus does **not** expand environment variables inside `external_labels`. A value like `$POD_NAME` or `${POD_NAME}` is taken literally unless your deployment injects the concrete value when rendering the config (for example via a Kubernetes Downward API + config template, or a config reloader). Setting `__replica__: $POD_NAME` in a static file will **not** give each pod a unique replica id.
+**Note on environment variable expansion:**
+In Prometheus 3.0+, Prometheus automatically expands `$VAR` / `${VAR}` expressions inside `external_labels` using the Prometheus process environment. On Prometheus 2.x, the same behavior is available via the `--enable-feature=expand-external-labels` flag. This allows referencing container environment variables directly (for example, `__replica__: $POD_NAME` when `POD_NAME` is exposed via the Kubernetes Downward API).
+
+On older Prometheus versions without this feature enabled, environment variables are not expanded and values are taken literally. In those setups, inject the concrete replica label when rendering the configuration (for example via Helm/templated ConfigMaps or a config reloader) or hardcode distinct values per replica.
 
 Practical ways to set a unique replica label:
 
+* Expand container environment variables: `__replica__: $POD_NAME` (built-in in Prometheus 3.0+; requires `--enable-feature=expand-external-labels` on 2.x).
 * Hard-code a distinct value per Prometheus instance (`replica-a` / `replica-b`).
 * Template the config so the pod name or StatefulSet ordinal is written into `external_labels`.
 * Prefer attaching `__replica__` only on the remote_write path with `write_relabel_configs` (see [Remote Write replica label](#remote-write-replica-label) below). That avoids putting the replica label on local alerts and on `remote_read` queries.
@@ -138,11 +142,11 @@ Mitigations:
 After enabling the tracker on distributors:
 
 1. Open the distributor HA status page: [`GET /distributor/ha_tracker`](../api/_index.md#ha-tracker-status) (also served at `/ha-tracker`). You should see one elected replica per user/cluster pair.
-2. Scrape distributor metrics (names may be prefixed depending on your registry configuration, commonly with `cortex_`):
-   * `ha_tracker_elected_replica_changes_total` — increases when leadership fails over.
-   * `ha_tracker_elected_replica_timestamp_seconds` — last update time for the elected replica.
-   * `ha_tracker_user_replica_group_count` — number of HA clusters tracked per tenant.
-   * `ha_tracker_kv_store_cas_total` — KV compare-and-swap traffic for elections.
+2. Scrape distributor metrics (the distributor registers HA tracker metrics with the `cortex_` prefix):
+   * `cortex_ha_tracker_elected_replica_changes_total` — increases when leadership fails over.
+   * `cortex_ha_tracker_elected_replica_timestamp_seconds` — last update time for the elected replica.
+   * `cortex_ha_tracker_user_replica_group_count` — number of HA clusters tracked per tenant.
+   * `cortex_ha_tracker_kv_store_cas_total` — KV compare-and-swap traffic for elections.
 3. From a test query in Grafana/Cortex, confirm series do **not** include the replica label and that values are not roughly 2× what a single Prometheus would produce.
 
 If every sample is rejected or nothing is elected, check that both HA labels are present on written samples, the KV backend is shared by all distributors, and `accept_ha_samples` / `enable_ha_tracker` are enabled (see [Server Side](#server-side)).

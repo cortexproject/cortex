@@ -249,7 +249,7 @@ func (u *ThanosBucketStores) SyncBlocks(ctx context.Context) error {
 	})
 }
 
-// Stop implements BucketStores. ThanosBucketStores has no background services to stop.
+// Stop implements BucketStores.
 func (u *ThanosBucketStores) Stop() error {
 	u.concurrentDataBytesTracker.Stop()
 	return nil

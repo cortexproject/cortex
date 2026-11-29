@@ -88,6 +88,10 @@ http_requests_total`,
 			name:       "binary expression scaling the order of sort_desc",
 			expression: `sort_desc(sum by (pod) (http_requests_total)) * -1`,
 		},
+		{
+			name:       "negated sort",
+			expression: `-sort(sum by (pod) (http_requests_total))`,
+		},
 	}
 
 	shardableByLabels := []queries{

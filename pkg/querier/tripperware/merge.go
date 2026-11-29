@@ -353,27 +353,53 @@ func sortPlanForQuery(q string) (sortPlan, error) {
 	return sortByLabels, nil
 }
 
-// hasUnmergeableSortOrder returns true if q is a binary expression with a sort or sort_desc
-// operand whose order can't be restored when merging sharded results. Prometheus keeps the
-// order of the sorted operand, which only matches the value order of the result when the
-// operation preserves it, as when adding a scalar, subtracting one from the sorted vector or
-// filtering by one.
+// hasUnmergeableSortOrder returns true if q is a sort or sort_desc call, or a binary expression
+// with one as an operand, whose order can't be restored when merging sharded results. Prometheus
+// keeps the order of the sorted operand, which only matches the value order of the result when
+// the operation preserves it, as when adding a scalar, subtracting one from the sorted vector or
+// filtering by one. Negating a sorted vector reverses the value order.
 func hasUnmergeableSortOrder(q string) bool {
 	expr, err := cortexparser.ParseExpr(q)
 	if err != nil {
 		return false
 	}
-	bin, ok := expr.(*promqlparser.BinaryExpr)
-	if !ok {
-		return false
+	// unwrap strips parentheses and unary operators, returning whether the value is negated.
+	unwrap := func(expr promqlparser.Expr) (promqlparser.Expr, bool) {
+		negated := false
+		for {
+			switch n := expr.(type) {
+			case *promqlparser.ParenExpr:
+				expr = n.Expr
+			case *promqlparser.UnaryExpr:
+				if n.Op == promqlparser.SUB {
+					negated = !negated
+				}
+				expr = n.Expr
+			default:
+				return expr, negated
+			}
+		}
 	}
 	isSort := func(expr promqlparser.Expr) bool {
 		n, ok := expr.(*promqlparser.Call)
 		return ok && n.Func != nil && (n.Func.Name == "sort" || n.Func.Name == "sort_desc")
 	}
-	lhsSort, rhsSort := isSort(bin.LHS), isSort(bin.RHS)
+	expr, negated := unwrap(expr)
+	if isSort(expr) {
+		return negated
+	}
+	bin, ok := expr.(*promqlparser.BinaryExpr)
+	if !ok {
+		return false
+	}
+	lhs, lhsNegated := unwrap(bin.LHS)
+	rhs, rhsNegated := unwrap(bin.RHS)
+	lhsSort, rhsSort := isSort(lhs), isSort(rhs)
 	if !lhsSort && !rhsSort {
 		return false
+	}
+	if negated || (lhsSort && lhsNegated) || (rhsSort && rhsNegated) {
+		return true
 	}
 	if bin.Op.IsComparisonOperator() && !bin.ReturnBool {
 		// Filtering by a scalar keeps the values and their order.

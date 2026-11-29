@@ -698,6 +698,16 @@ func Test_hasUnmergeableSortOrder(t *testing.T) {
 		"sort(sum by (job) (up)) > bool 0.5":               true,
 		"sort(sum by (job) (up)) + sum by (job) (up)":      true,
 		"sum by (job) (up) - sort_desc(sum by (job) (up))": true,
+		"(sort(sum by (job) (up)))":                        false,
+		"(sort(sum by (job) (up))) + 1":                    false,
+		"--sort(sum by (job) (up))":                        false,
+		"-sort(sum by (job) (up))":                         true,
+		"-sort_desc(sum by (job) (up))":                    true,
+		"-(sort(sum by (job) (up)))":                       true,
+		"(sort(sum by (job) (up))) * -1":                   true,
+		"(0 - sort(sum by (job) (up)))":                    true,
+		"-(sort(sum by (job) (up)) + 1)":                   true,
+		"1 + -sort(sum by (job) (up))":                     true,
 	} {
 		t.Run(query, func(t *testing.T) {
 			assert.Equal(t, expected, hasUnmergeableSortOrder(query))

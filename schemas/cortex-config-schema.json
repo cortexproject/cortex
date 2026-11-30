@@ -3488,13 +3488,6 @@
               "type": "array",
               "x-cli-flag": "blocks-storage.tsdb.block-ranges-period"
             },
-            "close_idle_tsdb_timeout": {
-              "default": "0s",
-              "description": "If TSDB has not received any data for this duration, and all blocks from TSDB have been shipped, TSDB is closed and deleted from local disk. If set to positive value, this value must be greater than -limits.query-ingesters-within flag to make sure that TSDB is not closed prematurely, which could cause partial query results. 0 or negative value disables closing of idle TSDB.",
-              "type": "string",
-              "x-cli-flag": "blocks-storage.tsdb.close-idle-tsdb-timeout",
-              "x-format": "duration"
-            },
             "dir": {
               "default": "tsdb",
               "description": "Local directory to store TSDBs in the ingesters.",
@@ -3537,7 +3530,7 @@
                   "type": "object"
                 },
                 "head": {
-                  "description": "If enabled, ingesters will cache expanded postings for the head block. Only queries with with an equal matcher for metric __name__ are cached.",
+                  "description": "If enabled, ingesters will cache expanded postings for the head block. Only queries with an equal matcher for metric __name__ are cached.",
                   "properties": {
                     "enabled": {
                       "default": false,
@@ -5578,6 +5571,12 @@
           "type": "boolean",
           "x-cli-flag": "ingester.upload-compacted-blocks-enabled"
         },
+        "use_ring_ownership_for_limits": {
+          "default": false,
+          "description": "Experimental: Convert global series and metadata limits to local ones using the share of each tenant's hash space this ingester owns within its zone, instead of assuming every ingester owns an equal share. Requires zone-aware replication. While the number of zones in the ring differs from the replication factor, the equal-share conversion is used. Applies only to the limits that are divided across ingesters.",
+          "type": "boolean",
+          "x-cli-flag": "ingester.use-ring-ownership-for-limits"
+        },
         "user_tsdb_configs_update_period": {
           "default": "15s",
           "description": "Period with which to update the per-user tsdb config.",
@@ -5682,6 +5681,13 @@
           "description": "True to block private and local addresses in Alertmanager receiver integrations. It blocks private addresses defined by  RFC 1918 (IPv4 addresses) and RFC 4193 (IPv6 addresses), as well as loopback, local unicast and local multicast addresses.",
           "type": "boolean",
           "x-cli-flag": "alertmanager.receivers-firewall-block-private-addresses"
+        },
+        "close_idle_tsdb_timeout": {
+          "default": "0s",
+          "description": "If TSDB has not received any data for this duration, and all blocks from TSDB have been shipped, TSDB is closed and deleted from local disk. This is a per-tenant limit that can be overridden in the runtime configuration. When positive, it must be greater than or equal to -limits.query-ingesters-within and -limits.query-store-after, so that a TSDB is not closed while queriers still read its data only from ingesters. 0 to disable.",
+          "type": "string",
+          "x-cli-flag": "limits.close-idle-tsdb-timeout",
+          "x-format": "duration"
         },
         "compactor_blocks_retention_period": {
           "default": "0s",
@@ -6106,7 +6112,7 @@
         },
         "query_ingesters_within": {
           "default": "0s",
-          "description": "Maximum lookback duration for querying data from ingesters. Queries for data older than this will only query the long-term storage. This is a per-tenant limit that can be overridden in the runtime configuration. Must be less than -blocks-storage.tsdb.close-idle-tsdb-timeout when both are positive.",
+          "description": "Maximum lookback duration for querying data from ingesters. Queries for data older than this will only query the long-term storage. This is a per-tenant limit that can be overridden in the runtime configuration. Must be less than or equal to -limits.close-idle-tsdb-timeout when both are positive.",
           "type": "string",
           "x-cli-flag": "limits.query-ingesters-within",
           "x-format": "duration"

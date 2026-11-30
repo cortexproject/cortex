@@ -208,6 +208,10 @@ type Ring struct {
 	// If set to nil, no caching is done (used by tests, and subrings).
 	shuffledSubringCache map[subringCacheKey]*cachedSubring
 
+	// Cached result of ZonalOwnership. Nil when not computed, or after a change
+	// of tokens or of which instances are READONLY. Guarded by mtx.
+	zonalOwnership map[string]float64
+
 	memberOwnershipGaugeVec      *prometheus.GaugeVec
 	memberZonalOwnershipGaugeVec *prometheus.GaugeVec
 	numMembersGaugeVec           *prometheus.GaugeVec
@@ -373,6 +377,10 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 		// when watching the ring for updates).
 		r.mtx.Lock()
 		r.ringDesc = ringDesc
+		if rc == EqualButReadOnly {
+			// An instance became or stopped being READONLY.
+			r.invalidateZonalOwnership()
+		}
 		if rc == EqualButReadOnly && r.shuffledSubringCache != nil {
 			// Invalidate all cached subrings.
 			r.shuffledSubringCache = make(map[subringCacheKey]*cachedSubring)
@@ -392,6 +400,7 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	r.ringDesc = ringDesc
+	r.invalidateZonalOwnership()
 	r.ringTokens = ringTokens
 	r.ringTokensByZone = ringTokensByZone
 	r.ringInstanceByToken = ringInstanceByToken

@@ -10192,6 +10192,12 @@
           "x-cli-flag": "resource-monitor.cpu-rate-interval",
           "x-format": "duration"
         },
+        "heap_limit": {
+          "default": "gomemlimit",
+          "description": "The memory limit that heap utilization is divided by. Supported values are gomemlimit (the Go soft memory limit, GOMEMLIMIT) and container (the container memory limit read from cgroups). With container, heap utilization thresholds are a fraction of the container memory limit, independent of GOMEMLIMIT. If the container memory limit cannot be read, a warning is logged and heap-based rejection and eviction are disabled.",
+          "type": "string",
+          "x-cli-flag": "resource-monitor.heap-limit"
+        },
         "interval": {
           "default": "100ms",
           "description": "Update interval of resource monitor. Must be greater than 0.",

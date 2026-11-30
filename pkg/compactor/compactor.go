@@ -674,8 +674,8 @@ func (c *Compactor) starting(ctx context.Context) (err error) {
 		level.Info(c.logger).Log("msg", "compactor started", "duration", time.Since(begin), "duration_ms", time.Since(begin).Milliseconds())
 	}()
 
-	// The TSDB compactor and the GCS token source keep the context they are
-	// built with, so both are built with the compaction context.
+	// The TSDB compactor, the GCS token source and the ring lifecycler keep the
+	// context they are started with, so all three use the compaction context.
 	c.compactionCtx, c.cancelCompaction = compactionContext(ctx, c.compactorCfg.CompactionDrainTimeout)
 	defer func() {
 		if err != nil {
@@ -745,7 +745,7 @@ func (c *Compactor) starting(ctx context.Context) (err error) {
 			c.ringSubservicesWatcher = services.NewFailureWatcher()
 			c.ringSubservicesWatcher.WatchManager(c.ringSubservices)
 
-			err = services.StartManagerAndAwaitHealthy(ctx, c.ringSubservices)
+			err = services.StartManagerAndAwaitHealthy(c.compactionCtx, c.ringSubservices)
 		}
 
 		if err != nil {
@@ -1052,6 +1052,12 @@ func (c *Compactor) compactUserWithRetries(ctx, shutdownCtx context.Context, use
 			return lastErr
 		}
 		c.compactorMetrics.compactionErrorsCount.WithLabelValues(userID, retriableError).Inc()
+
+		// Break rather than return, so lastErr is handled as when retries run
+		// out: a completed or visited partition is not counted as a failure.
+		if shutdownCtx.Err() != nil {
+			break
+		}
 
 		retries.Wait()
 	}

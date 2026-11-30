@@ -2328,6 +2328,124 @@ func TestCompactor_ShouldNotCancelTheMergeOnShutdownWhenDrainTimeoutIsSet(t *tes
 	))
 }
 
+func TestCompactor_ShouldStayInTheRingWhileDraining(t *testing.T) {
+	bucketClient := objstore.WithNoopInstr(objstore.NewInMemBucket())
+	id := ulid.MustNew(ulid.Now(), rand.Reader)
+	require.NoError(t, bucketClient.Upload(context.Background(), "user-1/"+id.String()+"/meta.json", strings.NewReader(mockBlockMetaJSON(id.String()))))
+
+	b1 := createTSDBBlock(t, bucketClient, "user-1", 10, 20, map[string]string{"__name__": "Teste"})
+	b2 := createTSDBBlock(t, bucketClient, "user-1", 20, 30, map[string]string{"__name__": "Teste"})
+
+	ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	cfg := prepareConfig()
+	cfg.CompactionDrainTimeout = time.Minute
+	cfg.ShardingEnabled = true
+	cfg.ShardingRing.InstanceID = "compactor-1"
+	cfg.ShardingRing.InstanceAddr = "1.2.3.4"
+	cfg.ShardingRing.KVStore.Mock = ringStore
+
+	c, tsdbCompactor, tsdbPlanner, _, _ := prepare(t, cfg, bucketClient, nil)
+
+	mergeCalled := make(chan struct{})
+	releaseMerge := make(chan struct{})
+	var once sync.Once
+
+	tsdbCompactor.On("CompactWithBlockPopulator", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]ulid.ULID{}, nil).Run(func(mock.Arguments) {
+		once.Do(func() {
+			close(mergeCalled)
+			<-releaseMerge
+		})
+	})
+	tsdbPlanner.On("Plan", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]*metadata.Meta{
+		{
+			ULID:    b1,
+			MinTime: 10,
+			MaxTime: 20,
+			Stats:   tsdb.BlockStats{NumSamples: 1},
+		},
+		{
+			ULID:    b2,
+			MinTime: 20,
+			MaxTime: 30,
+			Stats:   tsdb.BlockStats{NumSamples: 1},
+		},
+	}, nil)
+
+	isActive := func() bool {
+		d, err := ringStore.Get(context.Background(), ringKey)
+		require.NoError(t, err)
+		desc, ok := d.(*ring.Desc)
+		if !ok {
+			return false
+		}
+		instance, ok := desc.Ingesters[cfg.ShardingRing.InstanceID]
+		return ok && instance.State == ring.ACTIVE
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, services.StartAndAwaitRunning(ctx, c))
+
+	<-mergeCalled
+	cancel()
+
+	assert.Never(t, func() bool { return !isActive() }, 2*time.Second, 50*time.Millisecond)
+
+	close(releaseMerge)
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), c))
+
+	assert.False(t, isActive())
+}
+
+func TestCompactor_ShouldNotRetryAFailedCompactionAfterShutdown(t *testing.T) {
+	bucketClient := objstore.WithNoopInstr(objstore.NewInMemBucket())
+	id := ulid.MustNew(ulid.Now(), rand.Reader)
+	require.NoError(t, bucketClient.Upload(context.Background(), "user-1/"+id.String()+"/meta.json", strings.NewReader(mockBlockMetaJSON(id.String()))))
+
+	createTSDBBlock(t, bucketClient, "user-1", 10, 20, map[string]string{"__name__": "Teste"})
+	createTSDBBlock(t, bucketClient, "user-1", 20, 30, map[string]string{"__name__": "Teste"})
+
+	cfg := prepareConfig()
+	cfg.CompactionDrainTimeout = time.Minute
+
+	c, _, tsdbPlanner, _, registry := prepare(t, cfg, bucketClient, nil)
+
+	planCalled := make(chan struct{})
+	releasePlan := make(chan struct{})
+	var once sync.Once
+
+	// A planning error is retriable, unlike a merge error, which thanos halts on.
+	tsdbPlanner.On("Plan", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]*metadata.Meta{}, errors.New("plan failed")).Run(func(mock.Arguments) {
+		once.Do(func() {
+			close(planCalled)
+			<-releasePlan
+		})
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	require.NoError(t, services.StartAndAwaitRunning(ctx, c))
+
+	<-planCalled
+	cancel()
+	close(releasePlan)
+
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), c))
+
+	assert.NoError(t, prom_testutil.GatherAndCompare(registry, strings.NewReader(`
+		# TYPE cortex_compactor_runs_completed_total counter
+		# HELP cortex_compactor_runs_completed_total Total number of compaction runs successfully completed.
+		cortex_compactor_runs_completed_total 0
+
+		# TYPE cortex_compactor_runs_failed_total counter
+		# HELP cortex_compactor_runs_failed_total Total number of compaction runs failed.
+		cortex_compactor_runs_failed_total 1
+	`),
+		"cortex_compactor_runs_completed_total",
+		"cortex_compactor_runs_failed_total",
+	))
+}
+
 type countingGrouper struct {
 	calls   *atomic.Int64
 	grouper compact.Grouper

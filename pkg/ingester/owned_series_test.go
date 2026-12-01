@@ -448,3 +448,74 @@ func (t *ownedSeriesTracker) bitmapStats() (bytes uint64, containers uint64, car
 	}
 	return
 }
+
+// An ingester outside a tenant's shard owns none of its series and reports
+// 0 owned. Writes that still reach it, such as before its refresh sees it join
+// the shard, are counted by no other ingester, so the per-user limit counts
+// every series in its head, as with the flag off.
+func TestOwnedSeries_IngesterOutsideTheShardOwnsNothing(t *testing.T) {
+	desc := newOwnershipTestDesc(rand.New(rand.NewSource(ownershipTestSeed)), ownedTestLayout)
+	me := ownershipTestInstanceID(0, 0)
+	r := newOwnershipTestRing(t, ownedTestZones, nil)
+	r.UpdateDesc(desc)
+	tenant := ""
+	for n := range ownedTestMaxTenants {
+		candidate := fmt.Sprintf("tenant-%d", n)
+		if r.ShuffleShard(candidate, ownedTestLargeShard).HasInstance(me) && !r.ShuffleShard(candidate, ownedTestSmallShard).HasInstance(me) {
+			tenant = candidate
+			break
+		}
+	}
+	require.NotEmpty(t, tenant, "no tenant whose large shard includes me and small shard does not")
+	largeRanges := r.ShuffleShard(tenant, ownedTestLargeShard).(ring.ZonalOwnershipRing).ZonalOwnedRanges(me)
+	expectedOwned := 0
+	for n := range ownedTestSeries {
+		if inRanges(largeRanges, client.ShardByAllLabels(tenant, ownedTestSeriesLabels(n))) {
+			expectedOwned++
+		}
+	}
+	require.Positive(t, expectedOwned)
+
+	tenantLimit := &validation.Limits{IngestionTenantShardSize: ownedTestLargeShard}
+	tenantLimits := &staticTenantLimits{limits: map[string]*validation.Limits{tenant: tenantLimit}}
+	i := newOwnedSeriesTestIngester(t, "", tenantLimits, &desc)
+	t.Cleanup(i.closeAllTSDB)
+	db, err := i.getOrCreateTSDB(tenant, true)
+	require.NoError(t, err)
+	i.ownershipRefresher.refresh(context.Background(), []string{tenant})
+	for n := range ownedTestSeries {
+		require.NoError(t, appendOwnedTestSeries(db, ownedTestSeriesLabels(n)))
+	}
+	require.Equal(t, int64(expectedOwned), db.ownedSeries.owned())
+
+	// The shard shrinks and leaves this ingester out: every series is a leftover.
+	tenantLimit.IngestionTenantShardSize = ownedTestSmallShard
+	i.ownershipRefresher.refresh(context.Background(), []string{tenant})
+	_, ok := i.ownershipRefresher.ownership.share(tenant)
+	require.False(t, ok, "an ingester outside the shard has no usable share")
+	assert.Zero(t, testutil.ToFloat64(i.ownershipRefresher.ownedSeriesGauge.WithLabelValues(tenant)))
+	assert.Equal(t, int64(ownedTestSeries), db.ownedSeries.owned(), "the limit counts every series")
+
+	// Writes that reach it are limited as with the flag off. (The even split
+	// needs a lifecycler ring, so a local limit stands in for it.)
+	tenantLimit.MaxLocalSeriesPerUser = ownedTestSeries + 10
+	accepted := 0
+	for n := range 100 {
+		if appendOwnedTestSeries(db, ownedTestSeriesLabels(ownedTestSeries+n)) == nil {
+			accepted++
+		}
+	}
+	assert.Equal(t, 10, accepted, "new series are capped at the limit")
+
+	// Back in the shard: only the series in its ranges count again.
+	tenantLimit.MaxLocalSeriesPerUser = 0
+	tenantLimit.IngestionTenantShardSize = ownedTestLargeShard
+	i.ownershipRefresher.refresh(context.Background(), []string{tenant})
+	extra := 0
+	for n := range 10 {
+		if inRanges(largeRanges, client.ShardByAllLabels(tenant, ownedTestSeriesLabels(ownedTestSeries+n))) {
+			extra++
+		}
+	}
+	assert.Equal(t, int64(expectedOwned+extra), db.ownedSeries.owned())
+}

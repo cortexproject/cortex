@@ -26,7 +26,7 @@ type TokenGenerator interface {
 	// with takenTokens. Generated tokens are sorted.
 	// GenerateTokens can return any number of token between 0 and numTokens if force is set to false.
 	// If force is set to true, all tokens needs to be generated
-	GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool) []uint32
+	GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool) []uint32
 }
 
 type RandomTokenGenerator struct{}
@@ -35,7 +35,7 @@ func NewRandomTokenGenerator() TokenGenerator {
 	return &RandomTokenGenerator{}
 }
 
-func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, _, _ string, numTokens int, _ bool) []uint32 {
+func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, _, _ string, numTokens int, _ bool, _ bool) []uint32 {
 	if numTokens <= 0 {
 		return []uint32{}
 	}
@@ -78,7 +78,7 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 // GenerateTokens try to place nearly generated tokens on the optimal position given the existing ingesters in the ring.
 // In order to do so, order all the existing ingester on the ring based on its ownership (by az), and start to create
 // new tokens in order to balance out the ownership amongst all ingesters.
-func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool) []uint32 {
+func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool) []uint32 {
 	if numTokens <= 0 {
 		return []uint32{}
 	}
@@ -98,8 +98,8 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 			continue
 		}
 
-		// Skip ingesters that are scaling down and won't accept writes. Keep the current ingester so it doesn't get reassigned
-		if instance.State == READONLY && i != id {
+		// When renewing (ignoreReadOnly) skip READONLY instances so the active instances rebalance; keep the current instance. Initial assignment passes false so READONLY warm-start instances still balance against each other.
+		if ignoreReadOnly && instance.State == READONLY && i != id {
 			continue
 		}
 
@@ -116,7 +116,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 				if instance.RegisteredTimestamp < ring.Ingesters[id].RegisteredTimestamp ||
 					(instance.RegisteredTimestamp == ring.Ingesters[id].RegisteredTimestamp && i < id) {
 					if force {
-						return g.innerGenerator.GenerateTokens(ring, id, zone, numTokens, true)
+						return g.innerGenerator.GenerateTokens(ring, id, zone, numTokens, true, ignoreReadOnly)
 					} else {
 						return make([]uint32, 0)
 					}
@@ -132,7 +132,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 
 	// If we don't have tokens to split, lets create the tokens randomly
 	if len(zonalTokens) == 0 {
-		return g.innerGenerator.GenerateTokens(ring, id, zone, numTokens, true)
+		return g.innerGenerator.GenerateTokens(ring, id, zone, numTokens, true, ignoreReadOnly)
 	}
 
 	// Populate the map tokensPerInstanceWithDistance with the tokens and total distance of each ingester.
@@ -184,7 +184,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 		// If we don't have ingesters to take ownership or if the ownership was already completed we should fallback to
 		// back fill the remaining tokens using the random algorithm
 		if len(*distancesHeap) == 0 || currentInstance.totalDistance > expectedOwnershipDistance {
-			r = append(r, g.innerGenerator.GenerateTokens(ring, id, zone, numTokens-len(r), true)...)
+			r = append(r, g.innerGenerator.GenerateTokens(ring, id, zone, numTokens-len(r), true, ignoreReadOnly)...)
 			break
 		}
 

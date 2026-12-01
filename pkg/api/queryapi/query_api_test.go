@@ -258,6 +258,35 @@ func Test_InvalidCodec(t *testing.T) {
 	require.Equal(t, http.StatusNotAcceptable, rec.Code)
 }
 
+func Test_ErrorResponseIsNotCompressed(t *testing.T) {
+	engine := engine2.New(
+		promql.EngineOpts{
+			MaxSamples: 100,
+			Timeout:    time.Second * 2,
+		},
+		engine2.ThanosEngineConfig{Enabled: false},
+		prometheus.NewRegistry())
+
+	queryAPI := NewQueryAPI(engine, &mockSampleAndChunkQueryable{}, querier.StatsRenderer, log.NewNopLogger(), []v1.Codec{v1.JSONCodec{}}, regexp.MustCompile(".*"), stats.PhaseTrackerConfig{})
+	router := mux.NewRouter()
+	router.Path("/api/v1/query").Methods("POST").Handler(queryAPI.Wrap(queryAPI.InstantQueryHandler))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/query?query=test&time=invalid", nil)
+	req.Header.Set(acceptEncodingHeader, gzipEncoding)
+	ctx := context.Background()
+	_, ctx = stats.ContextWithEmptyStats(ctx)
+	req = req.WithContext(user.InjectOrgID(ctx, "user1"))
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
+
+	// The error must be readable as is, for example when the response body is logged.
+	require.Empty(t, rec.Header().Get(contentEncodingHeader))
+	require.Contains(t, rec.Body.String(), `"status":"error"`)
+	require.Contains(t, rec.Body.String(), `invalid parameter \"time\"`)
+}
+
 func Test_CustomAPI_StatsRenderer(t *testing.T) {
 	engine := engine2.New(
 		promql.EngineOpts{

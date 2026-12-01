@@ -1138,6 +1138,8 @@ func (i *Ingester) stopping(_ error) error {
 	if !i.cfg.BlocksStorageConfig.TSDB.KeepUserTSDBOpenOnShutdown {
 		i.closeAllTSDB()
 	}
+
+	i.validateMetrics.Stop()
 	return nil
 }
 

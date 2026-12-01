@@ -55,6 +55,7 @@
 * [BUGFIX] Ruler, Alertmanager: Return HTTP 499 (Client Closed Request) instead of 500 when a `GET /ruler/rule_groups` or `GET /multitenant_alertmanager/configs` request is canceled by the client, so client-side cancellations are no longer counted or logged as server-side errors. #7986
 * [BUGFIX] Querier: Return `400 bad_data` instead of `500 server_error` for an instant query with an invalid `time` parameter. #7980
 * [BUGFIX] Ingester: Fix `cortex_ingester_active_series`, `cortex_ingester_active_native_histogram_series`, `cortex_ingester_head_metric_names`, `cortex_ingester_active_queried_series`, `cortex_ingester_queried_head_series`, `cortex_ingester_active_series_per_tracker` and the per-labelset usage and limit gauges being exported forever for a tenant whose TSDB was closed. A periodic update running while the TSDB was being closed re-created them after they were deleted. #8000
+* [BUGFIX] Querier: Stop compressing query API error responses. Clients sending `Accept-Encoding`, such as the Go HTTP client which sends `gzip` by default, got compressed error responses, so the logged body of a failed query was an unreadable compressed blob. #XXXX
 
 ## 1.22.0 2026-11-19
 

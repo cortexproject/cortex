@@ -188,6 +188,12 @@ func NewValidateMetrics(r prometheus.Registerer) *ValidateMetrics {
 	return m
 }
 
+// Stop stops the goroutines updating the discarded series metrics.
+func (m *ValidateMetrics) Stop() {
+	m.DiscardedSeriesTracker.Stop()
+	m.DiscardedSeriesPerLabelsetTracker.Stop()
+}
+
 // UpdateSamplesDiscardedForSeries updates discarded samples and discarded samples per labelset for the provided reason and series.
 // Used in test only for now.
 func (m *ValidateMetrics) updateSamplesDiscardedForSeries(userID, reason string, labelSetLimits []LimitsPerLabelSet, lbls labels.Labels, count int) {

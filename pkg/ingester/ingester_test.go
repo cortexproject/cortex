@@ -5053,6 +5053,8 @@ func prepareIngesterWithBlocksStorageAndLimits(t testing.TB, ingesterCfg Config,
 	if err != nil {
 		return nil, err
 	}
+	// Many tests never start the ingester, so its stopping function never runs.
+	t.Cleanup(ingester.validateMetrics.Stop)
 
 	return ingester, nil
 }
@@ -5226,6 +5228,8 @@ func TestIngester_OpenExistingTSDBOnStartup(t *testing.T) {
 
 			ingester, err := New(ingesterCfg, overrides, prometheus.NewRegistry(), log.NewNopLogger(), nil)
 			require.NoError(t, err)
+			// The stopping function doesn't run when the ingester fails to start.
+			t.Cleanup(ingester.validateMetrics.Stop)
 
 			startErr := services.StartAndAwaitRunning(context.Background(), ingester)
 			if testData.expectedErr == "" {

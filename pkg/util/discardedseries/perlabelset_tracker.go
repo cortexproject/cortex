@@ -2,7 +2,6 @@ package discardedseries
 
 import (
 	"sync"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -21,6 +20,8 @@ type DiscardedSeriesPerLabelsetTracker struct {
 	*sync.RWMutex
 	userLabelsetMap                 map[string]*labelsetCounterStruct
 	discardedSeriesPerLabelsetGauge *prometheus.GaugeVec
+
+	metricsVendor
 }
 
 func NewDiscardedSeriesPerLabelsetTracker(discardedSeriesPerLabelsetGauge *prometheus.GaugeVec) *DiscardedSeriesPerLabelsetTracker {
@@ -28,6 +29,7 @@ func NewDiscardedSeriesPerLabelsetTracker(discardedSeriesPerLabelsetGauge *prome
 		RWMutex:                         &sync.RWMutex{},
 		userLabelsetMap:                 make(map[string]*labelsetCounterStruct),
 		discardedSeriesPerLabelsetGauge: discardedSeriesPerLabelsetGauge,
+		metricsVendor:                   newMetricsVendor(),
 	}
 	return tracker
 }
@@ -121,13 +123,10 @@ func (t *DiscardedSeriesPerLabelsetTracker) UpdateMetrics() {
 	}
 }
 
+// StartVendDiscardedSeriesMetricGoroutine starts a goroutine which periodically
+// updates the metrics. It is stopped by Stop.
 func (t *DiscardedSeriesPerLabelsetTracker) StartVendDiscardedSeriesMetricGoroutine() {
-	go func() {
-		ticker := time.NewTicker(vendMetricsInterval)
-		for range ticker.C {
-			t.UpdateMetrics()
-		}
-	}()
+	t.start(t.UpdateMetrics)
 }
 
 // only used in testing

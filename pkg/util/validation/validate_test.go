@@ -28,6 +28,7 @@ func TestValidateLabels_UTF8(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 
 	cfg.MaxLabelValueLength = 25
 	cfg.MaxLabelNameLength = 25
@@ -108,6 +109,7 @@ func TestValidateLabels(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 
 	cfg.MaxLabelValueLength = 25
 	cfg.MaxLabelNameLength = 25
@@ -226,6 +228,7 @@ func TestValidateExemplars(t *testing.T) {
 	userID := "testUser"
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 	invalidExemplars := []cortexpb.Exemplar{
 		{
 			// Missing labels
@@ -274,6 +277,7 @@ func TestValidateMetadata(t *testing.T) {
 	cfg.MaxMetadataLength = 22
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 	userID := "testUser"
 
 	for _, c := range []struct {
@@ -342,6 +346,7 @@ func TestValidateLabelOrder(t *testing.T) {
 	cfg.MaxLabelValueLength = 10
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 	userID := "testUser"
 
 	actual := ValidateLabels(validateMetrics, cfg, userID, []cortexpb.LabelAdapter{
@@ -370,6 +375,7 @@ func TestValidateLabelDuplication(t *testing.T) {
 	cfg.MaxLabelValueLength = 10
 	reg := prometheus.NewRegistry()
 	validateMetrics := NewValidateMetrics(reg)
+	defer validateMetrics.Stop()
 	userID := "testUser"
 
 	actual := ValidateLabels(validateMetrics, cfg, userID, []cortexpb.LabelAdapter{
@@ -715,6 +721,7 @@ func TestValidateNativeHistogram(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := prometheus.NewRegistry()
 			validateMetrics := NewValidateMetrics(reg)
+			defer validateMetrics.Stop()
 			limits := new(Limits)
 			limits.MaxNativeHistogramBuckets = tc.bucketLimit
 			limits.MaxNativeHistogramSampleSizeBytes = tc.maxNativeHistogramSampleSizeBytesLimit
@@ -739,6 +746,7 @@ func TestValidateNativeHistogram(t *testing.T) {
 func TestValidateMetrics_UpdateSamplesDiscardedForSeries(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	v := NewValidateMetrics(reg)
+	defer v.Stop()
 	userID := "user"
 	limits := []LimitsPerLabelSet{
 		{
@@ -795,6 +803,7 @@ func TestValidateMetrics_UpdateSamplesDiscardedForSeries(t *testing.T) {
 func TestValidateMetrics_UpdateLabelSet(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	v := NewValidateMetrics(reg)
+	defer v.Stop()
 	userID := "user"
 	logger := log.NewNopLogger()
 	limits := []LimitsPerLabelSet{

@@ -405,3 +405,39 @@ func TestMinimizeSpreadTokenGenerator_InitialAssignmentCountsReadOnly(t *testing
 	renewOwnership := float64(tokenDistance(1000, renewTokens[0])) / float64(maxTokenValue+1)
 	require.InDelta(t, 1.0/2, renewOwnership, 0.01, "renewal must ignore the READONLY ingester")
 }
+
+// TestMinimizeSpreadTokenGenerator_DoesNotReuseExistingTokens guards the invariant that token
+// generation never emits a token already present in the ring. It deterministically parks a READONLY
+// ingester's token exactly where the renewing ingester's first token would land. READONLY ingesters
+// are excluded from the spread calculation, but their tokens must still be reserved, so the generator
+// must move the colliding token to the next free slot instead of producing a duplicate or discarding
+// the range to the random fallback. A random ring would not reliably force this collision.
+func TestMinimizeSpreadTokenGenerator_DoesNotReuseExistingTokens(t *testing.T) {
+	const zone = "zone1"
+	registeredAt := time.Unix(1700000000, 0)
+
+	// One ACTIVE ingester owns the whole ring from its token at 1000. With the READONLY ingester excluded
+	// from the spread, the renewing ingester expects half the ring, so its first token lands at
+	// 1000 + maxToken/2 -- exactly where the READONLY token sits.
+	half := int64(maxTokenValue) / 2
+	readOnlyToken := uint32(1000 + half)
+
+	ringDesc := NewDesc()
+	ringDesc.AddIngester("active", "active", zone, []uint32{1000}, ACTIVE, registeredAt)
+	ringDesc.AddIngester("readonly", "readonly", zone, []uint32{readOnlyToken}, READONLY, registeredAt)
+	ringDesc.AddIngester("renewing", "renewing", zone, []uint32{}, PENDING, registeredAt)
+
+	inner := newMockedTokenGenerator(1)
+	generator := &MinimizeSpreadTokenGenerator{innerGenerator: inner}
+
+	newTokens := generator.GenerateTokens(ringDesc, "renewing", zone, 1, true, true)
+	require.Len(t, newTokens, 1)
+	require.Equal(t, 0, inner.called, "token must come from a split, not the random fallback")
+	require.NotEqual(t, readOnlyToken, newTokens[0], "generator reused the READONLY ingester's token")
+	require.Equal(t, readOnlyToken+1, newTokens[0], "colliding token must move to the next free slot")
+
+	// Adding the generated token must leave the ring free of duplicates.
+	ringDesc.AddIngester("renewing", "renewing", zone, newTokens, ACTIVE, registeredAt)
+	all := ringDesc.GetTokens()
+	require.Equal(t, len(all), len(slices.Compact(slices.Clone(all))), "ring contains duplicate tokens")
+}

@@ -45,7 +45,7 @@
 * [BUGFIX] Ring: Fix shuffle-sharding subrings treating instances with a stale heartbeat as healthy when using the DynamoDB KV store. #7976
 * [BUGFIX] Ingester Client: Fix a gRPC connection leak when `-distributor.use-stream-push` is enabled and the push streams to an ingester cannot be opened. #7969
 * [BUGFIX] Ruler, Alertmanager: Return HTTP 499 (Client Closed Request) instead of 500 when a `GET /ruler/rule_groups` or `GET /multitenant_alertmanager/configs` request is canceled by the client, so client-side cancellations are no longer counted or logged as server-side errors. #7986
-* [BUGFIX] Distributor, Ingester: Stop the goroutines updating the `cortex_discarded_series` and `cortex_discarded_series_per_labelset` metrics when the distributor or ingester stops. They were never stopped. #XXXX
+* [BUGFIX] Distributor, Ingester: Stop the goroutines updating the `cortex_discarded_series` and `cortex_discarded_series_per_labelset` metrics when the distributor or ingester stops. They were never stopped. #7978
 
 ## 1.22.0 2026-11-19
 

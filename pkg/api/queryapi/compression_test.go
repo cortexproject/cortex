@@ -157,3 +157,38 @@ func TestCompressionHandler_ServeHTTP(t *testing.T) {
 	decompressed := decompress(t, gzipEncoding, rec.Body.Bytes())
 	require.Equal(t, []byte("hello"), decompressed)
 }
+
+func TestCompressionHandler_ShouldNotCompressErrorResponses(t *testing.T) {
+	for _, tc := range []struct {
+		statusCode       int
+		expectCompressed bool
+	}{
+		{statusCode: http.StatusOK, expectCompressed: true},
+		{statusCode: http.StatusBadRequest, expectCompressed: false},
+		{statusCode: http.StatusInternalServerError, expectCompressed: false},
+	} {
+		t.Run(http.StatusText(tc.statusCode), func(t *testing.T) {
+			payload := []byte(`{"status":"error","error":"something went wrong"}`)
+			handler := CompressionHandler{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, err := w.Write(payload)
+				require.NoError(t, err)
+			})}
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set(acceptEncodingHeader, gzipEncoding)
+
+			handler.ServeHTTP(rec, req)
+
+			require.Equal(t, tc.statusCode, rec.Code)
+			if tc.expectCompressed {
+				require.Equal(t, gzipEncoding, rec.Header().Get(contentEncodingHeader))
+				require.Equal(t, payload, decompress(t, gzipEncoding, rec.Body.Bytes()))
+			} else {
+				require.Empty(t, rec.Header().Get(contentEncodingHeader))
+				require.Equal(t, payload, rec.Body.Bytes())
+			}
+		})
+	}
+}

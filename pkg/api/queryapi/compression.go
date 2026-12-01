@@ -21,15 +21,54 @@ const (
 )
 
 // Wrapper around http.Handler which adds suitable response compression based
-// on the client's Accept-Encoding headers.
+// on the client's Accept-Encoding headers. Error responses (status code 400 or
+// above) are not compressed, so they stay readable wherever the response body
+// is logged.
 type compressedResponseWriter struct {
 	http.ResponseWriter
-	writer io.Writer
+	writer      io.Writer
+	encoding    string
+	wroteHeader bool
+}
+
+// Sends an HTTP response header with the provided status code, and enables
+// the compression unless the response is an error.
+func (c *compressedResponseWriter) WriteHeader(statusCode int) {
+	if !c.wroteHeader {
+		c.wroteHeader = true
+		if statusCode < http.StatusBadRequest {
+			c.startCompression()
+		}
+	}
+	c.ResponseWriter.WriteHeader(statusCode)
 }
 
 // Writes HTTP response content data.
 func (c *compressedResponseWriter) Write(p []byte) (int, error) {
+	if !c.wroteHeader {
+		c.WriteHeader(http.StatusOK)
+	}
 	return c.writer.Write(p)
+}
+
+func (c *compressedResponseWriter) startCompression() {
+	switch c.encoding {
+	case zstdEncoding:
+		encoder, err := zstd.NewWriter(c.ResponseWriter)
+		if err != nil {
+			return
+		}
+		c.writer = encoder
+	case snappyEncoding:
+		c.writer = snappy.NewBufferedWriter(c.ResponseWriter)
+	case gzipEncoding:
+		c.writer = gzip.NewWriter(c.ResponseWriter)
+	case deflateEncoding:
+		c.writer = zlib.NewWriter(c.ResponseWriter)
+	default:
+		return
+	}
+	c.Header().Set(contentEncodingHeader, c.encoding)
 }
 
 // Closes the compressedResponseWriter and ensures to flush all data before.
@@ -52,25 +91,13 @@ func (c *compressedResponseWriter) Close() {
 }
 
 // Constructs a new compressedResponseWriter based on client request headers.
+// The compression starts with the response header.
 func newCompressedResponseWriter(writer http.ResponseWriter, req *http.Request) *compressedResponseWriter {
 	encodings := strings.SplitSeq(req.Header.Get(acceptEncodingHeader), ",")
 	for encoding := range encodings {
-		switch strings.TrimSpace(encoding) {
-		case zstdEncoding:
-			encoder, err := zstd.NewWriter(writer)
-			if err == nil {
-				writer.Header().Set(contentEncodingHeader, zstdEncoding)
-				return &compressedResponseWriter{ResponseWriter: writer, writer: encoder}
-			}
-		case snappyEncoding:
-			writer.Header().Set(contentEncodingHeader, snappyEncoding)
-			return &compressedResponseWriter{ResponseWriter: writer, writer: snappy.NewBufferedWriter(writer)}
-		case gzipEncoding:
-			writer.Header().Set(contentEncodingHeader, gzipEncoding)
-			return &compressedResponseWriter{ResponseWriter: writer, writer: gzip.NewWriter(writer)}
-		case deflateEncoding:
-			writer.Header().Set(contentEncodingHeader, deflateEncoding)
-			return &compressedResponseWriter{ResponseWriter: writer, writer: zlib.NewWriter(writer)}
+		switch encoding = strings.TrimSpace(encoding); encoding {
+		case zstdEncoding, snappyEncoding, gzipEncoding, deflateEncoding:
+			return &compressedResponseWriter{ResponseWriter: writer, writer: writer, encoding: encoding}
 		}
 	}
 	return &compressedResponseWriter{ResponseWriter: writer, writer: writer}

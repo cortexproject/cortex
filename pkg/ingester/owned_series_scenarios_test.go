@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/cortexproject/cortex/pkg/ingester/client"
 	"github.com/cortexproject/cortex/pkg/ring"
@@ -412,4 +413,73 @@ func TestOwnedSeries_TrackingNeedsAllThreeSettings(t *testing.T) {
 			require.NoError(t, appendOwnedTestSeries(db, labels.FromStrings(labels.MetricName, "metric")))
 		})
 	}
+}
+
+// Head GC calls PostDeletion stripe by stripe but lowers Head().NumSeries()
+// only after every stripe. The per-user check must not mix the two, or it
+// counts the removed leftovers as owned again and rejects new series while GC
+// runs.
+func TestOwnedSeries_HeadGCDoesNotRejectUnderTheLimit(t *testing.T) {
+	const (
+		tenant    = "tenant"
+		leftovers = 100000
+		limit     = 1000
+	)
+	ctx := context.Background()
+	me := ownershipTestInstanceID(0, 0)
+	desc := newOwnershipTestDesc(rand.New(rand.NewSource(ownershipTestSeed)), ownedTestLayout)
+	tenantLimits := &staticTenantLimits{limits: map[string]*validation.Limits{tenant: {MaxLocalSeriesPerUser: limit}}}
+	i := newOwnedScenarioIngester(t, me, "", tenantLimits, &desc, func(cfg *Config) {
+		cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{2 * time.Hour}
+	})
+	t.Cleanup(i.closeAllTSDB)
+	db, err := i.getOrCreateTSDB(tenant, true)
+	require.NoError(t, err)
+
+	// This ingester owns a sliver of the token space, so every idle series is
+	// a leftover that head compaction removes.
+	owned := []ring.TokenRange{{Start: 0, End: 1 << 16}}
+	db.ownedSeries.setRanges(owned)
+	app := db.Appender(ctx)
+	for n, added := 0, 0; added < leftovers; n++ {
+		l := labels.FromStrings(labels.MetricName, "idle", "series", fmt.Sprint(n))
+		if inRanges(owned, client.ShardByAllLabels(tenant, l)) {
+			continue
+		}
+		_, err := app.Append(0, l, 0, 1)
+		require.NoError(t, err)
+		if added++; added%5000 == 0 {
+			require.NoError(t, app.Commit())
+			app = db.Appender(ctx)
+		}
+	}
+	require.NoError(t, app.Commit())
+	live := labels.FromStrings(labels.MetricName, "live")
+	for _, ts := range []time.Duration{0, 2 * time.Hour, 3*time.Hour + 30*time.Minute} {
+		a := db.Appender(ctx)
+		_, err := a.Append(0, live, ts.Milliseconds(), 1)
+		require.NoError(t, err)
+		require.NoError(t, a.Commit())
+	}
+	probe := labels.FromStrings(labels.MetricName, "probe")
+	require.NoError(t, db.PreCreation(probe))
+
+	var (
+		stop     atomic.Bool
+		rejected atomic.Int64
+		wg       sync.WaitGroup
+	)
+	wg.Go(func() {
+		for !stop.Load() {
+			if db.PreCreation(probe) != nil {
+				rejected.Inc()
+			}
+		}
+	})
+	i.compactBlocks(ctx, false, nil)
+	stop.Store(true)
+	wg.Wait()
+
+	require.Equal(t, uint64(1), db.Head().NumSeries(), "compaction removed the leftovers")
+	assert.Zero(t, rejected.Load(), "only one owned series exists, so nothing may be rejected")
 }

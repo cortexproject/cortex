@@ -3,6 +3,7 @@ package ring
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -124,6 +125,165 @@ func TestLifecycler_RenewTokens(t *testing.T) {
 	}
 
 	require.Equal(t, 51, diff)
+}
+
+func TestLifecycler_RenewTokensSetsRenewedTimestamp(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	lifecyclerConfig.NumTokens = 64
+
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	defer services.StopAndAwaitTerminated(ctx, l1) // nolint:errcheck
+
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.State != ACTIVE {
+			return errors.New("should be active")
+		}
+		if instance.RenewedTimestamp != 0 {
+			return fmt.Errorf("expected no renewed timestamp, got %d", instance.RenewedTimestamp)
+		}
+		return nil
+	})
+
+	// The renewal leaves the registered timestamp as it is.
+	registeredAt := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	l1.setRegisteredAt(registeredAt)
+
+	beforeRenew := time.Now().Truncate(time.Second)
+	l1.RenewTokens(0.5, ctx)
+	assert.Equal(t, registeredAt, l1.getRegisteredAt())
+	assert.False(t, l1.getRenewedAt().Before(beforeRenew))
+
+	// The heartbeat keeps writing both, so they must still be in the ring after a few.
+	time.Sleep(3 * lifecyclerConfig.HeartbeatPeriod)
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.RegisteredTimestamp != registeredAt.Unix() {
+			return fmt.Errorf("expected registered timestamp %d, got %d", registeredAt.Unix(), instance.RegisteredTimestamp)
+		}
+		if instance.RenewedTimestamp != l1.getRenewedAt().Unix() {
+			return fmt.Errorf("expected renewed timestamp %d, got %d", l1.getRenewedAt().Unix(), instance.RenewedTimestamp)
+		}
+		return nil
+	})
+}
+
+// A clean shutdown removes the instance from the ring. After the restart, it restores the
+// renewed timestamp from its tokens file.
+func TestLifecycler_RenewedTimestampSurvivesUnregister(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	lifecyclerConfig.NumTokens = 64
+	lifecyclerConfig.TokensFilePath = t.TempDir() + "/tokens"
+	lifecyclerConfig.UnregisterOnShutdown = true
+
+	getInstance := func() (InstanceDesc, bool) {
+		d, err := ringStore.Get(ctx, ringKey)
+		require.NoError(t, err)
+		desc, ok := d.(*Desc)
+		if !ok || desc == nil {
+			return InstanceDesc{}, false
+		}
+		ing, ok := desc.Ingesters["ing1"]
+		return ing, ok
+	}
+
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.State != ACTIVE {
+			return errors.New("should be active")
+		}
+		return nil
+	})
+
+	l1.RenewTokens(0.5, ctx)
+	renewedAt := l1.getRenewedAt()
+	require.False(t, renewedAt.IsZero())
+	renewedTokens := slices.Clone(l1.getTokens())
+	require.NoError(t, services.StopAndAwaitTerminated(ctx, l1))
+
+	_, inRing := getInstance()
+	require.False(t, inRing, "the instance should have unregistered")
+
+	l2, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l2))
+	defer services.StopAndAwaitTerminated(ctx, l2) // nolint:errcheck
+
+	test.Poll(t, 3*time.Second, true, func() any {
+		ing, ok := getInstance()
+		return ok && ing.State == ACTIVE && ing.RenewedTimestamp == renewedAt.Unix() && slices.Equal(Tokens(ing.Tokens), renewedTokens)
+	})
+	assert.Equal(t, renewedAt, l2.getRenewedAt())
+}
+
+func TestTokenFile_RenewedTimestamp(t *testing.T) {
+	path := t.TempDir() + "/tokens"
+
+	// A file written by a version without the field reads as never renewed.
+	require.NoError(t, os.WriteFile(path, []byte(`{"previousState":"ACTIVE","tokens":[1,2]}`), 0o644))
+	tf, err := LoadTokenFile(path)
+	require.NoError(t, err)
+	assert.Zero(t, tf.RenewedTimestamp)
+
+	tf.RenewedTimestamp = 123
+	require.NoError(t, tf.StoreToFile(path))
+	tf, err = LoadTokenFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, int64(123), tf.RenewedTimestamp)
+	assert.Equal(t, Tokens{1, 2}, tf.Tokens)
+}
+
+// After a restart, the instance keeps the renewed timestamp it finds in its ring entry.
+func TestLifecycler_InitRingAdoptsRenewedTimestamp(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	renewedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	require.NoError(t, ringStore.CAS(ctx, ringKey, func(any) (any, bool, error) {
+		desc := NewDesc()
+		ing := desc.AddIngester("ing1", "0.0.0.0:1", "zone1", []uint32{1}, ACTIVE, renewedAt)
+		ing.RenewedTimestamp = renewedAt.Unix()
+		desc.Ingesters["ing1"] = ing
+		return desc, true, nil
+	}))
+
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	defer services.StopAndAwaitTerminated(ctx, l1) // nolint:errcheck
+
+	assert.Equal(t, renewedAt, l1.getRenewedAt())
+	time.Sleep(3 * lifecyclerConfig.HeartbeatPeriod)
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.RenewedTimestamp != renewedAt.Unix() {
+			return fmt.Errorf("expected renewed timestamp %d, got %d", renewedAt.Unix(), instance.RenewedTimestamp)
+		}
+		return nil
+	})
 }
 
 // tokenRefusingGenerator never returns tokens, mimicking MinimizeSpreadTokenGenerator

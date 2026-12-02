@@ -131,7 +131,7 @@ func TestLifecycler_RenewTokens(t *testing.T) {
 // instances in the same zone hold no tokens. autoJoin() always calls it with force=false.
 type tokenRefusingGenerator struct{}
 
-func (g *tokenRefusingGenerator) GenerateTokens(*Desc, string, string, int, bool) []uint32 {
+func (g *tokenRefusingGenerator) GenerateTokens(*Desc, string, string, int, bool, bool) []uint32 {
 	return []uint32{}
 }
 

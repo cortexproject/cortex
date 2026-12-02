@@ -890,7 +890,7 @@ func (i *Lifecycler) RenewTokens(ratio float64, ctx context.Context) {
 		needTokens := i.cfg.NumTokens - len(ringTokens)
 		level.Info(i.logger).Log("msg", "renewing new tokens", "count", needTokens, "ring", i.RingName)
 		ringDesc.AddIngester(i.ID, i.Addr, i.Zone, ringTokens, i.GetState(), i.getRegisteredAt())
-		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true)
+		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true, true)
 
 		ringTokens = append(ringTokens, newTokens...)
 		sort.Sort(ringTokens)
@@ -927,7 +927,7 @@ func (i *Lifecycler) verifyTokens(ctx context.Context) bool {
 			needTokens := i.cfg.NumTokens - len(ringTokens)
 
 			level.Info(i.logger).Log("msg", "generating new tokens", "count", needTokens, "ring", i.RingName)
-			newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true)
+			newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true, false)
 
 			ringTokens = append(ringTokens, newTokens...)
 			sort.Sort(ringTokens)
@@ -998,7 +998,7 @@ func (i *Lifecycler) autoJoin(ctx context.Context, targetState InstanceState, al
 			return ringDesc, true, nil
 		}
 
-		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, false)
+		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, false, false)
 		if len(newTokens) != needTokens {
 			// Leave the instance in its current state: it still owns no tokens. Moving it
 			// to targetState here would let a concurrent heartbeat persist a tokenless

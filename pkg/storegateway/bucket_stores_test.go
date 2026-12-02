@@ -1037,12 +1037,6 @@ func TestBucketStores_StopShouldStopConcurrentDataBytesTracker(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, stores.Stop())
 
-	assertConcurrentDataBytesTrackerStopped(t, stores)
-}
-
-func assertConcurrentDataBytesTrackerStopped(t *testing.T, stores BucketStores) {
-	t.Helper()
-
 	tracker := stores.(*ThanosBucketStores).concurrentDataBytesTracker.(*concurrentDataBytesTracker)
 	select {
 	case <-tracker.stop:

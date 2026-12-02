@@ -249,7 +249,12 @@ func TestStoreGateway_InitialSyncFailure(t *testing.T) {
 	// We expect a clean shutdown, including unregistering the instance from the ring
 	// and stopping the bucket stores.
 	assert.False(t, g.ringLifecycler.IsRegistered())
-	assertConcurrentDataBytesTrackerStopped(t, g.stores)
+	tracker := g.stores.(*ThanosBucketStores).concurrentDataBytesTracker.(*concurrentDataBytesTracker)
+	select {
+	case <-tracker.stop:
+	default:
+		assert.Fail(t, "concurrent data bytes tracker has not been stopped")
+	}
 }
 
 // TestStoreGateway_InitialSyncWithWaitRingStability tests the store-gateway cold start case.

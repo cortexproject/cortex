@@ -323,7 +323,7 @@ func (i *Lifecycler) checkRingHealthForReadiness(ctx context.Context) error {
 		}
 
 		// The read above just observed this instance, so the heartbeat age is measured from now.
-		// The time of the last read of the whole ring (LastUpdateTime) can be older, or unset,
+		// GetInstance might not refresh LastUpdateTime, which can then be older, or unset,
 		// and it would make an expired heartbeat look healthy.
 		if err := instance.IsReady(time.Now(), i.cfg.RingConfig.HeartbeatTimeout); err != nil {
 			return err

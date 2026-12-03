@@ -98,10 +98,10 @@ type Client interface {
 	Get(ctx context.Context, key string) (any, error)
 
 	// GetInstance reads the entry instanceID of the value stored under key, such
-	// as one member of a ring. A store that keeps a codec.MultiKey value as one
-	// entry per ID reads only that entry, and the value it returns holds only
-	// that entry. Any other store reads the whole value, like Get. The read
-	// might not refresh LastUpdateTime.
+	// as one member of a ring. The value has the type that Get returns. A store
+	// that keeps a codec.MultiKey value as one entry per ID reads only that
+	// entry, and the value holds at most that entry. Any other store reads the
+	// whole value, like Get. The read might not refresh LastUpdateTime.
 	GetInstance(ctx context.Context, key, instanceID string) (any, error)
 
 	// Delete a specific key. Deletions are best-effort and no error will

@@ -389,7 +389,7 @@ func Test_GetInstance(t *testing.T) {
 			return &dynamodb.QueryOutput{}, nil
 		},
 	}
-	// The same layers as in NewClient, down to the DynamoDB API.
+	// The instrumentation layer and the real Query, down to the DynamoDB API.
 	ddb := dynamodbInstrumentation{
 		kv:         *newDynamodbClientMock("TEST", ddbClientMock, 0),
 		ddbMetrics: newDynamoDbMetrics(prometheus.NewPedanticRegistry()),

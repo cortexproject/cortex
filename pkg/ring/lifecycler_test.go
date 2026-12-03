@@ -755,8 +755,8 @@ func (s *oneRowStore) GetInstance(ctx context.Context, key, instanceID string) (
 }
 
 // The self-only readiness check reads one row when the KV store can, and it
-// measures the heartbeat age from the time of the check. The time of the last
-// read of the whole ring can be older, or unset, and must not decide the answer.
+// measures the heartbeat age from the time of the check. LastUpdateTime can be
+// older, or unset, and must not decide the answer.
 func TestCheckReady_SelfOnlyReadsOneRow(t *testing.T) {
 	now := time.Now()
 	instance := func(id string, state InstanceState, heartbeatAge time.Duration) InstanceDesc {

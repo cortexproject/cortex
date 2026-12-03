@@ -7517,6 +7517,36 @@ sharding_ring:
   # CLI flag: -store-gateway.sharding-ring.replication-factor
   [replication_factor: <int> | default = 3]
 
+  # Blocks whose most recent sample is younger than this are replicated with
+  # -store-gateway.sharding-ring.recent-replication-factor instead of
+  # -store-gateway.sharding-ring.replication-factor. 0 to disable. This option
+  # needs be set both on the store-gateway and querier when running in
+  # microservices mode.
+  # CLI flag: -store-gateway.sharding-ring.recent-max-age
+  [recent_max_age: <duration> | default = 0s]
+
+  # The replication factor to use for blocks younger than
+  # -store-gateway.sharding-ring.recent-max-age. This option needs be set both
+  # on the store-gateway and querier when running in microservices mode.
+  # CLI flag: -store-gateway.sharding-ring.recent-replication-factor
+  [recent_replication_factor: <int> | default = 0]
+
+  # Blocks whose most recent sample is younger than this, and that are not
+  # covered by -store-gateway.sharding-ring.recent-max-age, are replicated with
+  # -store-gateway.sharding-ring.mid-replication-factor instead of
+  # -store-gateway.sharding-ring.replication-factor. Must be greater than
+  # -store-gateway.sharding-ring.recent-max-age when both are set. 0 to disable.
+  # This option needs be set both on the store-gateway and querier when running
+  # in microservices mode.
+  # CLI flag: -store-gateway.sharding-ring.mid-max-age
+  [mid_max_age: <duration> | default = 0s]
+
+  # The replication factor to use for blocks younger than
+  # -store-gateway.sharding-ring.mid-max-age. This option needs be set both on
+  # the store-gateway and querier when running in microservices mode.
+  # CLI flag: -store-gateway.sharding-ring.mid-replication-factor
+  [mid_replication_factor: <int> | default = 0]
+
   # File path where tokens are stored. If empty, tokens are not stored at
   # shutdown and restored at startup.
   # CLI flag: -store-gateway.sharding-ring.tokens-file-path

@@ -288,8 +288,19 @@ func (i *Lifecycler) checkRingHealthForReadiness(ctx context.Context) error {
 	}
 
 	// If ring health checking is enabled we make sure all instances in the ring are ACTIVE and healthy,
-	// otherwise we just check this instance.
-	desc, err := i.KVStore.Get(ctx, i.RingKey)
+	// otherwise we just check this instance. In that case we read only this instance when the KV store
+	// can, and we measure the heartbeat age from the time of that read. The time of the last read of
+	// the whole ring can be older, or unset, and it would make an expired heartbeat look healthy.
+	var (
+		desc           any
+		selfObservedAt time.Time
+		err            error
+	)
+	if i.cfg.ReadinessCheckRingHealth {
+		desc, err = i.KVStore.Get(ctx, i.RingKey)
+	} else {
+		desc, selfObservedAt, err = kv.GetInstance(ctx, i.KVStore, i.RingKey, i.ID)
+	}
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error talking to the KV store", "ring", i.RingName, "err", err)
 		return fmt.Errorf("error talking to the KV store: %s", err)
@@ -314,7 +325,7 @@ func (i *Lifecycler) checkRingHealthForReadiness(ctx context.Context) error {
 			return fmt.Errorf("instance %s not found in the ring", i.ID)
 		}
 
-		if err := instance.IsReady(i.KVStore.LastUpdateTime(i.RingKey), i.cfg.RingConfig.HeartbeatTimeout); err != nil {
+		if err := instance.IsReady(selfObservedAt, i.cfg.RingConfig.HeartbeatTimeout); err != nil {
 			return err
 		}
 	}

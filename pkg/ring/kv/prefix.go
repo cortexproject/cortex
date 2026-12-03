@@ -58,6 +58,11 @@ func (c *prefixedKVClient) Get(ctx context.Context, key string) (any, error) {
 	return c.client.Get(ctx, c.prefix+key)
 }
 
+// GetInstance implements InstanceGetter.
+func (c *prefixedKVClient) GetInstance(ctx context.Context, key, instanceID string) (any, time.Time, error) {
+	return GetInstance(ctx, c.client, c.prefix+key, instanceID)
+}
+
 // Delete removes a given object from its key.
 func (c *prefixedKVClient) Delete(ctx context.Context, key string) error {
 	return c.client.Delete(ctx, c.prefix+key)

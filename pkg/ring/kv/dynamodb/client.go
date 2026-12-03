@@ -2,6 +2,7 @@ package dynamodb
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"sync"
@@ -112,6 +113,30 @@ func (c *Client) Get(ctx context.Context, key string) (any, error) {
 	c.updateStaleData(key, res, time.Now().UTC())
 
 	return res, nil
+}
+
+// GetInstance reads the one row of key whose sort key is instanceID. It did not
+// observe the other rows, so it leaves the data and the time that the client
+// keeps for the whole key (see LastUpdateTime) as they are.
+func (c *Client) GetInstance(ctx context.Context, key, instanceID string) (any, time.Time, error) {
+	if instanceID == "" {
+		// An empty sort key would read every row of the key.
+		return nil, time.Time{}, errors.New("instance ID is empty")
+	}
+
+	resp, _, err := c.kv.Query(ctx, dynamodbKey{primaryKey: key, sortKey: instanceID}, false)
+	if err != nil {
+		level.Warn(c.logger).Log("msg", "error GetInstance", "key", key, "instance", instanceID, "err", err)
+		return nil, time.Time{}, err
+	}
+	observedAt := time.Now().UTC()
+
+	res, err := c.decodeMultikey(resp)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+
+	return res, observedAt, nil
 }
 
 func (c *Client) Delete(ctx context.Context, key string) error {

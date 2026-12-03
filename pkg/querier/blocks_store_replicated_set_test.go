@@ -18,6 +18,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/ring"
 	"github.com/cortexproject/cortex/pkg/ring/kv/consul"
 	cortex_tsdb "github.com/cortexproject/cortex/pkg/storage/tsdb"
+	"github.com/cortexproject/cortex/pkg/storegateway"
 	"github.com/cortexproject/cortex/pkg/util"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	"github.com/cortexproject/cortex/pkg/util/services"
@@ -584,7 +585,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor(t *testing.T) {
 			}
 
 			reg := prometheus.NewPedanticRegistry()
-			s, err := newBlocksStoreReplicationSet(r, testData.shardingStrategy, noLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, testData.zoneAwarenessEnabled, true)
+			s, err := newBlocksStoreReplicationSet(r, testData.shardingStrategy, noLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, testData.zoneAwarenessEnabled, true, storegateway.ReplicationFactorTiers{})
 			require.NoError(t, err)
 			require.NoError(t, services.StartAndAwaitRunning(ctx, s))
 			defer services.StopAndAwaitTerminated(ctx, s) //nolint:errcheck
@@ -595,7 +596,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor(t *testing.T) {
 				return err == nil && len(all.Instances) > 0
 			})
 
-			clients, err := s.GetClientsFor(userID, testData.queryBlocks, testData.exclude, testData.attemptedBlocksZones)
+			clients, err := s.GetClientsFor(userID, testData.queryBlocks, nil, testData.exclude, testData.attemptedBlocksZones)
 			assert.Equal(t, testData.expectedErr, err)
 
 			if testData.expectedErr == nil {
@@ -646,7 +647,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ShouldSupportRandomLoadBalancin
 
 	limits := &blocksStoreLimitsMock{}
 	reg := prometheus.NewPedanticRegistry()
-	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, randomLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, false, false)
+	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, randomLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, false, false, storegateway.ReplicationFactorTiers{})
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(ctx, s))
 	defer services.StopAndAwaitTerminated(ctx, s) //nolint:errcheck
@@ -662,7 +663,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ShouldSupportRandomLoadBalancin
 	distribution := map[string]int{}
 
 	for range numRuns {
-		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, nil)
+		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, clients, 1)
 
@@ -676,6 +677,99 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ShouldSupportRandomLoadBalancin
 		// Ensure that the number of times each client is returned is above
 		// the 80% of the perfect even distribution.
 		assert.Greaterf(t, float64(count), (float64(numRuns)/float64(numInstances))*0.8, "store-gateway address: %s", addr)
+	}
+}
+
+func TestBlocksStoreReplicationSet_GetClientsFor_ShouldUseReplicationFactorTiers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		numRuns      = 1000
+		numInstances = 12
+	)
+
+	ctx := context.Background()
+	userID := "user-A"
+	now := time.Now()
+	rfTiers := storegateway.ReplicationFactorTiers{
+		RecentMaxAge:            7 * 24 * time.Hour,
+		RecentReplicationFactor: 9,
+		MidMaxAge:               30 * 24 * time.Hour,
+		MidReplicationFactor:    6,
+	}
+
+	recentBlock := ulid.MustNew(1, nil)
+	pastRecentBoundaryBlock := ulid.MustNew(2, nil)
+	midBlock := ulid.MustNew(3, nil)
+	oldBlock := ulid.MustNew(4, nil)
+	unknownMaxTimeBlock := ulid.MustNew(5, nil)
+
+	blockMaxTimes := map[ulid.ULID]int64{
+		recentBlock: now.Add(-2 * 24 * time.Hour).UnixMilli(),
+		// Just past the recent tier, so the querier already treats it as mid.
+		pastRecentBoundaryBlock: now.Add(-7*24*time.Hour - 10*time.Minute).UnixMilli(),
+		midBlock:                now.Add(-20 * 24 * time.Hour).UnixMilli(),
+		oldBlock:                now.Add(-60 * 24 * time.Hour).UnixMilli(),
+	}
+	expectedCandidates := map[ulid.ULID]int{
+		recentBlock:             9,
+		pastRecentBoundaryBlock: 6,
+		midBlock:                6,
+		oldBlock:                3,
+		unknownMaxTimeBlock:     3,
+	}
+
+	ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	tg := ring.NewRandomTokenGenerator()
+	require.NoError(t, ringStore.CAS(ctx, "test", func(in any) (any, bool, error) {
+		d := ring.NewDesc()
+		for n := 1; n <= numInstances; n++ {
+			id := fmt.Sprintf("instance-%d", n)
+			d.AddIngester(id, fmt.Sprintf("127.0.0.%d", n), "", tg.GenerateTokens(d, id, "", storegateway.RingNumTokens, true, false), ring.ACTIVE, now)
+		}
+		return d, true, nil
+	}))
+
+	ringCfg := ring.Config{}
+	flagext.DefaultValues(&ringCfg)
+	ringCfg.ReplicationFactor = 3
+
+	r, err := ring.NewWithStoreClientAndStrategy(ringCfg, "test", "test", ringStore, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, nil)
+	require.NoError(t, err)
+
+	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, randomLoadBalancing, &blocksStoreLimitsMock{}, ClientConfig{}, log.NewNopLogger(), prometheus.NewPedanticRegistry(), false, false, rfTiers)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, s))
+	defer services.StopAndAwaitTerminated(ctx, s) //nolint:errcheck
+
+	test.Poll(t, time.Second, numInstances, func() any {
+		all, err := r.GetAllHealthy(ring.Read)
+		if err != nil {
+			return 0
+		}
+		return len(all.Instances)
+	})
+
+	for blockID, expected := range expectedCandidates {
+		// Random load balancing, so enough runs reach every candidate.
+		candidates := map[string]struct{}{}
+		for range numRuns {
+			clients, err := s.GetClientsFor(userID, []ulid.ULID{blockID}, blockMaxTimes, nil, nil)
+			require.NoError(t, err)
+			for addr := range getStoreGatewayClientAddrs(clients) {
+				candidates[addr] = struct{}{}
+			}
+		}
+		assert.Len(t, candidates, expected, "block %s", blockID)
+
+		// Store-gateways still hold it at the recent tier's replication factor.
+		owners, err := r.GetWithReplicationFactor(cortex_tsdb.HashBlockID(blockID), storegateway.BlocksRead, rfTiers.RecentReplicationFactor, nil, nil, nil)
+		require.NoError(t, err)
+		for addr := range candidates {
+			assert.True(t, owners.Includes(addr), "block %s: %s is not an owner at the recent tier replication factor", blockID, addr)
+		}
 	}
 }
 
@@ -715,7 +809,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ZoneAwareness(t *testing.T) {
 
 	limits := &blocksStoreLimitsMock{}
 	reg := prometheus.NewPedanticRegistry()
-	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, randomLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, true, false)
+	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, randomLoadBalancing, limits, ClientConfig{}, log.NewNopLogger(), reg, true, false, storegateway.ReplicationFactorTiers{})
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(ctx, s))
 	defer services.StopAndAwaitTerminated(ctx, s) //nolint:errcheck
@@ -737,7 +831,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ZoneAwareness(t *testing.T) {
 		attemptedBlocksZone := map[ulid.ULID]map[string]int{
 			block1: blocksMap[i%3],
 		}
-		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, attemptedBlocksZone)
+		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, nil, attemptedBlocksZone)
 		require.NoError(t, err)
 		require.Len(t, clients, 1)
 		for c := range clients {
@@ -781,7 +875,7 @@ func TestBlocksStoreReplicationSet_SubservicesWatcherIsInitialised(t *testing.T)
 	r, err := ring.NewWithStoreClientAndStrategy(ringCfg, "test", "test", ringStore, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, nil)
 	require.NoError(t, err)
 
-	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, noLoadBalancing, &blocksStoreLimitsMock{}, ClientConfig{}, log.NewNopLogger(), prometheus.NewPedanticRegistry(), false, false)
+	s, err := newBlocksStoreReplicationSet(r, util.ShardingStrategyDefault, noLoadBalancing, &blocksStoreLimitsMock{}, ClientConfig{}, log.NewNopLogger(), prometheus.NewPedanticRegistry(), false, false, storegateway.ReplicationFactorTiers{})
 	require.NoError(t, err)
 	require.NotNil(t, s.subservicesWatcher)
 }

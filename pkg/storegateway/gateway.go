@@ -97,6 +97,10 @@ func (cfg *Config) Validate(limits validation.Limits, monitoredResources flagext
 		if cfg.ShardingStrategy == util.ShardingStrategyShuffle && limits.StoreGatewayTenantShardSize <= 0 {
 			return errInvalidTenantShardSize
 		}
+
+		if err := cfg.ShardingRing.ToReplicationFactorTiers().Validate(); err != nil {
+			return err
+		}
 	}
 
 	if err := cfg.HedgedRequest.Validate(); err != nil {
@@ -228,9 +232,9 @@ func newStoreGateway(gatewayCfg Config, storageCfg cortex_tsdb.BlocksStorageConf
 		// Instance the right strategy.
 		switch gatewayCfg.ShardingStrategy {
 		case util.ShardingStrategyDefault:
-			shardingStrategy = NewDefaultShardingStrategy(g.ring, lifecyclerCfg.Addr, logger, allowedTenants)
+			shardingStrategy = NewDefaultShardingStrategy(g.ring, lifecyclerCfg.Addr, logger, allowedTenants, gatewayCfg.ShardingRing.ToReplicationFactorTiers())
 		case util.ShardingStrategyShuffle:
-			shardingStrategy = NewShuffleShardingStrategy(g.ring, lifecyclerCfg.ID, lifecyclerCfg.Addr, limits, logger, allowedTenants, g.gatewayCfg.ShardingRing.ZoneStableShuffleSharding)
+			shardingStrategy = NewShuffleShardingStrategy(g.ring, lifecyclerCfg.ID, lifecyclerCfg.Addr, limits, logger, allowedTenants, g.gatewayCfg.ShardingRing.ZoneStableShuffleSharding, gatewayCfg.ShardingRing.ToReplicationFactorTiers())
 		default:
 			return nil, errInvalidShardingStrategy
 		}

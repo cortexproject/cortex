@@ -53,7 +53,10 @@ type ownedSeriesStripe struct {
 	tokens *roaring.Bitmap
 	// Series beyond the first with the same token.
 	extra map[uint32]uint32
-	total int64
+	// Removals that arrived before their series' add: the head can delete a
+	// series before its creator runs PostCreation.
+	pendingRemove map[uint32]uint32
+	total         int64
 
 	// Shared, read-only owned intervals; only meaningful when known.
 	known     bool
@@ -66,6 +69,7 @@ func newOwnedSeriesTracker() *ownedSeriesTracker {
 	for i := range t.stripes {
 		t.stripes[i].tokens = roaring.New()
 		t.stripes[i].extra = map[uint32]uint32{}
+		t.stripes[i].pendingRemove = map[uint32]uint32{}
 	}
 	return t
 }
@@ -78,6 +82,9 @@ func (t *ownedSeriesTracker) add(token uint32) {
 	s := t.stripe(token)
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
+	if len(s.pendingRemove) > 0 && decrementCount(s.pendingRemove, token) {
+		return // Its series is already deleted.
+	}
 	if !s.tokens.CheckedAdd(token) {
 		s.extra[token]++
 	}
@@ -93,14 +100,9 @@ func (t *ownedSeriesTracker) remove(token uint32) {
 	s := t.stripe(token)
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	if c, ok := s.extra[token]; ok {
-		if c == 1 {
-			delete(s.extra, token)
-		} else {
-			s.extra[token] = c - 1
-		}
-	} else if !s.tokens.CheckedRemove(token) {
-		return // Not tracked.
+	if !decrementCount(s.extra, token) && !s.tokens.CheckedRemove(token) {
+		s.pendingRemove[token]++ // Its add has not run yet.
+		return
 	}
 	s.total--
 	t.tracked.Dec()
@@ -108,6 +110,20 @@ func (t *ownedSeriesTracker) remove(token uint32) {
 		s.notOwned--
 		t.notOwned.Dec()
 	}
+}
+
+// decrementCount decrements token's count in m, reporting whether it had one.
+func decrementCount(m map[uint32]uint32, token uint32) bool {
+	c, ok := m[token]
+	if !ok {
+		return false
+	}
+	if c == 1 {
+		delete(m, token)
+	} else {
+		m[token] = c - 1
+	}
+	return true
 }
 
 // setRanges recounts the owned series if the ranges changed.

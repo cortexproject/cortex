@@ -200,6 +200,55 @@ func TestOwnedSeriesTracker_TokenCollision(t *testing.T) {
 	assert.Zero(t, tr.notOwned.Load())
 }
 
+// The head can delete a series before its creator runs PostCreation, so a
+// remove can arrive before its add; the pair must leave nothing tracked.
+func TestOwnedSeriesTracker_RemoveBeforeAdd(t *testing.T) {
+	const (
+		token = uint32(100)
+		other = uint32(500)
+	)
+	owned := []ring.TokenRange{{Start: 0, End: token}}
+
+	t.Run("untracked token", func(t *testing.T) {
+		tr := newOwnedSeriesTracker()
+		tr.setRanges(owned)
+		tr.remove(token)
+		tr.add(token)
+		assert.Equal(t, int64(0), tr.total())
+		assert.Zero(t, tr.notOwned.Load())
+		assert.False(t, tr.contains(token))
+
+		// A recount does not bring it back, and later series count normally.
+		tr.setRanges([]ring.TokenRange{{Start: 0, End: other + 1}})
+		assert.Equal(t, int64(0), tr.owned())
+		tr.add(token)
+		tr.add(other)
+		assert.Equal(t, int64(2), tr.total())
+		assert.True(t, tr.contains(token))
+	})
+
+	t.Run("twice", func(t *testing.T) {
+		tr := newOwnedSeriesTracker()
+		tr.remove(token)
+		tr.remove(token)
+		tr.add(token)
+		tr.add(token)
+		assert.Equal(t, int64(0), tr.total())
+		assert.False(t, tr.contains(token))
+	})
+
+	t.Run("colliding series tracked", func(t *testing.T) {
+		tr := newOwnedSeriesTracker()
+		tr.setRanges(owned)
+		tr.add(token)
+		tr.remove(token) // Removes the other series' copy; the add restores it.
+		tr.add(token)
+		assert.Equal(t, int64(1), tr.total())
+		assert.Equal(t, int64(1), tr.notOwned.Load())
+		assert.True(t, tr.contains(token))
+	})
+}
+
 func TestOwnedSeriesTracker_RecountMatchesBruteForce(t *testing.T) {
 	const (
 		tokens = 5000

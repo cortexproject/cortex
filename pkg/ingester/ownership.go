@@ -262,8 +262,10 @@ func (o *ownershipRefresher) refresh(ctx context.Context, userIDs []string) {
 	}
 	o.lastDesc = desc
 	o.tenants = tenants
-	o.publish(tenants)
+	// Recount owned series before publishing the new shares, so a scale-up
+	// never checks the old count against the new, smaller limit.
 	o.publishOwnedRanges(tenants)
+	o.publish(tenants)
 }
 
 // publishOwnedRanges updates the tenants' owned series trackers and reports them.

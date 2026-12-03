@@ -399,12 +399,10 @@ func Test_GetInstance(t *testing.T) {
 	c := NewClientMock(ddb, codecMock, TestLogger{}, prometheus.NewPedanticRegistry(), defaultPullTime, defaultBackoff)
 	codecMock.On("DecodeMultiKey").Return(descMock, nil)
 
-	before := time.Now().UTC()
-	value, observedAt, err := c.GetInstance(context.TODO(), key, "ing-a")
+	value, err := c.GetInstance(context.TODO(), key, "ing-a")
 
 	require.NoError(t, err)
 	require.EqualValues(t, descMock, value)
-	require.False(t, observedAt.Before(before))
 	require.Equal(t, map[string]types.Condition{primaryKey: equals(key), sortKey: equals("ing-a")}, conditions)
 
 	// The read saw one row, so the client keeps neither data nor a time for the whole key.
@@ -422,7 +420,7 @@ func Test_GetInstance_EmptyInstanceID(t *testing.T) {
 	c := NewClientMock(ddbMock, &CodecMock{}, TestLogger{}, prometheus.NewPedanticRegistry(), defaultPullTime, defaultBackoff)
 
 	// An empty sort key would read every row of the key.
-	_, _, err := c.GetInstance(context.TODO(), key, "")
+	_, err := c.GetInstance(context.TODO(), key, "")
 
 	require.Error(t, err)
 	ddbMock.AssertNotCalled(t, "Query")

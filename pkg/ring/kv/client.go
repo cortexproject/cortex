@@ -97,6 +97,13 @@ type Client interface {
 	// If the key does not exist, Get will return nil and no error.
 	Get(ctx context.Context, key string) (any, error)
 
+	// GetInstance reads the entry instanceID of the value stored under key, such
+	// as one member of a ring. A store that keeps a codec.MultiKey value as one
+	// entry per ID reads only that entry, and the value it returns holds only
+	// that entry. Any other store reads the whole value, like Get. The read
+	// might not refresh LastUpdateTime.
+	GetInstance(ctx context.Context, key, instanceID string) (any, error)
+
 	// Delete a specific key. Deletions are best-effort and no error will
 	// be returned if the key does not exist.
 	Delete(ctx context.Context, key string) error
@@ -118,39 +125,6 @@ type Client interface {
 
 	// LastUpdateTime returns the time a key was last sync by the kv store
 	LastUpdateTime(key string) time.Time
-}
-
-// InstanceGetter is implemented by clients that can read one instance of a
-// multi-key value, such as one member of a ring, without reading the others.
-// Call it through GetInstance.
-type InstanceGetter interface {
-	// GetInstance reads the entry instanceID of the value stored under key. The
-	// value has the type that Get returns and can hold only that entry. The time
-	// is when the read observed the store.
-	GetInstance(ctx context.Context, key, instanceID string) (value any, observedAt time.Time, err error)
-}
-
-// Without these, a signature change would compile and silently fall back to Get.
-var (
-	_ InstanceGetter = (*dynamodb.Client)(nil)
-	_ InstanceGetter = (*MultiClient)(nil)
-	_ InstanceGetter = (*prefixedKVClient)(nil)
-	_ InstanceGetter = metrics{}
-)
-
-// GetInstance reads the entry instanceID of the value stored under key. A
-// client that cannot read one entry reads the whole value with Get, and the
-// time is then its LastUpdateTime for the key.
-func GetInstance(ctx context.Context, c Client, key, instanceID string) (any, time.Time, error) {
-	if ig, ok := c.(InstanceGetter); ok {
-		return ig.GetInstance(ctx, key, instanceID)
-	}
-
-	value, err := c.Get(ctx, key)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return value, c.LastUpdateTime(key), nil
 }
 
 // NewClient creates a new Client based on the config,

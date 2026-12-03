@@ -514,6 +514,10 @@ func (m *MockClient) Get(ctx context.Context, key string) (any, error) {
 	return nil, nil
 }
 
+func (m *MockClient) GetInstance(ctx context.Context, key, _ string) (any, error) {
+	return m.Get(ctx, key)
+}
+
 func (m *MockClient) Delete(ctx context.Context, key string) error {
 	if m.DeleteFunc != nil {
 		return m.DeleteFunc(ctx, key)
@@ -734,24 +738,24 @@ func (s *oneRowStore) Get(ctx context.Context, key string) (any, error) {
 
 func (s *oneRowStore) LastUpdateTime(string) time.Time { return s.lastFullRead }
 
-func (s *oneRowStore) GetInstance(ctx context.Context, key, instanceID string) (any, time.Time, error) {
+func (s *oneRowStore) GetInstance(ctx context.Context, key, instanceID string) (any, error) {
 	s.oneRowReads++
 	if s.readErr != nil {
-		return nil, time.Time{}, s.readErr
+		return nil, s.readErr
 	}
 	value, err := s.Client.Get(ctx, key)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	row := NewDesc()
 	if instance, ok := value.(*Desc).Ingesters[instanceID]; ok {
 		row.Ingesters[instanceID] = instance
 	}
-	return row, time.Now(), nil
+	return row, nil
 }
 
 // The self-only readiness check reads one row when the KV store can, and it
-// measures the heartbeat age from the time of that read. The time of the last
+// measures the heartbeat age from the time of the check. The time of the last
 // read of the whole ring can be older, or unset, and must not decide the answer.
 func TestCheckReady_SelfOnlyReadsOneRow(t *testing.T) {
 	now := time.Now()

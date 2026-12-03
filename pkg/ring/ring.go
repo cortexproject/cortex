@@ -44,6 +44,10 @@ type ReadRing interface {
 	// to avoid memory allocation; can be nil, or created with ring.MakeBuffersForGet().
 	Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error)
 
+	// GetWithReplicationFactor is like Get, but uses the given replication factor
+	// instead of the configured one. A replication factor <= 0 uses the configured one.
+	GetWithReplicationFactor(key uint32, op Operation, replicationFactor int, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error)
+
 	// GetAllHealthy returns all healthy instances in the ring, for the given operation.
 	// This function doesn't check if the quorum is honored, so doesn't fail if the number
 	// of unhealthy instances is greater than the tolerated max unavailable.
@@ -432,6 +436,21 @@ func (r *Ring) lastUpdateTime() time.Time {
 // - Stability: given the same ring, two invocations returns the same set for same operation.
 // - Consistency: adding/removing 1 instance from the ring returns set with no more than 1 difference for same operation.
 func (r *Ring) Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error) {
+	return r.GetWithReplicationFactor(key, op, r.cfg.ReplicationFactor, bufDescs, bufHosts, bufZones)
+}
+
+// GetWithReplicationFactor is like Get, but uses the given replication factor instead
+// of the one the ring was configured with. A replication factor <= 0 falls back to the
+// configured one.
+//
+// Instances are picked by walking the ring from the key's token, so for the same key
+// and ring the instances returned for a smaller replication factor are a subset of the
+// ones returned for a larger replication factor.
+func (r *Ring) GetWithReplicationFactor(key uint32, op Operation, replicationFactor int, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error) {
+	if replicationFactor <= 0 {
+		replicationFactor = r.cfg.ReplicationFactor
+	}
+
 	r.mtx.RLock()
 	defer r.mtx.RUnlock()
 	if r.ringDesc == nil || len(r.ringTokens) == 0 {
@@ -439,12 +458,12 @@ func (r *Ring) Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts [
 	}
 
 	var (
-		replicationFactor      = r.cfg.ReplicationFactor
-		instances              = bufDescs[:0]
-		start                  = searchToken(r.ringTokens, key)
-		iterations             = 0
-		maxInstancePerZone     = replicationFactor / len(r.ringZones)
-		zonesWithExtraInstance = replicationFactor % len(r.ringZones)
+		requestedReplicationFactor = replicationFactor
+		instances                  = bufDescs[:0]
+		start                      = searchToken(r.ringTokens, key)
+		iterations                 = 0
+		maxInstancePerZone         = replicationFactor / len(r.ringZones)
+		zonesWithExtraInstance     = replicationFactor % len(r.ringZones)
 
 		// We use a slice instead of a map because it's faster to search within a
 		// slice than lookup a map for a very low number of items.
@@ -506,7 +525,7 @@ func (r *Ring) Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts [
 		instances = append(instances, instance)
 	}
 
-	healthyInstances, maxFailure, err := r.strategy.Filter(instances, op, r.cfg.ReplicationFactor, r.cfg.HeartbeatTimeout, r.cfg.ZoneAwarenessEnabled, r.lastUpdateTime())
+	healthyInstances, maxFailure, err := r.strategy.Filter(instances, op, requestedReplicationFactor, r.cfg.HeartbeatTimeout, r.cfg.ZoneAwarenessEnabled, r.lastUpdateTime())
 	if err != nil {
 		return ReplicationSet{}, err
 	}

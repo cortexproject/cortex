@@ -3,6 +3,7 @@ package storegateway
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
@@ -91,14 +92,16 @@ type DefaultShardingStrategy struct {
 	instanceAddr   string
 	logger         log.Logger
 	allowedTenants *users.AllowedTenants
+	rfTiers        ReplicationFactorTiers
 }
 
 // NewDefaultShardingStrategy creates DefaultShardingStrategy.
-func NewDefaultShardingStrategy(r *ring.Ring, instanceAddr string, logger log.Logger, allowedTenants *users.AllowedTenants) *DefaultShardingStrategy {
+func NewDefaultShardingStrategy(r *ring.Ring, instanceAddr string, logger log.Logger, allowedTenants *users.AllowedTenants, rfTiers ReplicationFactorTiers) *DefaultShardingStrategy {
 	return &DefaultShardingStrategy{
 		r:            r,
 		instanceAddr: instanceAddr,
 		logger:       logger,
+		rfTiers:      rfTiers,
 
 		allowedTenants: allowedTenants,
 	}
@@ -111,7 +114,7 @@ func (s *DefaultShardingStrategy) FilterUsers(_ context.Context, userIDs []strin
 
 // FilterBlocks implements ShardingStrategy.
 func (s *DefaultShardingStrategy) FilterBlocks(_ context.Context, _ string, metas map[ulid.ULID]*metadata.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec) error {
-	filterBlocksByRingSharding(s.r, s.instanceAddr, metas, loaded, synced, s.logger)
+	filterBlocksByRingSharding(s.r, s.instanceAddr, metas, loaded, synced, s.logger, s.rfTiers)
 	return nil
 }
 
@@ -119,7 +122,7 @@ func (s *DefaultShardingStrategy) OwnBlock(_ string, meta metadata.Meta) (bool, 
 	key := cortex_tsdb.HashBlockID(meta.ULID)
 
 	// Check if the block is owned by the store-gateway
-	set, err := s.r.Get(key, BlocksOwnerSync, nil, nil, nil)
+	set, err := s.r.GetWithReplicationFactor(key, BlocksOwnerSync, storeGatewayReplicationFactor(s.rfTiers, meta.MaxTime), nil, nil, nil)
 	if err != nil {
 		return false, err
 	}
@@ -137,16 +140,18 @@ type ShuffleShardingStrategy struct {
 
 	zoneStableShuffleSharding bool
 	allowedTenants            *users.AllowedTenants
+	rfTiers                   ReplicationFactorTiers
 }
 
 // NewShuffleShardingStrategy makes a new ShuffleShardingStrategy.
-func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, limits ShardingLimits, logger log.Logger, allowedTenants *users.AllowedTenants, zoneStableShuffleSharding bool) *ShuffleShardingStrategy {
+func NewShuffleShardingStrategy(r *ring.Ring, instanceID, instanceAddr string, limits ShardingLimits, logger log.Logger, allowedTenants *users.AllowedTenants, zoneStableShuffleSharding bool, rfTiers ReplicationFactorTiers) *ShuffleShardingStrategy {
 	return &ShuffleShardingStrategy{
 		r:            r,
 		instanceID:   instanceID,
 		instanceAddr: instanceAddr,
 		limits:       limits,
 		logger:       logger,
+		rfTiers:      rfTiers,
 
 		zoneStableShuffleSharding: zoneStableShuffleSharding,
 		allowedTenants:            allowedTenants,
@@ -171,7 +176,7 @@ func (s *ShuffleShardingStrategy) FilterUsers(_ context.Context, userIDs []strin
 // FilterBlocks implements ShardingStrategy.
 func (s *ShuffleShardingStrategy) FilterBlocks(_ context.Context, userID string, metas map[ulid.ULID]*metadata.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec) error {
 	subRing := GetShuffleShardingSubring(s.r, userID, s.limits, s.zoneStableShuffleSharding)
-	filterBlocksByRingSharding(subRing, s.instanceAddr, metas, loaded, synced, s.logger)
+	filterBlocksByRingSharding(subRing, s.instanceAddr, metas, loaded, synced, s.logger, s.rfTiers)
 	return nil
 }
 
@@ -180,21 +185,35 @@ func (s *ShuffleShardingStrategy) OwnBlock(userID string, meta metadata.Meta) (b
 	key := cortex_tsdb.HashBlockID(meta.ULID)
 
 	// Check if the block is owned by the store-gateway
-	set, err := subRing.Get(key, BlocksOwnerSync, nil, nil, nil)
+	set, err := subRing.GetWithReplicationFactor(key, BlocksOwnerSync, storeGatewayReplicationFactor(s.rfTiers, meta.MaxTime), nil, nil, nil)
 	if err != nil {
 		return false, err
 	}
 	return set.Includes(s.instanceAddr), nil
 }
 
-func filterBlocksByRingSharding(r ring.ReadRing, instanceAddr string, metas map[ulid.ULID]*metadata.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec, logger log.Logger) {
+// replicationFactorTierGracePeriod is how much longer a store-gateway keeps a block at the
+// replication factor of a younger tier, after the querier has already moved it to the next
+// (lower) tier. The owners for a lower replication factor are a subset of the owners for a
+// higher one, so during this window the querier only queries store-gateways that still have
+// the block loaded, even if the store-gateway and querier clocks or sync timings differ.
+const replicationFactorTierGracePeriod = time.Hour
+
+// storeGatewayReplicationFactor returns the replication factor the store-gateway uses for a
+// block with the given MaxTime. 0 means the ring's configured replication factor.
+func storeGatewayReplicationFactor(tiers ReplicationFactorTiers, blockMaxTime int64) int {
+	return tiers.ReplicationFactorFor(blockMaxTime, time.Now().Add(-replicationFactorTierGracePeriod))
+}
+
+func filterBlocksByRingSharding(r ring.ReadRing, instanceAddr string, metas map[ulid.ULID]*metadata.Meta, loaded map[ulid.ULID]struct{}, synced block.GaugeVec, logger log.Logger, rfTiers ReplicationFactorTiers) {
 	bufDescs, bufHosts, bufZones := ring.MakeBuffersForGet()
 
-	for blockID := range metas {
+	for blockID, meta := range metas {
 		key := cortex_tsdb.HashBlockID(blockID)
+		replicationFactor := storeGatewayReplicationFactor(rfTiers, meta.MaxTime)
 
 		// Check if the block is owned by the store-gateway
-		set, err := r.Get(key, BlocksOwnerSync, bufDescs, bufHosts, bufZones)
+		set, err := r.GetWithReplicationFactor(key, BlocksOwnerSync, replicationFactor, bufDescs, bufHosts, bufZones)
 
 		// If an error occurs while checking the ring, we keep the previously loaded blocks.
 		if err != nil {
@@ -221,7 +240,7 @@ func filterBlocksByRingSharding(r ring.ReadRing, instanceAddr string, metas map[
 		// for queries.
 		if _, ok := loaded[blockID]; ok {
 			// The ring Get() returns an error if there's no available instance.
-			if _, err := r.Get(key, BlocksOwnerRead, bufDescs, bufHosts, bufZones); err != nil {
+			if _, err := r.GetWithReplicationFactor(key, BlocksOwnerRead, replicationFactor, bufDescs, bufHosts, bufZones); err != nil {
 				// Keep the block.
 				continue
 			}

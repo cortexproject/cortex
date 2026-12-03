@@ -933,6 +933,72 @@ func TestRing_Get_ExtendedReplicationSet(t *testing.T) {
 	}
 }
 
+func TestRing_GetWithReplicationFactor(t *testing.T) {
+	const numOfTokensToTest = 1000
+	g := NewRandomTokenGenerator()
+
+	tests := map[string]struct {
+		numOfZones int
+	}{
+		"zone awareness disabled": {numOfZones: 0},
+		"zone awareness enabled":  {numOfZones: 3},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ringDesc := &Desc{Ingesters: generateRingInstances(30, testData.numOfZones, 128)}
+			ring := Ring{
+				cfg: Config{
+					HeartbeatTimeout:     time.Hour,
+					ZoneAwarenessEnabled: testData.numOfZones > 0,
+					ReplicationFactor:    3,
+				},
+				ringDesc:            ringDesc,
+				ringTokens:          ringDesc.GetTokens(),
+				ringTokensByZone:    ringDesc.getTokensByZone(),
+				ringInstanceByToken: ringDesc.getTokensInfo(),
+				ringZones:           getZones(ringDesc.getTokensByZone()),
+				strategy:            NewDefaultReplicationStrategy(),
+				KVClient:            &MockClient{},
+			}
+
+			for _, key := range g.GenerateTokens(NewDesc(), "", "", numOfTokensToTest, true) {
+				// Do not reuse buffers across calls because we compare the returned sets.
+				defaultSet, err := ring.Get(key, Write, nil, nil, nil)
+				require.NoError(t, err)
+
+				// A replication factor <= 0 falls back to the configured one.
+				zeroSet, err := ring.GetWithReplicationFactor(key, Write, 0, nil, nil, nil)
+				require.NoError(t, err)
+				assert.Equal(t, defaultSet, zeroSet)
+
+				smallSet, err := ring.GetWithReplicationFactor(key, Write, 3, nil, nil, nil)
+				require.NoError(t, err)
+				assert.Equal(t, defaultSet, smallSet)
+
+				largeSet, err := ring.GetWithReplicationFactor(key, Write, 9, nil, nil, nil)
+				require.NoError(t, err)
+				require.Len(t, largeSet.Instances, 9)
+				assert.Equal(t, 4, largeSet.MaxErrors)
+
+				// The instances for the smaller replication factor are a subset of the
+				// instances for the larger one.
+				for _, instance := range smallSet.Instances {
+					assert.True(t, largeSet.Includes(instance.Addr), "instance %s missing from the larger replication set", instance.Addr)
+				}
+
+				if testData.numOfZones > 0 {
+					instancesPerZone := map[string]int{}
+					for _, instance := range largeSet.Instances {
+						instancesPerZone[instance.Zone]++
+					}
+					assert.Equal(t, map[string]int{"zone-0": 3, "zone-1": 3, "zone-2": 3}, instancesPerZone)
+				}
+			}
+		})
+	}
+}
+
 func TestRing_GetAllHealthy(t *testing.T) {
 	const heartbeatTimeout = time.Minute
 	now := time.Now()

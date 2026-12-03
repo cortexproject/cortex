@@ -9634,6 +9634,32 @@
               },
               "type": "object"
             },
+            "mid_max_age": {
+              "default": "0s",
+              "description": "Blocks whose most recent sample is younger than this, and that are not covered by -store-gateway.sharding-ring.recent-max-age, are replicated with -store-gateway.sharding-ring.mid-replication-factor instead of -store-gateway.sharding-ring.replication-factor. Must be greater than -store-gateway.sharding-ring.recent-max-age when both are set. 0 to disable. This option needs be set both on the store-gateway and querier when running in microservices mode.",
+              "type": "string",
+              "x-cli-flag": "store-gateway.sharding-ring.mid-max-age",
+              "x-format": "duration"
+            },
+            "mid_replication_factor": {
+              "default": 0,
+              "description": "The replication factor to use for blocks younger than -store-gateway.sharding-ring.mid-max-age. This option needs be set both on the store-gateway and querier when running in microservices mode.",
+              "type": "number",
+              "x-cli-flag": "store-gateway.sharding-ring.mid-replication-factor"
+            },
+            "recent_max_age": {
+              "default": "0s",
+              "description": "Blocks whose most recent sample is younger than this are replicated with -store-gateway.sharding-ring.recent-replication-factor instead of -store-gateway.sharding-ring.replication-factor. 0 to disable. This option needs be set both on the store-gateway and querier when running in microservices mode.",
+              "type": "string",
+              "x-cli-flag": "store-gateway.sharding-ring.recent-max-age",
+              "x-format": "duration"
+            },
+            "recent_replication_factor": {
+              "default": 0,
+              "description": "The replication factor to use for blocks younger than -store-gateway.sharding-ring.recent-max-age. This option needs be set both on the store-gateway and querier when running in microservices mode.",
+              "type": "number",
+              "x-cli-flag": "store-gateway.sharding-ring.recent-replication-factor"
+            },
             "replication_factor": {
               "default": 3,
               "description": "The replication factor to use when sharding blocks. This option needs be set both on the store-gateway and querier when running in microservices mode.",

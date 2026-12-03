@@ -12,6 +12,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -271,7 +272,7 @@ func TestDefaultShardingStrategy(t *testing.T) {
 			require.NoError(t, ring.WaitInstanceState(ctx, r, "instance-1", ring.ACTIVE))
 
 			for instanceAddr, expectedBlocks := range testData.expectedBlocks {
-				filter := NewDefaultShardingStrategy(r, instanceAddr, log.NewNopLogger(), nil)
+				filter := NewDefaultShardingStrategy(r, instanceAddr, log.NewNopLogger(), nil, ReplicationFactorTiers{})
 				for _, block := range expectedBlocks {
 					owned, err := filter.OwnBlock("user-1", metadata.Meta{ULID: block})
 					require.NoError(t, err)
@@ -652,13 +653,13 @@ func TestShuffleShardingStrategy(t *testing.T) {
 
 				// Assert on filter users.
 				for _, expected := range testData.expectedUsers {
-					filter := NewShuffleShardingStrategy(r, expected.instanceID, expected.instanceAddr, testData.limits, log.NewNopLogger(), allowedTenants, zoneStableShuffleSharding) //nolint:govet
+					filter := NewShuffleShardingStrategy(r, expected.instanceID, expected.instanceAddr, testData.limits, log.NewNopLogger(), allowedTenants, zoneStableShuffleSharding, ReplicationFactorTiers{}) //nolint:govet
 					assert.Equal(t, expected.users, filter.FilterUsers(ctx, []string{userID}))
 				}
 
 				// Assert on filter blocks.
 				for _, expected := range testData.expectedBlocks {
-					filter := NewShuffleShardingStrategy(r, expected.instanceID, expected.instanceAddr, testData.limits, log.NewNopLogger(), allowedTenants, zoneStableShuffleSharding) //nolint:govet
+					filter := NewShuffleShardingStrategy(r, expected.instanceID, expected.instanceAddr, testData.limits, log.NewNopLogger(), allowedTenants, zoneStableShuffleSharding, ReplicationFactorTiers{}) //nolint:govet
 					for _, block := range expected.blocks {
 						owned, err := filter.OwnBlock(userID, metadata.Meta{ULID: block})
 						require.NoError(t, err)
@@ -736,7 +737,7 @@ func TestDefaultShardingStrategy_OwnBlock(t *testing.T) {
 
 	// Wait until the ring client has synced.
 	require.NoError(t, ring.WaitInstanceState(ctx, r, "instance-1", ring.ACTIVE))
-	filter := NewDefaultShardingStrategy(r, "127.0.0.1", log.NewNopLogger(), nil)
+	filter := NewDefaultShardingStrategy(r, "127.0.0.1", log.NewNopLogger(), nil, ReplicationFactorTiers{})
 	owned, err := filter.OwnBlock("", metadata.Meta{ULID: block1})
 	require.NoError(t, err)
 	require.True(t, owned)
@@ -745,7 +746,7 @@ func TestDefaultShardingStrategy_OwnBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, owned)
 
-	filter2 := NewDefaultShardingStrategy(r, "127.0.0.2", log.NewNopLogger(), nil)
+	filter2 := NewDefaultShardingStrategy(r, "127.0.0.2", log.NewNopLogger(), nil, ReplicationFactorTiers{})
 	owned, err = filter2.OwnBlock("", metadata.Meta{ULID: block2})
 	require.NoError(t, err)
 	require.True(t, owned)
@@ -788,8 +789,8 @@ func TestShuffleShardingStrategy_OwnBlock(t *testing.T) {
 
 	// Wait until the ring client has synced.
 	require.NoError(t, ring.WaitInstanceState(ctx, r, "instance-1", ring.ACTIVE))
-	filter := NewShuffleShardingStrategy(r, "instance-1", "127.0.0.1", limits, log.NewNopLogger(), nil, true)
-	filter2 := NewShuffleShardingStrategy(r, "instance-2", "127.0.0.2", limits, log.NewNopLogger(), nil, true)
+	filter := NewShuffleShardingStrategy(r, "instance-1", "127.0.0.1", limits, log.NewNopLogger(), nil, true, ReplicationFactorTiers{})
+	filter2 := NewShuffleShardingStrategy(r, "instance-2", "127.0.0.2", limits, log.NewNopLogger(), nil, true, ReplicationFactorTiers{})
 
 	owned, err := filter.OwnBlock("user-1", metadata.Meta{ULID: block1})
 	require.NoError(t, err)
@@ -855,4 +856,86 @@ func TestShardingBlockLifecycleCallbackAdapter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDefaultShardingStrategy_FilterBlocks_ReplicationFactorTiers(t *testing.T) {
+	t.Parallel()
+
+	const numInstances = 12
+
+	var (
+		ctx          = context.Background()
+		now          = time.Now()
+		registeredAt = now
+		tg           = ring.NewRandomTokenGenerator()
+		rfTiers      = ReplicationFactorTiers{
+			RecentMaxAge:            7 * 24 * time.Hour,
+			RecentReplicationFactor: 9,
+			MidMaxAge:               30 * 24 * time.Hour,
+			MidReplicationFactor:    6,
+		}
+	)
+
+	// Blocks of different ages. The ULIDs are only used to hash the block to the ring.
+	blocks := map[string]*metadata.Meta{
+		"recent": {BlockMeta: tsdb.BlockMeta{ULID: ulid.MustNew(1, nil), MaxTime: now.Add(-2 * 24 * time.Hour).UnixMilli()}},
+		// Just past the recent tier boundary, but within the grace period: the store-gateway
+		// still treats it as a recent block so that it keeps the block loaded after the
+		// querier has already moved it to the mid tier.
+		"recent-in-grace-period": {BlockMeta: tsdb.BlockMeta{ULID: ulid.MustNew(2, nil), MaxTime: now.Add(-7*24*time.Hour - replicationFactorTierGracePeriod/2).UnixMilli()}},
+		"mid":                    {BlockMeta: tsdb.BlockMeta{ULID: ulid.MustNew(3, nil), MaxTime: now.Add(-20 * 24 * time.Hour).UnixMilli()}},
+		"old":                    {BlockMeta: tsdb.BlockMeta{ULID: ulid.MustNew(4, nil), MaxTime: now.Add(-60 * 24 * time.Hour).UnixMilli()}},
+	}
+	expectedOwners := map[string]int{
+		"recent":                 9,
+		"recent-in-grace-period": 9,
+		"mid":                    6,
+		"old":                    3,
+	}
+
+	store, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	require.NoError(t, store.CAS(ctx, "test", func(in any) (any, bool, error) {
+		d := ring.NewDesc()
+		for i := 1; i <= numInstances; i++ {
+			id := fmt.Sprintf("instance-%d", i)
+			d.AddIngester(id, fmt.Sprintf("127.0.0.%d", i), "", tg.GenerateTokens(d, id, "", RingNumTokens, true), ring.ACTIVE, registeredAt)
+		}
+		return d, true, nil
+	}))
+
+	r, err := ring.NewWithStoreClientAndStrategy(ring.Config{ReplicationFactor: 3, HeartbeatTimeout: time.Minute}, "test", "test", store, ring.NewIgnoreUnhealthyInstancesReplicationStrategy(), nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, r))
+	defer services.StopAndAwaitTerminated(ctx, r) //nolint:errcheck
+	require.NoError(t, ring.WaitInstanceState(ctx, r, "instance-1", ring.ACTIVE))
+
+	// Count, for each block, how many store-gateways keep it after filtering.
+	owners := map[string]int{}
+	for i := 1; i <= numInstances; i++ {
+		filter := NewDefaultShardingStrategy(r, fmt.Sprintf("127.0.0.%d", i), log.NewNopLogger(), nil, rfTiers)
+
+		metas := map[ulid.ULID]*metadata.Meta{}
+		for _, meta := range blocks {
+			metas[meta.ULID] = meta
+		}
+
+		synced := extprom.NewTxGaugeVec(nil, prometheus.GaugeOpts{}, []string{"state"})
+		require.NoError(t, filter.FilterBlocks(ctx, "user-1", metas, map[ulid.ULID]struct{}{}, synced))
+
+		for name, meta := range blocks {
+			if _, ok := metas[meta.ULID]; ok {
+				owners[name]++
+			}
+
+			// OwnBlock must agree with FilterBlocks.
+			owned, err := filter.OwnBlock("user-1", *meta)
+			require.NoError(t, err)
+			_, kept := metas[meta.ULID]
+			assert.Equal(t, kept, owned, "block %s, instance %d", name, i)
+		}
+	}
+
+	assert.Equal(t, expectedOwners, owners)
 }

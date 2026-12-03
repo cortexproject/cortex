@@ -50,6 +50,10 @@ func (m *mockReadRing) Get(_ uint32, _ Operation, _ []InstanceDesc, _ []string, 
 	}, nil
 }
 
+func (m *mockReadRing) GetWithReplicationFactor(key uint32, op Operation, _ int, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error) {
+	return m.Get(key, op, bufDescs, bufHosts, bufZones)
+}
+
 func (m *mockReadRing) GetAllHealthy(_ Operation) (ReplicationSet, error) {
 	return ReplicationSet{}, nil
 }
@@ -129,6 +133,10 @@ func (r *batchRing) Get(key uint32, _ Operation, _ []InstanceDesc, _ []string, _
 		return ReplicationSet{}, fmt.Errorf("no replication set for key %d", key)
 	}
 	return set, nil
+}
+
+func (r *batchRing) GetWithReplicationFactor(key uint32, op Operation, _ int, bufDescs []InstanceDesc, bufHosts []string, bufZones map[string]int) (ReplicationSet, error) {
+	return r.Get(key, op, bufDescs, bufHosts, bufZones)
 }
 
 func (r *batchRing) ReplicationFactor() int { return 3 }

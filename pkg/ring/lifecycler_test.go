@@ -276,7 +276,10 @@ func TestLifecycler_InitRingAdoptsRenewedTimestamp(t *testing.T) {
 	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
 	defer services.StopAndAwaitTerminated(ctx, l1) // nolint:errcheck
 
-	assert.Equal(t, renewedAt, l1.getRenewedAt())
+	// initRing runs once the service is running, so wait for it to adopt the timestamp.
+	test.Poll(t, 3*time.Second, renewedAt, func() any {
+		return l1.getRenewedAt()
+	})
 	time.Sleep(3 * lifecyclerConfig.HeartbeatPeriod)
 	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
 		if instance.RenewedTimestamp != renewedAt.Unix() {

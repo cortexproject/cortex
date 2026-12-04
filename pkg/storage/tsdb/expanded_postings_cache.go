@@ -383,6 +383,11 @@ func (c *blocksPostingsForMatchersCache) fetchWithLazyMatchers(ctx context.Conte
 		}
 	}
 
+	// filtered shares ids' backing array; copy it so the cache entry does not keep
+	// every selected ref reachable while being charged only for the kept ones.
+	if len(filtered) < len(ids) {
+		filtered = append(make([]storage.SeriesRef, 0, len(filtered)), filtered...)
+	}
 	return filtered, int64(len(filtered) * 8), nil
 }
 

@@ -49,7 +49,7 @@ func TestGossipLimiter_ConvergesAcrossReplicas(t *testing.T) {
 	now := time.Now()
 
 	// Both replicas have seen this client at least once -- applyPeerView
-	// only updates peerSum for clients a replica already locally tracks, by
+	// only updates peer counters for clients a replica already locally tracks, by
 	// design (see GossipLimiter.applyPeerView): a replica that's never seen
 	// a client has nothing to combine peer state with.
 	require.True(t, replicaB.AllowN(now, "tenant-1", "client-1", 0))
@@ -68,7 +68,7 @@ func TestGossipLimiter_ConvergesAcrossReplicas(t *testing.T) {
 		}
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
-		return cs.peerSum
+		return cs.peerSum(0)
 	})
 
 	// replicaB now sees replicaA's contribution and must combine it with its
@@ -152,4 +152,32 @@ func TestGossipLimiter_KVClientFailureFailsOpen(t *testing.T) {
 	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
 	time.Sleep(5 * testWindow)
 	require.Equal(t, int32(1), builds.Load())
+}
+
+func TestGossipLimiter_StalePeerStopsCounting(t *testing.T) {
+	kvClient, closer := consul.NewInMemoryClient(GetClientCounterDescCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	strategy := fixedStrategy{limit: 50, burst: 0, trackedClientsLimit: 100} // capacity = 5 tokens/window
+	limiter := NewGossipLimiter(prometheus.NewRegistry(), "test", strategy, StaticKVClient(kvClient), "me", testWindow, time.Minute, log.NewNopLogger())
+
+	now := time.Now()
+	require.True(t, limiter.AllowN(now, "tenant-1", "client-1", 0))
+	limiter.applyPeerView("tenant-1", &ClientCounterDesc{Clients: map[string]*ClientEntry{
+		"client-1": {Replicas: map[string]*ReplicaCounter{
+			"dead-peer": {Count: 5, WindowStartUnixNano: now.Truncate(testWindow).UnixNano(), LastUpdateUnixNano: now.UnixNano()},
+		}},
+	}})
+	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
+
+	// Once the peer has been silent past retention it no longer counts,
+	// with no further gossip callback needed.
+	later := now.Add(limiter.retention + testWindow)
+	require.True(t, limiter.AllowN(later, "tenant-1", "client-1", 1))
+
+	// A client missing from the latest view loses its peer counters too.
+	limiter.applyPeerView("tenant-1", NewClientCounterDesc())
+	ts := limiter.getTenantState(now, "tenant-1")
+	cs, _ := ts.cache.Peek("client-1")
+	require.Empty(t, cs.peers)
 }

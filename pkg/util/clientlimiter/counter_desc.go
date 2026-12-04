@@ -42,11 +42,9 @@ func (d *ClientCounterDesc) Clone() any {
 // converges to the same state, unlike a naive "+=" which would double-count
 // on replay.
 //
-// localCAS is unused: unlike ring.Desc, we don't need to detect and tombstone
-// entries missing from the incoming value -- staleness is handled separately
-// by pruning entries whose LastUpdateUnixNano has aged out (see GossipLimiter's
-// prune loop), not by treating "absent from this particular gossip message" as
-// "gone".
+// localCAS is unused: unlike ring.Desc, we don't tombstone entries missing
+// from the incoming value. Staleness is handled by RemoveTombstones and by
+// GossipLimiter ignoring counters whose LastUpdateUnixNano has aged out.
 func (d *ClientCounterDesc) Merge(mergeable memberlist.Mergeable, _ bool) (memberlist.Mergeable, error) {
 	if mergeable == nil {
 		return nil, nil
@@ -129,11 +127,33 @@ func (d *ClientCounterDesc) MergeContent() []string {
 	return result
 }
 
-// RemoveTombstones is a no-op: ClientCounterDesc has no delete-tombstone
-// concept. Idle clients/replicas are pruned directly (not soft-deleted) by
-// GossipLimiter's own periodic janitor, consistent with this feature's
-// existing best-effort, fail-open philosophy -- see allowClientIdentityIngestion's
-// doc comment in the original ring/RPC design this replaces.
-func (d *ClientCounterDesc) RemoveTombstones(_ time.Time) (total, removed int) {
-	return 0, 0
+// RemoveTombstones drops replica counters last updated before limit, and any
+// client left with no replicas. memberlist's Merge never deletes entries that
+// are missing from an update, so without this a replica that is gone for good
+// (e.g. after a rolling restart) would stay in the merged state forever.
+// GossipLimiter additionally ignores stale counters at read time, so
+// correctness doesn't depend on how often memberlist calls this.
+func (d *ClientCounterDesc) RemoveTombstones(limit time.Time) (total, removed int) {
+	if limit.IsZero() {
+		return 0, 0
+	}
+	staleBefore := limit.UnixNano()
+	for clientID, entry := range d.Clients {
+		if entry == nil {
+			delete(d.Clients, clientID)
+			continue
+		}
+		for replicaID, counter := range entry.Replicas {
+			if counter == nil || counter.LastUpdateUnixNano < staleBefore {
+				delete(entry.Replicas, replicaID)
+				removed++
+				continue
+			}
+			total++
+		}
+		if len(entry.Replicas) == 0 {
+			delete(d.Clients, clientID)
+		}
+	}
+	return total, removed
 }

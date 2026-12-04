@@ -131,3 +131,20 @@ func TestPruneStaleReplicas(t *testing.T) {
 	require.Contains(t, d.Clients["mixed-client"].Replicas, "fresh")
 	require.NotContains(t, d.Clients["mixed-client"].Replicas, "stale")
 }
+
+func TestRemoveTombstones_DropsStaleReplicas(t *testing.T) {
+	d := &ClientCounterDesc{Clients: map[string]*ClientEntry{
+		"fresh-client": {Replicas: map[string]*ReplicaCounter{"r1": counter(5, 1000, int64(time.Second))}},
+		"stale-client": {Replicas: map[string]*ReplicaCounter{"r1": counter(5, 1000, 0)}},
+	}}
+
+	total, removed := d.RemoveTombstones(time.Unix(0, int64(time.Second/2)))
+	require.Equal(t, 1, total)
+	require.Equal(t, 1, removed)
+	require.Contains(t, d.Clients, "fresh-client")
+	require.NotContains(t, d.Clients, "stale-client")
+
+	// Zero limit (used by memberlist on reads) must be a no-op.
+	_, removed = d.RemoveTombstones(time.Time{})
+	require.Equal(t, 0, removed)
+}

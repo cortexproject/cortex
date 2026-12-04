@@ -314,6 +314,11 @@ func (c *Client) Get(ctx context.Context, key string) (any, error) {
 	return c.codec.Decode(resp.Kvs[0].Value)
 }
 
+// GetInstance implements kv.Client. etcd keeps the value as one entry, so it reads the whole value.
+func (c *Client) GetInstance(ctx context.Context, key, _ string) (any, error) {
+	return c.Get(ctx, key)
+}
+
 // Delete implements kv.Client.
 func (c *Client) Delete(ctx context.Context, key string) error {
 	opsCtx, cancel := c.opsContext(ctx)

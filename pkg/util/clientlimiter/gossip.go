@@ -73,8 +73,24 @@ type clientCounterState struct {
 
 	windowStart int64 // unix nano, truncated to windowDuration
 	localCount  int64
-	peerSum     int64
-	dirty       bool
+	// peers is the latest gossiped counter of every other replica. It is
+	// summed at admission time, skipping entries whose LastUpdateUnixNano is
+	// older than the retention, so a peer that goes quiet (or dies) stops
+	// counting without needing another gossip callback to say so.
+	peers map[string]*ReplicaCounter
+	dirty bool
+}
+
+// peerSum returns the sum of peer counts last updated at or after staleBefore.
+// Caller must hold cs.mu.
+func (cs *clientCounterState) peerSum(staleBefore int64) int64 {
+	var sum int64
+	for _, c := range cs.peers {
+		if c != nil && c.LastUpdateUnixNano >= staleBefore {
+			sum += c.Count
+		}
+	}
+	return sum
 }
 
 // KVClientFactory builds the kv.Client a GossipLimiter gossips through.
@@ -157,7 +173,8 @@ func (g *GossipLimiter) AllowN(now time.Time, tenantID, clientID string, n int) 
 	}
 
 	capacity := int64(limit*g.windowDuration.Seconds()) + int64(burst)
-	if cs.localCount+cs.peerSum+int64(n) > capacity {
+	staleBefore := now.Add(-g.retention).UnixNano()
+	if cs.localCount+cs.peerSum(staleBefore)+int64(n) > capacity {
 		return false
 	}
 	cs.localCount += int64(n)
@@ -293,10 +310,11 @@ func (g *GossipLimiter) watchPeers(ctx context.Context, client kv.Client) {
 	})
 }
 
-// applyPeerView updates the cached peerSum for every client of tenantID this
-// replica already locally tracks, from the latest gossiped/merged state.
+// applyPeerView replaces the cached peer counters for every client of
+// tenantID this replica already locally tracks, from the latest gossiped/merged
+// state. Tracked clients absent from desc get their peer counters cleared.
 // Clients this replica has never seen locally are ignored -- there's no
-// local counter to combine a peer sum with, and no admission decision to be
+// local counter to combine peer counts with, and no admission decision to be
 // made for them here.
 func (g *GossipLimiter) applyPeerView(tenantID string, desc *ClientCounterDesc) {
 	g.tenantsMu.RLock()
@@ -309,37 +327,34 @@ func (g *GossipLimiter) applyPeerView(tenantID string, desc *ClientCounterDesc) 
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	for clientID, entry := range desc.Clients {
-		if entry == nil {
-			continue
-		}
+	// Merge already keeps only each source replica's most recent
+	// window/count (see ClientCounterDesc.Merge), so every entry here is that
+	// replica's latest known state -- no need to also filter by window here.
+	// Filtering on an exact window match would be actively wrong: flush+gossip
+	// latency is comparable to the window length itself, so a peer's report
+	// for "the current window" almost always arrives after this replica has
+	// already rolled over. Using the latest known count even when it's a
+	// window old is the deliberate approximation this design documents;
+	// staleness is handled at read time in AllowN via the retention cutoff.
+	for _, clientID := range ts.cache.Keys() {
 		cs, ok := ts.cache.Peek(clientID) // Peek: don't perturb LRU recency for a peer-driven update.
 		if !ok {
 			continue
 		}
 
-		// Merge already keeps only each source replica's most recent
-		// window/count (see ClientCounterDesc.Merge), so every entry here
-		// is already that replica's latest known state -- no need to also
-		// filter by window here. Filtering on an exact window match would
-		// be actively wrong: flush+gossip latency is comparable to (or
-		// larger than) the window length itself, so a peer's report for
-		// "the current window" almost always arrives after this replica has
-		// already rolled over to the next one, and would be discarded every
-		// time. Using the latest known count even when it's a window old is
-		// the deliberate approximation this design documents (lags peers by
-		// up to one gossip window); pruneStaleReplicas is what drops a
-		// replica's contribution once it's gone quiet for good.
-		var sum int64
-		for replicaID, counter := range entry.Replicas {
-			if replicaID == g.replicaID || counter == nil {
-				continue // our own contribution is already reflected in localCount.
+		var peers map[string]*ReplicaCounter
+		if entry := desc.Clients[clientID]; entry != nil {
+			peers = make(map[string]*ReplicaCounter, len(entry.Replicas))
+			for replicaID, counter := range entry.Replicas {
+				if replicaID == g.replicaID || counter == nil {
+					continue // our own contribution is already reflected in localCount.
+				}
+				peers[replicaID] = counter
 			}
-			sum += counter.Count
 		}
 
 		cs.mu.Lock()
-		cs.peerSum = sum
+		cs.peers = peers
 		cs.mu.Unlock()
 	}
 }

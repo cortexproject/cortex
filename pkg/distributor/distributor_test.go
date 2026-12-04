@@ -5080,11 +5080,45 @@ func TestDistributor_PushClientIdentityRateLimiter_ClientsAreIndependentAndTenan
 	_, err := distributors[0].Push(clientid.InjectIntoContext(base, "client-a"), makeWriteRequest(0, 10, 0, 0))
 	require.NoError(t, err)
 
-	// The tenant-level limiter still runs first and remains the hard ceiling
-	// for the tenant as a whole: another client within its own budget is still
+	// The tenant-level limiter remains the hard ceiling for the tenant as a
+	// whole: another client within its own budget is still
 	// rejected once the tenant's aggregate budget is gone.
 	_, err = distributors[0].Push(clientid.InjectIntoContext(base, "client-b"), makeWriteRequest(0, 10, 0, 0))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ingestion rate limit (15) exceeded")
 	assert.NotContains(t, err.Error(), "client identity")
+}
+
+func TestDistributor_PushClientIdentityRateLimiter_RejectedClientDoesNotSpendTenantBudget(t *testing.T) {
+	t.Parallel()
+
+	limits := &validation.Limits{}
+	flagext.DefaultValues(limits)
+	limits.ClientIdentityIngestionRateLimit = 10
+	limits.IngestionRateStrategy = validation.LocalIngestionRateStrategy
+	limits.IngestionRate = 15
+	limits.IngestionBurstSize = 15
+
+	distributors, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     3,
+		happyIngesters:   3,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           limits,
+	})
+
+	base := user.InjectOrgID(context.Background(), "user")
+	clientA := clientid.InjectIntoContext(base, "client-a")
+
+	// Client A is over its own limit; every rejected request must leave the
+	// tenant budget untouched.
+	for range 5 {
+		_, err := distributors[0].Push(clientA, makeWriteRequest(0, 20, 0, 0))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "client identity rate limit")
+	}
+
+	// Another client can still use the tenant's full budget.
+	_, err := distributors[0].Push(clientid.InjectIntoContext(base, "client-b"), makeWriteRequest(0, 10, 0, 0))
+	require.NoError(t, err)
 }

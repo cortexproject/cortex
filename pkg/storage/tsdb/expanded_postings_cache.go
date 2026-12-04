@@ -639,21 +639,28 @@ func (c *lruCache[V]) isExpiredLocked(e *cacheEntryPromise[V], now time.Time) bo
 }
 
 // evictLocked drops least recently used entries while over budget, then expired ones.
-// Entries whose fetch is still running are never expired.
+// Entries whose fetch is still running hold no counted bytes and are skipped, so
+// eviction never breaks fetch sharing and they do not hide entries behind them.
 func (c *lruCache[V]) evictLocked() {
 	now := c.timeNow()
-	for c.front != nil {
+	for e := c.front; e != nil; {
+		next := e.next
+		if e.call.Load() != nil {
+			e = next
+			continue
+		}
 		reason := ""
 		switch {
 		case c.cachedBytes > c.cfg.MaxBytes:
 			reason = "full"
-		case c.front.call.Load() == nil && c.isExpiredLocked(c.front, now):
+		case c.isExpiredLocked(e, now):
 			reason = "expired"
 		default:
 			return
 		}
 		c.metrics.CacheEvicts.WithLabelValues(c.name, reason).Inc()
-		c.removeLocked(c.front)
+		c.removeLocked(e)
+		e = next
 	}
 }
 

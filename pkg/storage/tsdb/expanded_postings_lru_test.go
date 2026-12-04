@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -216,6 +217,83 @@ func TestLruCache_FetchPanicDoesNotPoisonKey(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, postings.Next())
 	require.Equal(t, storage.SeriesRef(7), postings.At())
+	checkLruInvariants(t, cache)
+}
+
+// startBlockedFetch starts a fetch for k that runs until the returned release is called.
+func startBlockedFetch(t *testing.T, cache *lruCache[int], k string, fetches *atomic.Int64) (release func()) {
+	t.Helper()
+	unblock := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.getPromiseForKey(k, func() (int, int64, error) {
+			fetches.Inc()
+			<-unblock
+			return 1, 8, nil
+		})
+	}()
+	require.Eventually(t, func() bool { return fetches.Load() == 1 }, time.Second, time.Millisecond)
+	var once sync.Once
+	release = func() {
+		once.Do(func() { close(unblock) })
+		<-done
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// An in-flight entry holds no counted bytes, so the byte budget must evict completed
+// entries behind it instead; evicting it would let a later caller start a second fetch.
+func TestLruCache_FullEvictionSkipsInflightEntries(t *testing.T) {
+	cfg := PostingsCacheConfig{Enabled: true, MaxBytes: 15, Ttl: time.Hour}
+	m := NewPostingCacheMetrics(prometheus.NewPedanticRegistry())
+	cache := newLruCache[int](cfg, "test", m, time.Now)
+
+	var fetches atomic.Int64
+	release := startBlockedFetch(t, cache, "kA", &fetches)
+
+	// kB and kC are 10 bytes each, so completing kC puts the cache over budget.
+	cache.getPromiseForKey("kB", func() (int, int64, error) { return 2, 8, nil })
+	cache.getPromiseForKey("kC", func() (int, int64, error) { return 3, 8, nil })
+
+	require.True(t, cache.contains("kA"), "in-flight entry evicted for space")
+	require.False(t, cache.contains("kB"), "the least recently used completed entry must be evicted")
+	require.True(t, cache.contains("kC"))
+	require.Equal(t, 1.0, prom_testutil.ToFloat64(m.CacheEvicts.WithLabelValues("test", "full")))
+
+	_, loaded := cache.getPromiseForKey("kA", func() (int, int64, error) {
+		fetches.Inc()
+		return 1, 8, nil
+	})
+	require.True(t, loaded, "a later caller must join the running fetch")
+	require.Equal(t, int64(1), fetches.Load())
+
+	release()
+	checkLruInvariants(t, cache)
+	require.LessOrEqual(t, cache.cachedBytes, cfg.MaxBytes)
+}
+
+// An in-flight entry at the front of the list must not stop the sweep of expired
+// entries behind it.
+func TestLruCache_ExpireSkipsInflightEntries(t *testing.T) {
+	const ttl = time.Minute
+	var nowNs atomic.Int64
+	nowNs.Store(time.Hour.Nanoseconds())
+	cfg := PostingsCacheConfig{Enabled: true, MaxBytes: 10 << 20, Ttl: ttl}
+	cache := newLruCache[int](cfg, "test", NewPostingCacheMetrics(prometheus.NewPedanticRegistry()),
+		func() time.Time { return time.Unix(0, nowNs.Load()) })
+
+	var fetches atomic.Int64
+	release := startBlockedFetch(t, cache, "kA", &fetches)
+	cache.getPromiseForKey("kB", func() (int, int64, error) { return 2, 8, nil })
+
+	nowNs.Add((2 * ttl).Nanoseconds())
+	cache.expire()
+
+	require.True(t, cache.contains("kA"), "in-flight entries are never expired")
+	require.False(t, cache.contains("kB"), "expired entry behind an in-flight front survived expire()")
+	release()
 	checkLruInvariants(t, cache)
 }
 

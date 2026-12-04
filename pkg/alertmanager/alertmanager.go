@@ -353,8 +353,11 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	am.inhibitor = inhibit.NewInhibitor(am.alerts, conf.InhibitRules, util_log.GoKitLogToSlog(log.With(am.logger, "component", "inhibitor")), eventrecorder.NopRecorder())
 	silencer := silence.NewSilencer(am.silences, util_log.GoKitLogToSlog(am.logger), eventrecorder.NopRecorder())
 
+	// use scoped variable for inhibitor to avoid data race
+	inhibitor := am.inhibitor
+
 	updateCallback := func(ctx context.Context, labels model.LabelSet) {
-		am.inhibitor.Mutes(ctx, labels)
+		inhibitor.Mutes(ctx, labels)
 		silencer.Mutes(ctx, labels)
 	}
 

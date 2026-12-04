@@ -1,6 +1,7 @@
 package distributor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,6 +134,42 @@ func TestConfig_Validate(t *testing.T) {
 			assert.Equal(t, testData.expected, cfg.Validate(limits))
 		})
 	}
+}
+
+func TestDistributor_PushAfterStopShouldNotPanic(t *testing.T) {
+	t.Parallel()
+
+	ds, ingesters, _, _ := prepare(t, prepConfig{
+		numIngesters:     3,
+		happyIngesters:   3,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		numPushWorkers:   2,
+	})
+
+	// Simulate the shutdown window: the distributor has stopped, but the
+	// HTTP/gRPC server is still accepting requests until every other module
+	// terminates, so a push can still reach the distributor.
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), ds[0]))
+
+	ctx := user.InjectOrgID(context.Background(), "user")
+	require.NotPanics(t, func() {
+		_, err := ds[0].Push(ctx, makeWriteRequest(0, 5, 0, 0))
+		require.NoError(t, err)
+	})
+
+	// The push must still reach the ingesters through the stopped pool.
+	test.Poll(t, time.Second, nil, func() any {
+		for _, ing := range ingesters {
+			ing.Lock()
+			pushCalls := ing.calls["Push"]
+			ing.Unlock()
+			if pushCalls == 0 {
+				return fmt.Errorf("ingester has not received push yet")
+			}
+		}
+		return nil
+	})
 }
 
 func TestDistributor_Push(t *testing.T) {
@@ -1346,6 +1384,252 @@ func TestDistributor_PushInstanceLimits(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A request whose series all replicate fully, except one rejected by every
+// ingester it is sharded to, must fail: that series is stored nowhere.
+func TestDistributor_Push_ShouldFailWhenASeriesIsRejectedByAllItsIngesters(t *testing.T) {
+	t.Parallel()
+
+	const userID = "user"
+	replicated := labels.FromStrings(model.MetricNameLabel, "replicated")
+	rejected := labels.FromStrings(model.MetricNameLabel, "rejected")
+	replicatedToken := client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(replicated))
+	rejectedToken := client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(rejected))
+	require.NotEqual(t, replicatedToken, rejectedToken)
+	require.Less(t, max(replicatedToken, rejectedToken), uint32(math.MaxUint32-3))
+
+	// Ingesters 0-2 own the tokens right after the replicated series and
+	// ingesters 3-5 those right after the rejected one, so with RF 3 each series
+	// is written to exactly one group.
+	tokens := make([][]uint32, 0, 6)
+	for _, token := range []uint32{replicatedToken, rejectedToken} {
+		for i := range uint32(3) {
+			tokens = append(tokens, []uint32{token + 1 + i})
+		}
+	}
+
+	tests := map[string]struct {
+		err      error
+		wantCode int32
+	}{
+		"4xx": {err: httpgrpc.Errorf(http.StatusBadRequest, "per-user series limit exceeded"), wantCode: http.StatusBadRequest},
+		"5xx": {err: errFail, wantCode: http.StatusInternalServerError},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ds, ingesters, _, _ := prepare(t, prepConfig{
+				numIngesters:      6,
+				happyIngesters:    3,
+				numDistributors:   1,
+				shardByAllLabels:  true,
+				replicationFactor: 3,
+				errFail:           tc.err,
+				tokens:            tokens,
+			})
+
+			// Hold the rejections until the replicated series has been written
+			// to all three of its ingesters.
+			rejections := make(chan struct{})
+			releaseRejections := sync.OnceFunc(func() { close(rejections) })
+			t.Cleanup(releaseRejections)
+			for _, ing := range ingesters[3:] {
+				ing.pushGate = rejections
+			}
+
+			ctx := user.InjectOrgID(context.Background(), userID)
+			req := mockWriteRequest([]labels.Labels{replicated, rejected}, 1, time.Now().UnixMilli(), false)
+			result := make(chan error, 1)
+			go func() {
+				_, err := ds[0].Push(ctx, req)
+				result <- err
+			}()
+
+			for _, ing := range ingesters[:3] {
+				test.Poll(t, time.Second, 1, func() any { return len(ing.series()) })
+			}
+			// A slow machine can only make this miss an early return of the bug,
+			// never fail a correct Push.
+			select {
+			case err := <-result:
+				require.FailNow(t, "Push returned before the rejected series was answered", "err: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			releaseRejections()
+
+			err := <-result
+			require.Error(t, err)
+			resp, ok := httpgrpc.HTTPResponseFromError(err)
+			require.True(t, ok, "not an HTTP error: %v", err)
+			require.Equal(t, tc.wantCode, resp.Code, "unexpected error: %v", err)
+
+			// The rejected series was sent to all three of its ingesters.
+			for _, ing := range ingesters[3:] {
+				test.Poll(t, time.Second, 1, func() any { return ing.countCalls("Push") })
+			}
+		})
+	}
+}
+
+// rejectSeries returns a mockIngester.rejectSeries hook rejecting exactly lbls.
+func rejectSeries(lbls labels.Labels) func([]cortexpb.LabelAdapter) bool {
+	return func(series []cortexpb.LabelAdapter) bool {
+		return labels.Equal(cortexpb.FromLabelAdaptersToLabels(series), lbls)
+	}
+}
+
+// An ingester that rejects one series fails its whole Push, and the distributor
+// counts that failure against every series in the Push. A valid series sharing
+// such ingesters with a series rejected everywhere is reported along with it.
+func TestDistributor_Push_PartialRejectionFailsEverySeriesInTheRPC(t *testing.T) {
+	t.Parallel()
+
+	const userID = "user"
+	series := []labels.Labels{
+		labels.FromStrings(model.MetricNameLabel, "alpha_total"),
+		labels.FromStrings(model.MetricNameLabel, "bravo_seconds"),
+		labels.FromStrings(model.MetricNameLabel, "charlie_bytes"),
+		labels.FromStrings(model.MetricNameLabel, "delta_ratio"),
+	}
+	type hashedSeries struct {
+		lbls  labels.Labels
+		token uint32
+	}
+	hashed := make([]hashedSeries, 0, len(series))
+	for _, lbls := range series {
+		hashed = append(hashed, hashedSeries{lbls, client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
+	}
+	slices.SortFunc(hashed, func(a, b hashedSeries) int { return cmp.Compare(a.token, b.token) })
+	q := []uint32{hashed[0].token, hashed[1].token, hashed[2].token}
+	require.Greater(t, q[0], uint32(2))
+	require.Greater(t, q[1], q[0]+1)
+	require.GreaterOrEqual(t, q[2], q[1]+3)
+
+	// With RF 3 these tokens put the first series on ingesters 2-4, the
+	// second (rejected) on 3-5, and the other two on 0-2.
+	tokens := [][]uint32{{q[0] - 2}, {q[0] - 1}, {q[0] + 1}, {q[1] + 1}, {q[1] + 2}, {q[1] + 3}}
+	rejected := hashed[1].lbls
+
+	ds, ingesters, _, _ := prepare(t, prepConfig{
+		numIngesters:      6,
+		happyIngesters:    6,
+		numDistributors:   1,
+		shardByAllLabels:  true,
+		replicationFactor: 3,
+		tokens:            tokens,
+	})
+	for _, ing := range ingesters[3:] {
+		ing.rejectSeries = rejectSeries(rejected)
+	}
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	_, err := ds[0].Push(ctx, mockWriteRequest(series, 1, time.Now().UnixMilli(), false))
+	require.Error(t, err)
+	resp, ok := httpgrpc.HTTPResponseFromError(err)
+	require.True(t, ok, "not an HTTP error: %v", err)
+	require.Equal(t, int32(http.StatusBadRequest), resp.Code, "unexpected error: %v", err)
+
+	// The first series was stored on all of its ingesters despite the error.
+	for _, ing := range ingesters[2:5] {
+		test.Poll(t, time.Second, true, func() any { _, found := ing.series()[hashed[0].token]; return found })
+	}
+}
+
+// Two ingesters each reject a different series, so a series sent to both is
+// counted as failed on two of its three ingesters although all three store it.
+// The push fails with 400 whatever the order of the responses: DoBatch only
+// sees whole-RPC results. Before quorum was counted once per series, it could
+// return success or 400 depending on that order.
+func TestDistributor_Push_RejectionsOnTwoIngestersFailASeriesStoredOnAll(t *testing.T) {
+	t.Parallel()
+
+	const userID = "user"
+	type hashedSeries struct {
+		lbls  labels.Labels
+		token uint32
+	}
+	var hashed []hashedSeries
+	// shardByAllLabels is FNV-1: names differing only in their last bytes hash
+	// a few units apart. Find six series whose tokens are spread enough.
+	for base := 0; ; base++ {
+		hashed = hashed[:0]
+		for i := range 6 {
+			lbls := labels.FromStrings(model.MetricNameLabel, fmt.Sprintf("series_%d_total", base*6+i))
+			hashed = append(hashed, hashedSeries{lbls, client.ShardByAllLabelAdapters(userID, cortexpb.FromLabelsToLabelAdapters(lbls))})
+		}
+		slices.SortFunc(hashed, func(a, b hashedSeries) int { return cmp.Compare(a.token, b.token) })
+		spread := hashed[5].token < uint32(math.MaxUint32-2)
+		for i := 1; i < len(hashed); i++ {
+			spread = spread && hashed[i].token >= hashed[i-1].token+4
+		}
+		if spread {
+			break
+		}
+	}
+	token := func(i int) uint32 { return hashed[i].token }
+
+	// With RF 3: series 0 -> ingesters 0-2, series 1 -> 1-3, series 2-4 -> 2-4,
+	// series 5 -> 5, 0, 1.
+	tokens := [][]uint32{{token(0) + 1}, {token(1) + 1}, {token(4) + 1}, {token(4) + 2}, {token(4) + 3}, {token(5) + 1}}
+	all := make([]labels.Labels, 0, len(hashed))
+	for _, h := range hashed {
+		all = append(all, h.lbls)
+	}
+
+	ds, ingesters, _, _ := prepare(t, prepConfig{
+		numIngesters:      6,
+		happyIngesters:    6,
+		numDistributors:   1,
+		shardByAllLabels:  true,
+		replicationFactor: 3,
+		tokens:            tokens,
+	})
+	// Ingester 0 rejects series 5 and ingester 1 rejects series 1. Series 0 is
+	// sent to both. Hold both until the other ingesters have answered, the order
+	// in which unfixed code answered success.
+	rejections := make(chan struct{})
+	releaseRejections := sync.OnceFunc(func() { close(rejections) })
+	t.Cleanup(releaseRejections)
+	ingesters[0].pushGate = rejections
+	ingesters[0].rejectSeries = rejectSeries(hashed[5].lbls)
+	ingesters[1].pushGate = rejections
+	ingesters[1].rejectSeries = rejectSeries(hashed[1].lbls)
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	result := make(chan error, 1)
+	go func() {
+		_, err := ds[0].Push(ctx, mockWriteRequest(all, 1, time.Now().UnixMilli(), false))
+		result <- err
+	}()
+	for _, ing := range ingesters[2:] {
+		test.Poll(t, time.Second, 1, func() any { return ing.countCalls("Push") })
+	}
+	releaseRejections()
+
+	err := <-result
+	require.Error(t, err)
+	resp, ok := httpgrpc.HTTPResponseFromError(err)
+	require.True(t, ok, "not an HTTP error: %v", err)
+	require.Equal(t, int32(http.StatusBadRequest), resp.Code, "unexpected error: %v", err)
+
+	// Every series is stored on at least two of its ingesters, series 0 on all three.
+	for i, h := range hashed {
+		want := 2
+		if i == 0 {
+			want = 3
+		}
+		test.Poll(t, time.Second, true, func() any {
+			stored := 0
+			for _, ing := range ingesters {
+				if _, found := ing.series()[h.token]; found {
+					stored++
+				}
+			}
+			return stored >= want
+		})
 	}
 }
 
@@ -2727,7 +3011,7 @@ func BenchmarkDistributor_Push(b *testing.B) {
 			err := kvStore.CAS(context.Background(), ingester.RingKey,
 				func(_ any) (any, bool, error) {
 					d := &ring.Desc{}
-					d.AddIngester("ingester-1", "127.0.0.1", "", tg.GenerateTokens(d, "ingester-1", "", 128, true), ring.ACTIVE, time.Now())
+					d.AddIngester("ingester-1", "127.0.0.1", "", tg.GenerateTokens(d, "ingester-1", "", 128, true, false), ring.ACTIVE, time.Now())
 					return d, true, nil
 				},
 			)
@@ -3277,6 +3561,7 @@ type prepConfig struct {
 	useStreamPush                bool
 	nameValidationScheme         model.ValidationScheme
 	remoteTimeout                time.Duration
+	numPushWorkers               int
 }
 
 type prepState struct {
@@ -3392,6 +3677,7 @@ func prepare(tb testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []
 		distributorCfg.InstanceLimits.MaxInflightClientRequests = cfg.maxInflightClientRequests
 		distributorCfg.InstanceLimits.MaxIngestionRate = cfg.maxIngestionRate
 		distributorCfg.UseStreamPush = cfg.useStreamPush
+		distributorCfg.NumPushWorkers = cfg.numPushWorkers
 		distributorCfg.NameValidationScheme = model.LegacyValidation
 		if cfg.nameValidationScheme == model.UTF8Validation {
 			distributorCfg.NameValidationScheme = cfg.nameValidationScheme
@@ -3721,6 +4007,11 @@ type mockIngester struct {
 	calls                 map[string]int
 	lblsValues            []string
 	lastDiscardOutOfOrder bool
+	// pushGate, when set, holds every Push until it is closed. Set before the first Push.
+	pushGate chan struct{}
+	// rejectSeries, when set, makes Push behave like a real ingester rejecting
+	// some series: store the others and fail the whole RPC with 400. Set before the first Push.
+	rejectSeries func([]cortexpb.LabelAdapter) bool
 }
 
 func newMockIngester(id int, ps *prepState, cfg prepConfig) *mockIngester {
@@ -3786,6 +4077,10 @@ func (i *mockIngester) PushStreamConnection(ctx context.Context, in *cortexpb.Wr
 }
 
 func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opts ...grpc.CallOption) (*cortexpb.WriteResponse, error) {
+	if i.pushGate != nil {
+		<-i.pushGate
+	}
+
 	i.Lock()
 	defer i.Unlock()
 
@@ -3811,9 +4106,14 @@ func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opt
 		return nil, err
 	}
 
+	var partialErr error
 	for j := range req.Timeseries {
 		series := req.Timeseries[j]
-		hash := shardByAllLabels(orgid, series.Labels)
+		if i.rejectSeries != nil && i.rejectSeries(series.Labels) {
+			partialErr = httpgrpc.Errorf(http.StatusBadRequest, "per-metric series limit exceeded")
+			continue
+		}
+		hash := client.ShardByAllLabelAdapters(orgid, series.Labels)
 		existing, ok := i.timeseries[hash]
 		if !ok {
 			// Make a copy because the request Timeseries are reused
@@ -3832,7 +4132,7 @@ func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opt
 	}
 
 	for _, m := range req.Metadata {
-		hash := shardByMetricName(orgid, m.MetricFamilyName)
+		hash := client.ShardByMetricName(orgid, m.MetricFamilyName)
 		set, ok := i.metadata[hash]
 		if !ok {
 			set = map[cortexpb.MetricMetadata]struct{}{}
@@ -3841,6 +4141,9 @@ func (i *mockIngester) Push(ctx context.Context, req *cortexpb.WriteRequest, opt
 		set[*m] = struct{}{}
 	}
 
+	if partialErr != nil {
+		return &cortexpb.WriteResponse{}, partialErr
+	}
 	return &cortexpb.WriteResponse{}, nil
 }
 
@@ -4313,13 +4616,13 @@ func TestRemoveReplicaLabel(t *testing.T) {
 // This is not great, but we deal with unsorted labels when validating labels.
 func TestShardByAllLabelsReturnsWrongResultsForUnsortedLabels(t *testing.T) {
 	t.Parallel()
-	val1 := shardByAllLabels("test", []cortexpb.LabelAdapter{
+	val1 := client.ShardByAllLabelAdapters("test", []cortexpb.LabelAdapter{
 		{Name: "__name__", Value: "foo"},
 		{Name: "bar", Value: "baz"},
 		{Name: "sample", Value: "1"},
 	})
 
-	val2 := shardByAllLabels("test", []cortexpb.LabelAdapter{
+	val2 := client.ShardByAllLabelAdapters("test", []cortexpb.LabelAdapter{
 		{Name: "__name__", Value: "foo"},
 		{Name: "sample", Value: "1"},
 		{Name: "bar", Value: "baz"},
@@ -5121,4 +5424,40 @@ func TestDistributor_PushClientIdentityRateLimiter_RejectedClientDoesNotSpendTen
 	// Another client can still use the tenant's full budget.
 	_, err := distributors[0].Push(clientid.InjectIntoContext(base, "client-b"), makeWriteRequest(0, 10, 0, 0))
 	require.NoError(t, err)
+}
+
+// The token the distributor routes a series with must be the one the ingester
+// computes from the labels it receives, after sorting and dropping labels.
+func TestSeriesTokenMatchesIngesterToken(t *testing.T) {
+	t.Parallel()
+	const userID = "user"
+	var limits validation.Limits
+	flagext.DefaultValues(&limits)
+	limits.DropLabels = []string{"dropped"}
+	ds, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     2,
+		happyIngesters:   2,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           &limits,
+	})
+	req := &cortexpb.WriteRequest{Timeseries: []cortexpb.PreallocTimeseries{
+		{TimeSeries: &cortexpb.TimeSeries{
+			Labels: []cortexpb.LabelAdapter{
+				{Name: "zone", Value: "z"},
+				{Name: "__name__", Value: "foo"},
+				{Name: "empty", Value: ""},
+				{Name: "dropped", Value: "x"},
+				{Name: "bar", Value: "baz"},
+			},
+			Samples: []cortexpb.Sample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		}},
+	}}
+	ctx := user.InjectOrgID(context.Background(), userID)
+	keys, _, series, _, _, _, _, _, _, err := ds[0].prepareSeriesKeys(ctx, req, userID, &limits, false)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	received := cortexpb.FromLabelAdaptersToLabels(series[0].Labels)
+	assert.Equal(t, labels.FromStrings("__name__", "foo", "bar", "baz", "zone", "z"), received)
+	assert.Equal(t, keys[0], client.ShardByAllLabels(userID, received))
 }

@@ -297,6 +297,65 @@ func TestLruCache_ExpireSkipsInflightEntries(t *testing.T) {
 	checkLruInvariants(t, cache)
 }
 
+// A fetch that fails while other callers wait on it must return the error to them,
+// leave no entry or bytes behind, and let the next caller fetch again.
+func TestLruCache_FailedFetchWithWaitersIsNotCached(t *testing.T) {
+	cfg := PostingsCacheConfig{Enabled: true, MaxBytes: 10 << 20, Ttl: time.Hour}
+	c := &blocksPostingsForMatchersCache{}
+	cache := newLruCache[[]storage.SeriesRef](cfg, "test", NewPostingCacheMetrics(prometheus.NewPedanticRegistry()), time.Now)
+	fetchErr := errors.New("fetch failed")
+
+	cache.getPromiseForKey("other", func() ([]storage.SeriesRef, int64, error) { return []storage.SeriesRef{1}, 8, nil })
+	cache.mu.Lock()
+	bytesBefore := cache.cachedBytes
+	cache.mu.Unlock()
+
+	release := make(chan struct{})
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		cache.getPromiseForKey("key", func() ([]storage.SeriesRef, int64, error) {
+			<-release
+			return nil, 0, fetchErr
+		})
+	}()
+	require.Eventually(t, func() bool { return cache.contains("key") }, time.Second, time.Millisecond)
+
+	waiter, loaded := cache.getPromiseForKey("key", func() ([]storage.SeriesRef, int64, error) {
+		t.Fatal("concurrent caller must not fetch")
+		return nil, 0, nil
+	})
+	require.True(t, loaded)
+
+	close(release)
+	<-leaderDone
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err := c.result(waiter)(ctx)
+	require.ErrorIs(t, err, fetchErr, "a waiter on a failed fetch gets its error")
+
+	require.False(t, cache.contains("key"), "a failed fetch must not stay in the cache")
+	require.True(t, cache.contains("other"))
+	require.Equal(t, 1, cache.size())
+	cache.mu.Lock()
+	require.Equal(t, bytesBefore, cache.cachedBytes, "a failed fetch must not change cachedBytes")
+	cache.mu.Unlock()
+	checkLruInvariants(t, cache)
+
+	var fetched atomic.Bool
+	p, loaded := cache.getPromiseForKey("key", func() ([]storage.SeriesRef, int64, error) {
+		fetched.Store(true)
+		return []storage.SeriesRef{7}, 8, nil
+	})
+	require.False(t, loaded)
+	require.True(t, fetched.Load(), "the next caller must fetch again")
+	postings, err := c.result(p)(ctx)
+	require.NoError(t, err)
+	require.True(t, postings.Next())
+	require.Equal(t, storage.SeriesRef(7), postings.At())
+	checkLruInvariants(t, cache)
+}
+
 // BenchmarkLruCache_BytesPerEntry reports real heap bytes per cached entry for keys of
 // about 190 bytes, alongside the bytes the cache accounts for.
 func BenchmarkLruCache_BytesPerEntry(b *testing.B) {

@@ -585,6 +585,7 @@ func (d *Distributor) cleanupInactiveUser(userID string) {
 func (d *Distributor) stopping(_ error) error {
 	d.asyncExecutor.Stop()
 	d.queryWorkers.Stop()
+	d.validateMetrics.Stop()
 	return services.StopManagerAndAwaitStopped(context.Background(), d.subservices)
 }
 

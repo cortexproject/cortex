@@ -26,6 +26,8 @@ type DiscardedSeriesTracker struct {
 	*sync.RWMutex
 	reasonUserMap        map[string]*userCounterStruct
 	discardedSeriesGauge *prometheus.GaugeVec
+
+	metricsVendor
 }
 
 func NewDiscardedSeriesTracker(discardedSeriesGauge *prometheus.GaugeVec) *DiscardedSeriesTracker {
@@ -33,6 +35,7 @@ func NewDiscardedSeriesTracker(discardedSeriesGauge *prometheus.GaugeVec) *Disca
 		RWMutex:              &sync.RWMutex{},
 		reasonUserMap:        make(map[string]*userCounterStruct),
 		discardedSeriesGauge: discardedSeriesGauge,
+		metricsVendor:        newMetricsVendor(),
 	}
 	return tracker
 }
@@ -113,13 +116,10 @@ func (t *DiscardedSeriesTracker) UpdateMetrics() {
 	t.RUnlock()
 }
 
+// StartVendDiscardedSeriesMetricGoroutine starts a goroutine which periodically
+// updates the metrics. It is stopped by Stop.
 func (t *DiscardedSeriesTracker) StartVendDiscardedSeriesMetricGoroutine() {
-	go func() {
-		ticker := time.NewTicker(vendMetricsInterval)
-		for range ticker.C {
-			t.UpdateMetrics()
-		}
-	}()
+	t.start(t.UpdateMetrics)
 }
 
 // only used in testing

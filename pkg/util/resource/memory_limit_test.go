@@ -1,6 +1,7 @@
 package resource
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 
@@ -78,4 +79,20 @@ func TestMonitor_ZeroHeapLimitReportsNoUtilization(t *testing.T) {
 	m.containerLimit[Heap] = heapBytes * 2
 	m.storeHeapUtilization(heapBytes)
 	require.Equal(t, 0.5, m.GetHeapUtilization())
+}
+
+func TestHeapLimit_LogsTypeAndBytes(t *testing.T) {
+	origContainer, origGo := containerMemoryLimit, goMemoryLimit
+	t.Cleanup(func() { containerMemoryLimit, goMemoryLimit = origContainer, origGo })
+	goMemoryLimit = func() int64 { return 1000 }
+	containerMemoryLimit = func() (uint64, error) { return 2000, nil }
+
+	for useContainerLimit, expected := range map[bool]string{
+		false: "type=gomemlimit bytes=1000",
+		true:  "type=container bytes=2000",
+	} {
+		var buf bytes.Buffer
+		HeapLimit(useContainerLimit, log.NewLogfmtLogger(&buf))
+		require.Contains(t, buf.String(), `msg="resource monitor heap limit" `+expected)
+	}
 }

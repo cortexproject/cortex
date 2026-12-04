@@ -8,6 +8,11 @@ import (
 	"github.com/go-kit/log/level"
 )
 
+const (
+	heapLimitTypeGOMEMLIMIT = "gomemlimit"
+	heapLimitTypeContainer  = "container"
+)
+
 // containerMemoryLimit reads the memory limit of the container the process runs in from cgroups.
 // It is a variable so tests can replace it.
 var containerMemoryLimit = memlimit.FromCgroup
@@ -25,15 +30,21 @@ var goMemoryLimit = func() int64 { return debug.SetMemoryLimit(-1) }
 // process still starts.
 func HeapLimit(useContainerLimit bool, logger log.Logger) float64 {
 	if !useContainerLimit {
-		return float64(goMemoryLimit())
+		limit := goMemoryLimit()
+		logHeapLimit(logger, heapLimitTypeGOMEMLIMIT, uint64(limit))
+		return float64(limit)
 	}
 
 	limit, err := containerMemoryLimit()
 	if err != nil || limit == 0 {
-		level.Warn(logger).Log("msg", "resource monitor could not read the container memory limit, heap-based rejection and eviction are disabled", "err", err)
+		level.Warn(logger).Log("msg", "resource monitor could not read the container memory limit, heap-based rejection and eviction are disabled", "type", heapLimitTypeContainer, "err", err)
 		return 0
 	}
 
-	level.Info(logger).Log("msg", "resource monitor divides heap usage by the container memory limit", "container_memory_limit_bytes", limit)
+	logHeapLimit(logger, heapLimitTypeContainer, limit)
 	return float64(limit)
+}
+
+func logHeapLimit(logger log.Logger, limitType string, bytes uint64) {
+	level.Info(logger).Log("msg", "resource monitor heap limit", "type", limitType, "bytes", bytes)
 }

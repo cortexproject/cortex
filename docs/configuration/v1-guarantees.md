@@ -119,6 +119,8 @@ Currently experimental features are:
   - `-ingester.query-protection.rejection`
   - `-store-gateway.query-protection.rejection`
   - `-querier.query-protection.rejection`
+- Resource monitor: heap utilization denominator
+  - `-resource-monitor.heap-limit` (string)
 - Distributor/Ingester: Stream push connection
   - Enable stream push connection between distributor and ingester by setting `-distributor.use-stream-push=true` on Distributor.
   - Enable stream push authentication on Distributor/Ingester. (`-distributor.sign-write-requests-keys`)

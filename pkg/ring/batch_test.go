@@ -924,7 +924,7 @@ func newTestRing(t testing.TB, numInstances, numZones int, zoneAware bool) *Ring
 	for i := range numInstances {
 		id := fmt.Sprintf("instance-%02d", i)
 		zone := fmt.Sprintf("zone-%d", i%numZones)
-		desc.AddIngester(id, fmt.Sprintf("10.0.0.%d", i), zone, gen.GenerateTokens(desc, id, zone, 32, true), ACTIVE, time.Now())
+		desc.AddIngester(id, fmt.Sprintf("10.0.0.%d", i), zone, gen.GenerateTokens(desc, id, zone, 32, true, false), ACTIVE, time.Now())
 	}
 	cfg := Config{}
 	flagext.DefaultValues(&cfg)

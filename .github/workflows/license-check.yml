@@ -1,0 +1,63 @@
+name: license-check
+# Adds the license-issue label to issues and pull requests that mention an
+# AGPL project. See .github/workflows/scripts/license-check.sh.
+#
+# This workflow uses pull_request_target so that it can label pull requests
+# from forks. It never checks out or runs code from the pull request. It only
+# reads the pull request through the GitHub API.
+permissions: read-all
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created, edited]
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize]
+  # Review comments on pull requests from forks get a read-only token, so an
+  # event for them cannot add a label. The scheduled run finds them instead.
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      numbers:
+        description: 'Issue or pull request numbers, separated by spaces'
+        required: true
+
+concurrency:
+  group: license-check-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    if: github.repository == 'cortexproject/cortex'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          # The base branch, never the pull request head.
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/workflows/scripts
+          persist-credentials: false
+      - name: Check for AGPL Project References
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          INPUT_NUMBERS: ${{ github.event.inputs.numbers }}
+        run: |
+          case "${EVENT_NAME}" in
+            schedule)
+              .github/workflows/scripts/license-check.sh --since "$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%SZ)"
+              ;;
+            workflow_dispatch)
+              # shellcheck disable=SC2086 # split the list into arguments
+              .github/workflows/scripts/license-check.sh ${INPUT_NUMBERS}
+              ;;
+            *)
+              .github/workflows/scripts/license-check.sh "${ITEM_NUMBER}"
+              ;;
+          esac

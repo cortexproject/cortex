@@ -159,6 +159,16 @@ func (kv dynamodbKV) Query(ctx context.Context, key dynamodbKey, isPrefix bool) 
 		},
 	}
 
+	// With a sort key, the query returns only that row and not every row of the key.
+	if key.sortKey != "" {
+		input.KeyConditions[sortKey] = types.Condition{
+			ComparisonOperator: types.ComparisonOperatorEq,
+			AttributeValueList: []types.AttributeValue{
+				&types.AttributeValueMemberS{Value: key.sortKey},
+			},
+		}
+	}
+
 	paginator := dynamodb.NewQueryPaginator(kv.ddbClient, input)
 
 	for paginator.HasMorePages() {

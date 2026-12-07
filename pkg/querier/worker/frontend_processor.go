@@ -16,6 +16,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/frontend/v1/frontendv1pb"
 	querier_stats "github.com/cortexproject/cortex/pkg/querier/stats"
 	"github.com/cortexproject/cortex/pkg/util/backoff"
+	"github.com/cortexproject/cortex/pkg/util/grpcutil"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
 	"github.com/cortexproject/cortex/pkg/util/requestmeta"
 )
@@ -26,6 +27,13 @@ var (
 		MaxBackoff: 1 * time.Second,
 	}
 )
+
+// isExpectedStreamCancel reports whether a stream ended with codes.Canceled for an expected reason: the
+// scheduler or frontend closed it to cancel an in-flight query, or the worker itself is stopping.
+// Any other Canceled, such as a proxy resetting the stream, is an error.
+func isExpectedStreamCancel(workerCtx context.Context, receivedRequest bool, err error) bool {
+	return grpcutil.IsGRPCContextCanceled(err) && (receivedRequest || workerCtx.Err() != nil)
+}
 
 func newFrontendProcessor(cfg Config, handler RequestHandler, log log.Logger) processor {
 	return &frontendProcessor{
@@ -72,18 +80,26 @@ func (fp *frontendProcessor) processQueriesOnSingleStream(ctx context.Context, c
 			continue
 		}
 
-		if err := fp.process(c); err != nil {
-			level.Error(fp.log).Log("msg", "error processing requests", "address", address, "err", err)
+		receivedRequest, err := fp.process(c)
+		if receivedRequest {
+			// The frontend dispatched a request on the stream, so it was healthy: start the backoff over.
+			backoff.Reset()
+		}
+		if err != nil {
+			if isExpectedStreamCancel(ctx, receivedRequest, err) {
+				level.Debug(fp.log).Log("msg", "stream to frontend canceled", "address", address, "err", err)
+			} else {
+				level.Error(fp.log).Log("msg", "error processing requests", "address", address, "err", err)
+			}
 			backoff.Wait()
 			continue
 		}
-
-		backoff.Reset()
 	}
 }
 
 // process loops processing requests on an established stream.
-func (fp *frontendProcessor) process(c frontendv1pb.Frontend_ProcessClient) error {
+// It reports whether the frontend dispatched any request on it.
+func (fp *frontendProcessor) process(c frontendv1pb.Frontend_ProcessClient) (receivedRequest bool, _ error) {
 	// Build a child context so we can cancel a query when the stream is closed.
 	ctx, cancel := context.WithCancel(c.Context())
 	defer cancel()
@@ -91,11 +107,13 @@ func (fp *frontendProcessor) process(c frontendv1pb.Frontend_ProcessClient) erro
 	for {
 		request, err := c.Recv()
 		if err != nil {
-			return err
+			return receivedRequest, err
 		}
 
 		switch request.Type {
 		case frontendv1pb.HTTP_REQUEST:
+			receivedRequest = true
+
 			// Handle the request on a "background" goroutine, so we go back to
 			// blocking on c.Recv().  This allows us to detect the stream closing
 			// and cancel the query.  We don't actually handle queries in parallel
@@ -111,11 +129,11 @@ func (fp *frontendProcessor) process(c frontendv1pb.Frontend_ProcessClient) erro
 		case frontendv1pb.GET_ID:
 			err := c.Send(&frontendv1pb.ClientToFrontend{ClientID: fp.querierID})
 			if err != nil {
-				return err
+				return receivedRequest, err
 			}
 
 		default:
-			return fmt.Errorf("unknown request type: %v", request.Type)
+			return receivedRequest, fmt.Errorf("unknown request type: %v", request.Type)
 		}
 	}
 }
@@ -158,6 +176,11 @@ func (fp *frontendProcessor) runRequest(ctx context.Context, request *httpgrpc.H
 
 	// Compute timing breakdown before sending stats back to the frontend.
 	stats.ComputeAndStoreTimingBreakdown()
+
+	// The query was cancelled and the frontend closed the stream: there is no one to send the response to.
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Ensure responses that are too big are not retried.
 	if len(response.Body) >= fp.maxMessageSize {

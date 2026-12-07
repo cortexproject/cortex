@@ -111,18 +111,26 @@ func (sp *schedulerProcessor) processQueriesOnSingleStream(ctx context.Context, 
 			continue
 		}
 
-		if err := sp.querierLoop(c, address); err != nil {
-			level.Error(sp.log).Log("msg", "error processing requests from scheduler", "err", err, "addr", address)
+		receivedRequest, err := sp.querierLoop(c, address)
+		if receivedRequest {
+			// The scheduler dispatched a request on the stream, so it was healthy: start the backoff over.
+			backoff.Reset()
+		}
+		if err != nil {
+			if isExpectedStreamCancel(ctx, receivedRequest, err) {
+				level.Debug(sp.log).Log("msg", "stream to scheduler canceled", "err", err, "addr", address)
+			} else {
+				level.Error(sp.log).Log("msg", "error processing requests from scheduler", "err", err, "addr", address)
+			}
 			backoff.Wait()
 			continue
 		}
-
-		backoff.Reset()
 	}
 }
 
 // process loops processing requests on an established stream.
-func (sp *schedulerProcessor) querierLoop(c schedulerpb.SchedulerForQuerier_QuerierLoopClient, address string) error {
+// It reports whether the scheduler dispatched any request on it.
+func (sp *schedulerProcessor) querierLoop(c schedulerpb.SchedulerForQuerier_QuerierLoopClient, address string) (receivedRequest bool, _ error) {
 	// Build a child context so we can cancel a query when the stream is closed.
 	ctx, cancel := context.WithCancel(c.Context())
 	defer cancel()
@@ -130,8 +138,9 @@ func (sp *schedulerProcessor) querierLoop(c schedulerpb.SchedulerForQuerier_Quer
 	for {
 		request, err := c.Recv()
 		if err != nil {
-			return err
+			return receivedRequest, err
 		}
+		receivedRequest = true
 
 		// Handle the request on a "background" goroutine, so we go back to
 		// blocking on c.Recv().  This allows us to detect the stream closing

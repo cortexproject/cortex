@@ -353,16 +353,6 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	am.inhibitor = inhibit.NewInhibitor(am.alerts, conf.InhibitRules, util_log.GoKitLogToSlog(log.With(am.logger, "component", "inhibitor")), eventrecorder.NopRecorder())
 	silencer := silence.NewSilencer(am.silences, util_log.GoKitLogToSlog(am.logger), eventrecorder.NopRecorder())
 
-	// use scoped variable for inhibitor to avoid data race
-	inhibitor := am.inhibitor
-
-	updateCallback := func(ctx context.Context, labels model.LabelSet) {
-		inhibitor.Mutes(ctx, labels)
-		silencer.Mutes(ctx, labels)
-	}
-
-	am.api.Update(conf, updateCallback)
-
 	waitFunc := clusterWait(am.state.Position, am.cfg.PeerTimeout)
 
 	timeoutFunc := func(d time.Duration) time.Duration {
@@ -439,6 +429,16 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	// returns any later Stop() is ordered after dispatcher/inhibitor startup.
 	go am.inhibitor.Run()
 	am.inhibitor.WaitForLoading()
+
+	// use scoped variable for inhibitor to avoid data race
+	inhibitor := am.inhibitor
+
+	updateCallback := func(ctx context.Context, labels model.LabelSet) {
+		inhibitor.Mutes(ctx, labels)
+		silencer.Mutes(ctx, labels)
+	}
+
+	am.api.Update(conf, updateCallback)
 
 	go am.dispatcher.Run(time.Now())
 	am.dispatcher.WaitForLoading()

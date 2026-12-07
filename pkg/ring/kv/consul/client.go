@@ -401,6 +401,11 @@ func (c *Client) Get(ctx context.Context, key string) (any, error) {
 	return c.codec.Decode(kvp.Value)
 }
 
+// GetInstance implements kv.GetInstance. Consul keeps the value as one entry, so it reads the whole value.
+func (c *Client) GetInstance(ctx context.Context, key, _ string) (any, error) {
+	return c.Get(ctx, key)
+}
+
 // Delete implements kv.Delete.
 func (c *Client) Delete(ctx context.Context, key string) error {
 	_, err := c.kv.Delete(key, writeOptions.WithContext(ctx))

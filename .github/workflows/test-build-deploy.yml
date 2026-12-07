@@ -17,7 +17,7 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     steps:
       - name: Checkout Repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -51,7 +51,7 @@ jobs:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     steps:
       - name: Checkout Repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -79,7 +79,7 @@ jobs:
     name: test-no-race (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     steps:
       - name: Checkout Repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -160,7 +160,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     outputs:
       image_tag: ${{ steps.image-tag.outputs.image_tag }}
     steps:
@@ -213,7 +213,7 @@ jobs:
     name: build-integration-tests (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     steps:
       - name: Checkout Repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -418,6 +418,7 @@ jobs:
             retry docker pull quay.io/cortexproject/cortex:v1.20.1
             retry docker pull quay.io/cortexproject/cortex:v1.21.0
             retry docker pull quay.io/cortexproject/cortex:v1.21.1
+            retry docker pull quay.io/cortexproject/cortex:v1.22.0
           elif [ "$TEST_TAGS" = "integration_query_fuzz" ]; then
             retry docker pull "$CORTEX_LATEST_RELEASE_IMAGE"
             retry docker pull quay.io/prometheus/prometheus:v3.9.1
@@ -447,7 +448,7 @@ jobs:
     if: (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/')) && github.repository == 'cortexproject/cortex'
     runs-on: ubuntu-24.04
     container:
-      image: quay.io/cortexproject/build-image:master-7bc8b2491b
+      image: quay.io/cortexproject/build-image:master-c8b29b5f7b
     steps:
       - name: Checkout Repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0

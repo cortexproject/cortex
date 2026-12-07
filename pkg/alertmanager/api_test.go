@@ -25,6 +25,8 @@ import (
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertspb"
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertstore"
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertstore/bucketclient"
+	util_api "github.com/cortexproject/cortex/pkg/util/api"
+	"github.com/cortexproject/cortex/pkg/util/concurrency"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
 	"github.com/cortexproject/cortex/pkg/util/services"
@@ -1346,6 +1348,64 @@ receivers:
 	old, err := yaml.Marshal(testCases)
 	require.NoError(t, err)
 	require.YAMLEq(t, string(old), string(body))
+}
+
+// listAllUsersAlertStore overrides ListAllUsers. Other methods panic if called.
+type listAllUsersAlertStore struct {
+	alertstore.AlertStore
+	userIDs []string
+	err     error
+}
+
+func (s *listAllUsersAlertStore) ListAllUsers(_ context.Context) ([]string, error) {
+	return s.userIDs, s.err
+}
+
+func TestAMConfigListUserConfig_ClientCancellation(t *testing.T) {
+	tests := map[string]struct {
+		store          *listAllUsersAlertStore
+		cancelRequest  bool
+		expectedStatus int
+		expectErrorLog bool
+	}{
+		"list users canceled by the client returns 499 without logging": {
+			store:          &listAllUsersAlertStore{err: fmt.Errorf("unable to list users in alertmanager store bucket: %w", context.Canceled)},
+			expectedStatus: util_api.StatusClientClosedRequest,
+		},
+		"list users failing for another reason returns 500 with error log": {
+			store:          &listAllUsersAlertStore{err: errors.New("bucket unavailable")},
+			expectedStatus: http.StatusInternalServerError,
+			expectErrorLog: true,
+		},
+		"client canceling after the users are listed does not log": {
+			store:          &listAllUsersAlertStore{userIDs: []string{"user-1", "user-2"}},
+			cancelRequest:  true,
+			expectedStatus: http.StatusOK,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			logs := &concurrency.SyncBuffer{}
+			am := &MultitenantAlertmanager{store: tc.store, logger: log.NewLogfmtLogger(logs)}
+
+			req := httptest.NewRequest(http.MethodGet, "/multitenant_alertmanager/configs", nil)
+			if tc.cancelRequest {
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				req = req.WithContext(ctx)
+			}
+			w := httptest.NewRecorder()
+			am.ListAllConfigs(w, req)
+
+			assert.Equal(t, tc.expectedStatus, w.Code)
+			if tc.expectErrorLog {
+				assert.Contains(t, logs.String(), "level=error")
+			} else {
+				assert.Empty(t, logs.String())
+			}
+		})
+	}
 }
 
 func TestValidateAlertmanagerConfig(t *testing.T) {

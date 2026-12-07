@@ -32,6 +32,7 @@ import (
 
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertspb"
 	"github.com/cortexproject/cortex/pkg/util"
+	util_api "github.com/cortexproject/cortex/pkg/util/api"
 	"github.com/cortexproject/cortex/pkg/util/concurrency"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
 	"github.com/cortexproject/cortex/pkg/util/users"
@@ -306,6 +307,10 @@ func (am *MultitenantAlertmanager) ListAllConfigs(w http.ResponseWriter, r *http
 	logger := util_log.WithContext(r.Context(), am.logger)
 	userIDs, err := am.store.ListAllUsers(r.Context())
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			http.Error(w, fmt.Sprintf("%s: %s", errListAllUser, err.Error()), util_api.StatusClientClosedRequest)
+			return
+		}
 		level.Error(logger).Log("msg", "failed to list users of alertmanager", "err", err)
 		http.Error(w, fmt.Sprintf("%s: %s", errListAllUser, err.Error()), http.StatusInternalServerError)
 		return
@@ -340,7 +345,7 @@ func (am *MultitenantAlertmanager) ListAllConfigs(w http.ResponseWriter, r *http
 
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		level.Error(logger).Log("msg", "failed to list all alertmanager configs", "err", err)
 	}
 	close(iter)

@@ -35,6 +35,7 @@ const pageContent = `
 						<th>State</th>
 						<th>Address</th>
 						<th>Registered At</th>
+						<th>Renewed At</th>
 						<th>Last Heartbeat</th>
 						<th>Tokens</th>
 						<th>Ownership</th>
@@ -54,6 +55,7 @@ const pageContent = `
 						<td>{{ .State }}</td>
 						<td>{{ .Address }}</td>
 						<td>{{ .RegisteredTimestamp }}</td>
+						<td>{{ .RenewedTimestamp }}</td>
 						<td>{{ .HeartbeatTimestamp }}</td>
 						<td>{{ .NumTokens }}</td>
 						<td>{{ .Ownership }}%</td>
@@ -112,6 +114,7 @@ type ingesterDesc struct {
 	Address             string   `json:"address"`
 	HeartbeatTimestamp  string   `json:"timestamp"`
 	RegisteredTimestamp string   `json:"registered_timestamp"`
+	RenewedTimestamp    string   `json:"renewed_timestamp"`
 	Zone                string   `json:"zone"`
 	Tokens              []uint32 `json:"tokens"`
 	NumTokens           int      `json:"-"`
@@ -173,6 +176,12 @@ func (r *Ring) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			registeredTimestamp = ing.GetRegisteredAt().String()
 		}
 
+		// Format the renewed timestamp.
+		renewedTimestamp := ""
+		if ing.RenewedTimestamp != 0 {
+			renewedTimestamp = ing.GetRenewedAt().String()
+		}
+
 		var ownership float64
 		var deltaOwnership float64
 
@@ -192,6 +201,7 @@ func (r *Ring) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			Address:             ing.Addr,
 			HeartbeatTimestamp:  heartbeatTimestamp.String(),
 			RegisteredTimestamp: registeredTimestamp,
+			RenewedTimestamp:    renewedTimestamp,
 			Tokens:              ing.Tokens,
 			Zone:                ing.Zone,
 			NumTokens:           len(ing.Tokens),

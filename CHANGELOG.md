@@ -72,6 +72,7 @@
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
+* [BUGFIX] Querier: Reset the worker's reconnect backoff once a stream delivers a request, and log a stream closed to cancel a query at debug level instead of error. Previously the backoff never reset, so each cancelled query could idle a worker. #7996
 
 ## 1.22.0 2026-11-19
 

@@ -1573,7 +1573,7 @@
             },
             "ignore_blocks_within": {
               "default": "0s",
-              "description": "The blocks created since `now() - ignore_blocks_within` will not be synced. This should be used together with `-querier.query-store-after` to filter out the blocks that are too new to be queried. A reasonable value for this flag would be `-querier.query-store-after - blocks-storage.bucket-store.bucket-index.max-stale-period` to give some buffer. 0 to disable.",
+              "description": "The blocks created since `now() - ignore_blocks_within` will not be synced. This should be used together with `-limits.query-store-after` to filter out the blocks that are too new to be queried. A reasonable value for this flag would be `-limits.query-store-after - blocks-storage.bucket-store.bucket-index.max-stale-period` to give some buffer. 0 to disable.",
               "type": "string",
               "x-cli-flag": "blocks-storage.bucket-store.ignore-blocks-within",
               "x-format": "duration"
@@ -3820,6 +3820,13 @@
           "type": "number",
           "x-cli-flag": "compactor.compaction-concurrency"
         },
+        "compaction_drain_timeout": {
+          "default": "0s",
+          "description": "How long to let a compaction that is already running finish once shutdown has been requested, before cancelling it. As soon as shutdown is requested the compactor stops planning new compaction groups and stops picking up further tenants, regardless of this setting. 0 cancels the running compaction immediately, discarding the work it has done so far. A compaction is only allowed to finish if the process is given at least this long to terminate, so this value should be below the deployment's termination grace period.",
+          "type": "string",
+          "x-cli-flag": "compactor.compaction-drain-timeout",
+          "x-format": "duration"
+        },
         "compaction_interval": {
           "default": "1h0m0s",
           "description": "The frequency at which the compaction runs",
@@ -5470,6 +5477,12 @@
           "type": "string",
           "x-cli-flag": "ingester.metadata-retain-period",
           "x-format": "duration"
+        },
+        "owned_series_limit_enabled": {
+          "default": false,
+          "description": "Experimental: Check the per-user series limit against the head series whose tokens are in the ranges this ingester owns, instead of every head series, so series that moved to other ingesters stop counting before head compaction removes them. Only effective with -ingester.use-ring-ownership-for-limits and -distributor.shard-by-all-labels.",
+          "type": "boolean",
+          "x-cli-flag": "ingester.owned-series-limit-enabled"
         },
         "query_protection": {
           "properties": {

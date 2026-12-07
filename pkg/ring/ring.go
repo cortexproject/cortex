@@ -196,6 +196,10 @@ type Ring struct {
 
 	ringInstanceIdByAddr map[string]string
 
+	// Instances that ever renewed their tokens, i.e. with a RenewedTimestamp. Only shuffle
+	// sharding with lookback uses them. Immutable.
+	ringRenewedInstances []string
+
 	// When did a set of instances change the last time (instance changing state or heartbeat is ignored for this timestamp).
 	lastTopologyChange time.Time
 
@@ -215,6 +219,8 @@ type Ring struct {
 	// Cached result of ZonalOwnership. Nil when not computed, or after a change
 	// of tokens or of which instances are READONLY. Guarded by mtx.
 	zonalOwnership map[string]float64
+	// Each instance's owned ranges, from the same walk as zonalOwnership.
+	zonalOwnedRanges map[string][]TokenRange
 
 	memberOwnershipGaugeVec      *prometheus.GaugeVec
 	memberZonalOwnershipGaugeVec *prometheus.GaugeVec
@@ -400,6 +406,7 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 	ringInstanceByToken := ringDesc.getTokensInfo()
 	ringInstanceByAddr := ringDesc.getInstancesByAddr()
 	ringZones := getZones(ringTokensByZone)
+	ringRenewedInstances := ringDesc.getRenewedInstances()
 
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -409,6 +416,7 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 	r.ringTokensByZone = ringTokensByZone
 	r.ringInstanceByToken = ringInstanceByToken
 	r.ringInstanceIdByAddr = ringInstanceByAddr
+	r.ringRenewedInstances = ringRenewedInstances
 	r.previousRingZones = r.ringZones
 	r.ringZones = ringZones
 	r.lastTopologyChange = now
@@ -955,15 +963,18 @@ func (r *Ring) shuffleShard(identifier string, size int, lookbackPeriod time.Dur
 				instance := r.ringDesc.Ingesters[instanceID]
 				shard[instanceID] = instance
 
-				// If the lookback is enabled and this instance has been registered within the lookback period
-				// then we should include it in the subring but continuing selecting instances.
+				// If the lookback is enabled and this instance has been registered or renewed its tokens
+				// within the lookback period then we should include it in the subring but continuing
+				// selecting instances: it may not hold the data of the ranges it got, so the read path
+				// also needs their previous owners.
 				// If an instance is in READONLY we should always extend. The write path will filter it out when GetRing.
 				// The read path should extend to get new ingester used on write
-				withinLookback := lookbackPeriod > 0 && instance.RegisteredTimestamp >= lookbackUntil
+				lookbackStart := max(instance.RegisteredTimestamp, instance.RenewedTimestamp)
+				withinLookback := lookbackPeriod > 0 && lookbackStart >= lookbackUntil
 				if withinLookback {
 					// Track when this instance will leave the lookback window; that's the earliest
 					// point at which the cached subring's membership would change.
-					if expiry := instance.RegisteredTimestamp + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
+					if expiry := lookbackStart + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
 						minLookbackExpiry = expiry
 					}
 				}
@@ -980,6 +991,27 @@ func (r *Ring) shuffleShard(identifier string, size int, lookbackPeriod time.Dur
 			// instances which haven't been already selected.
 			if !found {
 				break
+			}
+		}
+	}
+
+	// An instance that renewed its tokens within the lookback period may still hold data of
+	// tenants whose subring it no longer belongs to, so include it in every subring. While
+	// it's unhealthy, its zone then counts as failed for every tenant's reads, not only for
+	// the tenants it holds data of: queries fail rather than miss data.
+	if lookbackPeriod > 0 {
+		for _, instanceID := range r.ringRenewedInstances {
+			instance := r.ringDesc.Ingesters[instanceID]
+			if instance.RenewedTimestamp < lookbackUntil {
+				continue
+			}
+			if _, ok := shard[instanceID]; ok {
+				// Already selected by the walk, which also tracks its expiry.
+				continue
+			}
+			shard[instanceID] = instance
+			if expiry := instance.RenewedTimestamp + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
+				minLookbackExpiry = expiry
 			}
 		}
 	}

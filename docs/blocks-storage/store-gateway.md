@@ -2123,9 +2123,9 @@ blocks_storage:
     [ignore_deletion_mark_delay: <duration> | default = 6h]
 
     # The blocks created since `now() - ignore_blocks_within` will not be
-    # synced. This should be used together with `-querier.query-store-after` to
+    # synced. This should be used together with `-limits.query-store-after` to
     # filter out the blocks that are too new to be queried. A reasonable value
-    # for this flag would be `-querier.query-store-after -
+    # for this flag would be `-limits.query-store-after -
     # blocks-storage.bucket-store.bucket-index.max-stale-period` to give some
     # buffer. 0 to disable.
     # CLI flag: -blocks-storage.bucket-store.ignore-blocks-within
@@ -2313,15 +2313,6 @@ blocks_storage:
     # CLI flag: -blocks-storage.tsdb.flush-blocks-on-shutdown
     [flush_blocks_on_shutdown: <boolean> | default = false]
 
-    # If TSDB has not received any data for this duration, and all blocks from
-    # TSDB have been shipped, TSDB is closed and deleted from local disk. If set
-    # to positive value, this value must be greater than
-    # -limits.query-ingesters-within flag to make sure that TSDB is not closed
-    # prematurely, which could cause partial query results. 0 or negative value
-    # disables closing of idle TSDB.
-    # CLI flag: -blocks-storage.tsdb.close-idle-tsdb-timeout
-    [close_idle_tsdb_timeout: <duration> | default = 0s]
-
     # The size of the in-memory queue used before flushing chunks to the disk.
     # CLI flag: -blocks-storage.tsdb.head-chunks-write-queue-size
     [head_chunks_write_queue_size: <int> | default = 0]
@@ -2352,7 +2343,7 @@ blocks_storage:
     # compacted blocks.
     expanded_postings_cache:
       # If enabled, ingesters will cache expanded postings for the head block.
-      # Only queries with with an equal matcher for metric __name__ are cached.
+      # Only queries with an equal matcher for metric __name__ are cached.
       head:
         # Whether the postings cache is enabled or not
         # CLI flag: -blocks-storage.expanded_postings_cache.head.enabled

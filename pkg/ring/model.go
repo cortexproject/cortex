@@ -134,6 +134,16 @@ func (i *InstanceDesc) GetRegisteredAt() time.Time {
 	return time.Unix(i.RegisteredTimestamp, 0)
 }
 
+// GetRenewedAt returns the time the instance last renewed its tokens, or the zero time
+// if it never did.
+func (i *InstanceDesc) GetRenewedAt() time.Time {
+	if i == nil || i.RenewedTimestamp == 0 {
+		return time.Time{}
+	}
+
+	return time.Unix(i.RenewedTimestamp, 0)
+}
+
 func (i *InstanceDesc) IsHealthy(op Operation, heartbeatTimeout time.Duration, storageLastUpdated time.Time) bool {
 	healthy := op.IsInstanceInStateHealthy(i.State)
 
@@ -545,6 +555,17 @@ func (d *Desc) getTokensByZone() map[string][]uint32 {
 	return MergeTokensByZone(zones)
 }
 
+// getRenewedInstances returns the IDs of the instances that renewed their tokens.
+func (d *Desc) getRenewedInstances() []string {
+	var out []string
+	for id, instance := range d.Ingesters {
+		if instance.RenewedTimestamp != 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // getInstancesByAddr returns instances id by its address
 func (d *Desc) getInstancesByAddr() map[string]string {
 	instancesByAddMap := make(map[string]string, len(d.Ingesters))
@@ -602,6 +623,10 @@ func (d *Desc) RingCompare(o *Desc) CompareResult {
 		}
 
 		if ing.RegisteredTimestamp != oing.RegisteredTimestamp {
+			return Different
+		}
+
+		if ing.RenewedTimestamp != oing.RenewedTimestamp {
 			return Different
 		}
 

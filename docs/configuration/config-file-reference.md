@@ -2785,9 +2785,9 @@ bucket_store:
   [ignore_deletion_mark_delay: <duration> | default = 6h]
 
   # The blocks created since `now() - ignore_blocks_within` will not be synced.
-  # This should be used together with `-querier.query-store-after` to filter out
+  # This should be used together with `-limits.query-store-after` to filter out
   # the blocks that are too new to be queried. A reasonable value for this flag
-  # would be `-querier.query-store-after -
+  # would be `-limits.query-store-after -
   # blocks-storage.bucket-store.bucket-index.max-stale-period` to give some
   # buffer. 0 to disable.
   # CLI flag: -blocks-storage.bucket-store.ignore-blocks-within
@@ -2974,15 +2974,6 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.flush-blocks-on-shutdown
   [flush_blocks_on_shutdown: <boolean> | default = false]
 
-  # If TSDB has not received any data for this duration, and all blocks from
-  # TSDB have been shipped, TSDB is closed and deleted from local disk. If set
-  # to positive value, this value must be greater than
-  # -limits.query-ingesters-within flag to make sure that TSDB is not closed
-  # prematurely, which could cause partial query results. 0 or negative value
-  # disables closing of idle TSDB.
-  # CLI flag: -blocks-storage.tsdb.close-idle-tsdb-timeout
-  [close_idle_tsdb_timeout: <duration> | default = 0s]
-
   # The size of the in-memory queue used before flushing chunks to the disk.
   # CLI flag: -blocks-storage.tsdb.head-chunks-write-queue-size
   [head_chunks_write_queue_size: <int> | default = 0]
@@ -3013,7 +3004,7 @@ tsdb:
   # compacted blocks.
   expanded_postings_cache:
     # If enabled, ingesters will cache expanded postings for the head block.
-    # Only queries with with an equal matcher for metric __name__ are cached.
+    # Only queries with an equal matcher for metric __name__ are cached.
     head:
       # Whether the postings cache is enabled or not
       # CLI flag: -blocks-storage.expanded_postings_cache.head.enabled
@@ -3154,6 +3145,16 @@ The `compactor_config` configures the compactor for the blocks storage.
 # Max number of concurrent compactions running.
 # CLI flag: -compactor.compaction-concurrency
 [compaction_concurrency: <int> | default = 1]
+
+# How long to let a compaction that is already running finish once shutdown has
+# been requested, before cancelling it. As soon as shutdown is requested the
+# compactor stops planning new compaction groups and stops picking up further
+# tenants, regardless of this setting. 0 cancels the running compaction
+# immediately, discarding the work it has done so far. A compaction is only
+# allowed to finish if the process is given at least this long to terminate, so
+# this value should be below the deployment's termination grace period.
+# CLI flag: -compactor.compaction-drain-timeout
+[compaction_drain_timeout: <duration> | default = 0s]
 
 # How frequently compactor should run blocks cleanup and maintenance, as well as
 # update the bucket index.
@@ -4261,6 +4262,23 @@ lifecycler:
 # CLI flag: -ingester.upload-compacted-blocks-enabled
 [upload_compacted_blocks_enabled: <boolean> | default = true]
 
+# Experimental: Convert global series and metadata limits to local ones using
+# the share of each tenant's hash space this ingester owns within its zone,
+# instead of assuming every ingester owns an equal share. Requires zone-aware
+# replication. While the number of zones in the ring differs from the
+# replication factor, the equal-share conversion is used. Applies only to the
+# limits that are divided across ingesters.
+# CLI flag: -ingester.use-ring-ownership-for-limits
+[use_ring_ownership_for_limits: <boolean> | default = false]
+
+# Experimental: Check the per-user series limit against the head series whose
+# tokens are in the ranges this ingester owns, instead of every head series, so
+# series that moved to other ingesters stop counting before head compaction
+# removes them. Only effective with -ingester.use-ring-ownership-for-limits and
+# -distributor.shard-by-all-labels.
+# CLI flag: -ingester.owned-series-limit-enabled
+[owned_series_limit_enabled: <boolean> | default = false]
+
 instance_limits:
   # Max ingestion rate (samples/sec) that ingester will accept. This limit is
   # per-ingester, not per-tenant. Additional push requests will be rejected.
@@ -4682,9 +4700,10 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # series matching its matchers and exposes the count as a metric.
 [active_series_trackers: <list of ActiveSeriesTrackerConfig> | default = []]
 
-# True to enable native histogram.
+# Enable ingestion of native histogram samples. When disabled, native histogram
+# samples are discarded.
 # CLI flag: -blocks-storage.tsdb.enable-native-histograms
-[enable_native_histograms: <boolean> | default = false]
+[enable_native_histograms: <boolean> | default = true]
 
 # Maximum length (in bytes) of an unoptimized regex pattern. This is a
 # pre-flight check to reject expensive regex queries. 0 to disable. This is only
@@ -4826,7 +4845,7 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # Maximum lookback duration for querying data from ingesters. Queries for data
 # older than this will only query the long-term storage. This is a per-tenant
 # limit that can be overridden in the runtime configuration. Must be less than
-# -blocks-storage.tsdb.close-idle-tsdb-timeout when both are positive.
+# or equal to -limits.close-idle-tsdb-timeout when both are positive.
 # CLI flag: -limits.query-ingesters-within
 [query_ingesters_within: <duration> | default = 0s]
 
@@ -4841,6 +4860,15 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # equal to query-ingesters-within.
 # CLI flag: -limits.shuffle-sharding-ingesters-lookback-period
 [shuffle_sharding_ingesters_lookback_period: <duration> | default = 0s]
+
+# If TSDB has not received any data for this duration, and all blocks from TSDB
+# have been shipped, TSDB is closed and deleted from local disk. This is a
+# per-tenant limit that can be overridden in the runtime configuration. When
+# positive, it must be greater than or equal to -limits.query-ingesters-within
+# and -limits.query-store-after, so that a TSDB is not closed while queriers
+# still read its data only from ingesters. 0 to disable.
+# CLI flag: -limits.close-idle-tsdb-timeout
+[close_idle_tsdb_timeout: <duration> | default = 0s]
 
 # The maximum number of rows that can be fetched when querying parquet storage.
 # Each row maps to a series in a parquet file. This limit applies before

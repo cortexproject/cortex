@@ -10,6 +10,11 @@ import (
 type TokenFile struct {
 	PreviousState InstanceState `json:"previousState,omitempty"`
 	Tokens        Tokens        `json:"tokens"`
+
+	// RenewedTimestamp is the instance's renewed timestamp in the ring, kept so that it
+	// survives a restart that removes the instance from the ring. 0 if it never renewed
+	// its tokens.
+	RenewedTimestamp int64 `json:"renewedTimestamp,omitempty"`
 }
 
 // StoreToFile stores the tokens in the given directory.

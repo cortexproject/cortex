@@ -157,12 +157,10 @@ func TestFetchWithLazyMatchers(t *testing.T) {
 
 	// Build an in-memory head with known series
 	ir := &mockIndexReaderWithSeries{
-		mockIndexReader: mockIndexReader{
-			labelValues: map[string][]string{
-				"__name__": {"cpu"},
-				"pod":      {"web-1", "web-2", "worker-1", "worker-2", "api-1"},
-				"service":  {"frontend", "backend"},
-			},
+		labelValues: map[string][]string{
+			"__name__": {"cpu"},
+			"pod":      {"web-1", "web-2", "worker-1", "worker-2", "api-1"},
+			"service":  {"frontend", "backend"},
 		},
 		series: map[storage.SeriesRef]labels.Labels{
 			1: labels.FromStrings("__name__", "cpu", "pod", "web-1", "service", "frontend"),
@@ -199,10 +197,8 @@ func TestFetchWithLazyMatchers_FiltersCorrectly(t *testing.T) {
 	ctx := context.Background()
 
 	ir := &mockIndexReaderWithSeries{
-		mockIndexReader: mockIndexReader{
-			labelValues: map[string][]string{
-				"pod": {"web-1", "worker-1", "web-2"},
-			},
+		labelValues: map[string][]string{
+			"pod": {"web-1", "worker-1", "web-2"},
 		},
 		series: map[storage.SeriesRef]labels.Labels{
 			1: labels.FromStrings("pod", "web-1"),
@@ -227,6 +223,39 @@ func TestFetchWithLazyMatchers_FiltersCorrectly(t *testing.T) {
 	refs, _, err := cache.fetchWithLazyMatchers(ctx, ir, selectMs, lazyMs)
 	assert.NoError(t, err)
 	assert.Equal(t, []storage.SeriesRef{1, 3}, refs)
+}
+
+// The cache charges len(refs)*8 bytes, so the result must not keep the
+// unfiltered postings array reachable.
+func TestFetchWithLazyMatchers_ResultDoesNotRetainUnfilteredRefs(t *testing.T) {
+	const selected = 1000
+
+	ids := make([]storage.SeriesRef, 0, selected)
+	series := make(map[storage.SeriesRef]labels.Labels, selected)
+	for i := range selected {
+		ref := storage.SeriesRef(i + 1)
+		pod := "worker"
+		if i < 2 {
+			pod = "web"
+		}
+		ids = append(ids, ref)
+		series[ref] = labels.FromStrings("pod", pod)
+	}
+	ir := &mockIndexReaderWithSeries{series: series}
+	cache := &blocksPostingsForMatchersCache{
+		postingsForMatchersFunc: func(_ context.Context, _ prom_tsdb.IndexReader, _ ...*labels.Matcher) (index.Postings, error) {
+			return index.NewListPostings(ids), nil
+		},
+	}
+
+	selectMs := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "cpu")}
+	lazyMs := []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "pod", "web")}
+
+	refs, size, err := cache.fetchWithLazyMatchers(context.Background(), ir, selectMs, lazyMs)
+	assert.NoError(t, err)
+	assert.Equal(t, []storage.SeriesRef{1, 2}, refs)
+	assert.Equal(t, len(refs), cap(refs))
+	assert.Equal(t, int64(cap(refs)*8), size)
 }
 
 // TestFetchWithLazyMatchers_BufferReuseSafety guards the per-series label
@@ -281,12 +310,10 @@ func TestFetchWithLazyMatchers_SkipsGCdSeries(t *testing.T) {
 	ctx := context.Background()
 
 	ir := &mockIndexReaderWithError{
-		mockIndexReaderWithSeries: mockIndexReaderWithSeries{
-			mockIndexReader: mockIndexReader{},
-			series: map[storage.SeriesRef]labels.Labels{
-				1: labels.FromStrings("__name__", "cpu", "pod", "web-0"),
-				3: labels.FromStrings("__name__", "cpu", "pod", "web-1"),
-			},
+		mockIndexReader: mockIndexReader{},
+		series: map[storage.SeriesRef]labels.Labels{
+			1: labels.FromStrings("__name__", "cpu", "pod", "web-0"),
+			3: labels.FromStrings("__name__", "cpu", "pod", "web-1"),
 		},
 		errOnRef: 2,
 		err:      storage.ErrNotFound,
@@ -311,16 +338,12 @@ func TestFetchWithLazyMatchers_PropagatesSeriesError(t *testing.T) {
 	injectedErr := errors.New("injected disk error")
 
 	ir := &mockIndexReaderWithError{
-		mockIndexReaderWithSeries: mockIndexReaderWithSeries{
-			mockIndexReader: mockIndexReader{
-				labelValues:    map[string][]string{"pod": {"web-0", "web-1", "db-0"}},
-				postingsCounts: map[string]int{"__name__\xffcpu": 3},
-			},
-			series: map[storage.SeriesRef]labels.Labels{
-				1: labels.FromStrings("__name__", "cpu", "pod", "web-0"),
-				2: labels.FromStrings("__name__", "cpu", "pod", "db-0"),
-				3: labels.FromStrings("__name__", "cpu", "pod", "web-1"),
-			},
+		labelValues:    map[string][]string{"pod": {"web-0", "web-1", "db-0"}},
+		postingsCounts: map[string]int{"__name__\xffcpu": 3},
+		series: map[storage.SeriesRef]labels.Labels{
+			1: labels.FromStrings("__name__", "cpu", "pod", "web-0"),
+			2: labels.FromStrings("__name__", "cpu", "pod", "db-0"),
+			3: labels.FromStrings("__name__", "cpu", "pod", "web-1"),
 		},
 		errOnRef: 2,
 		err:      injectedErr,

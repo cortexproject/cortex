@@ -48,7 +48,7 @@ Given a query, the querier analyzes the `start` and `end` time range to compute 
 
 The request sent to each store-gateway contains the list of block IDs that are expected to be queried, and the response sent back by the store-gateway to the querier contains the list of block IDs that were actually queried. This list may be a subset of the requested blocks, for example due to recent blocks resharding event (ie. last few seconds). The querier runs a consistency check on responses received from the store-gateways to ensure all expected blocks have been queried; if not, the querier retries to fetch samples from missing blocks from different store-gateways (if the `-store-gateway.sharding-ring.replication-factor` is greater than `1`) and if the consistency check fails after all retries, the query execution fails as well (correctness is always guaranteed).
 
-If the query time range covers a period within `-querier.query-ingesters-within` duration, the querier also sends the request to all ingesters, in order to fetch samples that have not been uploaded to the long-term storage yet.
+If the query time range covers a period within `-limits.query-ingesters-within` duration, the querier also sends the request to all ingesters, in order to fetch samples that have not been uploaded to the long-term storage yet.
 
 Once all samples have been fetched from both store-gateways and ingesters, the querier proceeds with running the PromQL engine to execute the query and send back the result to the client.
 
@@ -103,11 +103,6 @@ querier:
   # The timeout for a query.
   # CLI flag: -querier.timeout
   [timeout: <duration> | default = 2m]
-
-  # Deprecated (This feature will be always on after v1.18): Use streaming RPCs
-  # for metadata APIs from ingester.
-  # CLI flag: -querier.ingester-metadata-streaming
-  [ingester_metadata_streaming: <boolean> | default = true]
 
   # Use LabelNames ingester RPCs with match params.
   # CLI flag: -querier.ingester-label-names-with-matchers
@@ -256,6 +251,11 @@ querier:
     # CLI flag: -querier.decoding-concurrency
     [decoding_concurrency: <int> | default = 0]
 
+    # Maximum number of series processed per batch in selectors. 0 disables
+    # batching.
+    # CLI flag: -querier.selector-batch-size
+    [selector_batch_size: <int> | default = 0]
+
   # If enabled, ignore max query length check at Querier select method. Users
   # can choose to ignore it since the validation can be done before Querier
   # evaluation like at Query Frontend or Ruler.
@@ -372,6 +372,11 @@ querier:
       # when resource thresholds are breached.
       # CLI flag: -querier.query-protection.eviction.max-evictions-per-cycle
       [max_evictions_per_cycle: <int> | default = 1]
+
+  # Pool the merge iterator scratch buffer (batchesBuf) via sync.Pool instead of
+  # allocating one per iterator.
+  # CLI flag: -querier.pool-iterator-batches-buf
+  [pool_iterator_batches_buf: <boolean> | default = false]
 ```
 
 ### `blocks_storage_config`
@@ -381,7 +386,7 @@ The `blocks_storage_config` configures the blocks storage.
 ```yaml
 blocks_storage:
   # Backend storage to use. Supported backends are: s3, gcs, azure, swift, oci,
-  # filesystem.
+  # oss, filesystem.
   # CLI flag: -blocks-storage.backend
   [backend: <string> | default = "s3"]
 
@@ -712,6 +717,24 @@ blocks_storage:
     # The fixed interval in seconds to wait between request retry attempts.
     # CLI flag: -blocks-storage.oci.request-retry-interval
     [request_retry_interval: <int> | default = 10]
+
+  oss:
+    # The Alibaba Cloud OSS endpoint to connect to, e.g.
+    # oss-cn-hangzhou.aliyuncs.com.
+    # CLI flag: -blocks-storage.oss.endpoint
+    [endpoint: <string> | default = ""]
+
+    # The Alibaba Cloud OSS bucket name.
+    # CLI flag: -blocks-storage.oss.bucket
+    [bucket: <string> | default = ""]
+
+    # The Alibaba Cloud OSS access key ID.
+    # CLI flag: -blocks-storage.oss.access-key-id
+    [access_key_id: <string> | default = ""]
+
+    # The Alibaba Cloud OSS access key secret.
+    # CLI flag: -blocks-storage.oss.access-key-secret
+    [access_key_secret: <string> | default = ""]
 
   filesystem:
     # Local filesystem storage directory.
@@ -2047,9 +2070,9 @@ blocks_storage:
     [ignore_deletion_mark_delay: <duration> | default = 6h]
 
     # The blocks created since `now() - ignore_blocks_within` will not be
-    # synced. This should be used together with `-querier.query-store-after` to
+    # synced. This should be used together with `-limits.query-store-after` to
     # filter out the blocks that are too new to be queried. A reasonable value
-    # for this flag would be `-querier.query-store-after -
+    # for this flag would be `-limits.query-store-after -
     # blocks-storage.bucket-store.bucket-index.max-stale-period` to give some
     # buffer. 0 to disable.
     # CLI flag: -blocks-storage.bucket-store.ignore-blocks-within
@@ -2237,15 +2260,6 @@ blocks_storage:
     # CLI flag: -blocks-storage.tsdb.flush-blocks-on-shutdown
     [flush_blocks_on_shutdown: <boolean> | default = false]
 
-    # If TSDB has not received any data for this duration, and all blocks from
-    # TSDB have been shipped, TSDB is closed and deleted from local disk. If set
-    # to positive value, this value must be greater than
-    # -limits.query-ingesters-within flag to make sure that TSDB is not closed
-    # prematurely, which could cause partial query results. 0 or negative value
-    # disables closing of idle TSDB.
-    # CLI flag: -blocks-storage.tsdb.close-idle-tsdb-timeout
-    [close_idle_tsdb_timeout: <duration> | default = 0s]
-
     # The size of the in-memory queue used before flushing chunks to the disk.
     # CLI flag: -blocks-storage.tsdb.head-chunks-write-queue-size
     [head_chunks_write_queue_size: <int> | default = 0]
@@ -2254,10 +2268,10 @@ blocks_storage:
     # CLI flag: -blocks-storage.tsdb.max-tsdb-opening-concurrency-on-startup
     [max_tsdb_opening_concurrency_on_startup: <int> | default = 10]
 
-    # Deprecated, use maxExemplars in limits instead. If the MaxExemplars value
-    # in limits is set to zero, cortex will fallback on this value. This setting
-    # enables support for exemplars in TSDB and sets the maximum number that
-    # will be stored. 0 or less means disabled.
+    # Deprecated (use the per-tenant max_exemplars limit instead) and will be
+    # removed in v1.24.0: the global fallback for the maximum number of
+    # exemplars stored in TSDB, used only when the per-tenant max_exemplars
+    # limit is 0. 0 or less means exemplars are disabled.
     # CLI flag: -blocks-storage.tsdb.max-exemplars
     [max_exemplars: <int> | default = 0]
 
@@ -2276,7 +2290,7 @@ blocks_storage:
     # compacted blocks.
     expanded_postings_cache:
       # If enabled, ingesters will cache expanded postings for the head block.
-      # Only queries with with an equal matcher for metric __name__ are cached.
+      # Only queries with an equal matcher for metric __name__ are cached.
       head:
         # Whether the postings cache is enabled or not
         # CLI flag: -blocks-storage.expanded_postings_cache.head.enabled

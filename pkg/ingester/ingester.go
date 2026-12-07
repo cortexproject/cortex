@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/prometheus/model/exemplar"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -111,6 +112,7 @@ var (
 	errIngesterStopping = errors.New("ingester stopping")
 	errNoUserDb         = errors.New("no user db")
 	errLabelsOutOfOrder = errors.New("labels out of order")
+	errTsdbShipping     = errors.New("tsdb is in state activeShipping")
 
 	tsChunksPool zeropool.Pool[[]client.TimeSeriesChunk]
 
@@ -152,6 +154,9 @@ type Config struct {
 	// to accurately apply global limits.
 	DistributorShardingStrategy string `yaml:"-"`
 	DistributorShardByAllLabels bool   `yaml:"-"`
+
+	UseRingOwnershipForLimits bool `yaml:"use_ring_ownership_for_limits"`
+	OwnedSeriesLimitEnabled   bool `yaml:"owned_series_limit_enabled"`
 
 	DefaultLimits    InstanceLimits         `yaml:"instance_limits"`
 	InstanceLimitsFn func() *InstanceLimits `yaml:"-"`
@@ -218,6 +223,9 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.StringVar(&cfg.IgnoreSeriesLimitForMetricNames, "ingester.ignore-series-limit-for-metric-names", "", "Comma-separated list of metric names, for which -ingester.max-series-per-metric and -ingester.max-global-series-per-metric limits will be ignored. Does not affect max-series-per-user or max-global-series-per-metric limits.")
 	f.StringVar(&cfg.AdminLimitMessage, "ingester.admin-limit-message", "please contact administrator to raise it", "Customize the message contained in limit errors")
 	f.BoolVar(&cfg.LabelsStringInterningEnabled, "ingester.labels-string-interning-enabled", false, "Experimental: Enable string interning for metrics labels.")
+	f.BoolVar(&cfg.UseRingOwnershipForLimits, "ingester.use-ring-ownership-for-limits", false, "Experimental: Convert global series and metadata limits to local ones using the share of each tenant's hash space this ingester owns within its zone, instead of assuming every ingester owns an equal share. Requires zone-aware replication. While the number of zones in the ring differs from the replication factor, the equal-share conversion is used. Applies only to the limits that are divided across ingesters.")
+
+	f.BoolVar(&cfg.OwnedSeriesLimitEnabled, "ingester.owned-series-limit-enabled", false, "Experimental: Check the per-user series limit against the head series whose tokens are in the ranges this ingester owns, instead of every head series, so series that moved to other ingesters stop counting before head compaction removes them. Only effective with -ingester.use-ring-ownership-for-limits and -distributor.shard-by-all-labels.")
 
 	f.BoolVar(&cfg.DisableChunkTrimming, "ingester.disable-chunk-trimming", false, "Disable trimming of matching series chunks based on query Start and End time. When disabled, the result may contain samples outside the queried time range but select performances may be improved. Note that certain query results might change by changing this option.")
 	f.IntVar(&cfg.MatchersCacheMaxItems, "ingester.matchers-cache-max-items", 0, "Maximum number of entries in the regex matchers cache. 0 to disable.")
@@ -235,6 +243,16 @@ func (cfg *Config) Validate(monitoredResources flagext.StringSliceCSV) error {
 
 	if cfg.LabelsStringInterningEnabled {
 		logutil.WarnExperimentalUse("String interning for metrics labels Enabled")
+	}
+
+	if cfg.UseRingOwnershipForLimits {
+		if !cfg.LifecyclerConfig.RingConfig.ZoneAwarenessEnabled {
+			return errRingOwnershipRequiresZoneAwareness
+		}
+		logutil.WarnExperimentalUse("Ring ownership for limits")
+		if cfg.OwnedSeriesLimitEnabled {
+			logutil.WarnExperimentalUse("Owned series limit")
+		}
 	}
 
 	if err := cfg.QueryProtection.Validate(monitoredResources); err != nil {
@@ -311,6 +329,7 @@ type Ingester struct {
 	lifecycler           *ring.Lifecycler
 	limits               *validation.Overrides
 	limiter              *Limiter
+	ownershipRefresher   *ownershipRefresher
 	resourceBasedLimiter *limiter.ResourceBasedLimiter
 	subservicesWatcher   *services.FailureWatcher
 
@@ -426,6 +445,9 @@ type userTSDB struct {
 
 	// Tracks active series per configured tracker pattern.
 	trackerCounter *trackerCounter
+
+	// Tracks series tokens to count owned series; nil when disabled.
+	ownedSeries *ownedSeriesTracker
 }
 
 // Explicitly wrapping the tsdb.DB functions that we use.
@@ -471,21 +493,35 @@ func (u *userTSDB) StartTime() (int64, error) {
 	return u.db.StartTime()
 }
 
-func (u *userTSDB) casState(from, to tsdbState) bool {
+func (u *userTSDB) casState(from, to tsdbState) (bool, tsdbState) {
 	u.stateMtx.Lock()
 	defer u.stateMtx.Unlock()
 
 	if u.state != from {
-		return false
+		return false, u.state
 	}
 	u.state = to
-	return true
+	return true, u.state
+}
+
+// updateMetricsIfOpen runs update with the state lock held, unless the TSDB is closing or closed.
+// Closing a TSDB deletes the tenant's metrics, so an update after that would export them again.
+func (u *userTSDB) updateMetricsIfOpen(update func()) {
+	u.stateMtx.RLock()
+	defer u.stateMtx.RUnlock()
+	if u.state == closing || u.state == closed {
+		return
+	}
+	update()
 }
 
 // compactHead compacts the Head block at specified block durations avoiding a single huge block.
 func (u *userTSDB) compactHead(ctx context.Context, blockDuration int64) error {
-	if !u.casState(active, forceCompacting) {
-		return errors.New("TSDB head cannot be compacted because it is not in active state (possibly being closed or blocks shipping in progress)")
+	if success, state := u.casState(active, forceCompacting); !success {
+		if state == activeShipping {
+			return errTsdbShipping
+		}
+		return fmt.Errorf("TSDB head cannot be compacted because it is not in active state (state: %d)", state)
 	}
 
 	defer u.casState(forceCompacting, active)
@@ -532,7 +568,11 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 	}
 
 	// Total series limit.
-	if err := u.limiter.AssertMaxSeriesPerUser(u.userID, int(u.Head().NumSeries())); err != nil {
+	numSeries := int64(u.Head().NumSeries())
+	if u.ownedSeries != nil {
+		numSeries = max(0, u.ownedSeries.tracked.Load()-u.ownedSeries.notOwned.Load())
+	}
+	if err := u.limiter.AssertMaxSeriesPerUser(u.userID, int(numSeries)); err != nil {
 		return err
 	}
 
@@ -564,6 +604,9 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 // PostCreation implements SeriesLifecycleCallback interface.
 func (u *userTSDB) PostCreation(metric labels.Labels) {
 	u.instanceSeriesCount.Inc()
+	if u.ownedSeries != nil {
+		u.ownedSeries.add(client.ShardByAllLabels(u.userID, metric))
+	}
 
 	metricName, err := extract.MetricNameFromLabels(metric)
 	if err != nil {
@@ -574,6 +617,8 @@ func (u *userTSDB) PostCreation(metric labels.Labels) {
 	u.labelSetCounter.increaseSeriesLabelSet(u, metric)
 	u.trackerCounter.increase(metric)
 
+	// Expiring here is only safe because the head adds the series to the postings before invoking
+	// this callback (prometheus/prometheus#15579); preserve that ordering when upgrading Prometheus.
 	if u.postingCache != nil {
 		u.postingCache.ExpireSeries(metric)
 	}
@@ -584,6 +629,9 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 	u.instanceSeriesCount.Sub(int64(len(metrics)))
 
 	for _, metric := range metrics {
+		if u.ownedSeries != nil {
+			u.ownedSeries.remove(client.ShardByAllLabels(u.userID, metric))
+		}
 		metricName, err := extract.MetricNameFromLabels(metric)
 		if err != nil {
 			// This should never happen because it has already been checked in PreCreation().
@@ -832,6 +880,11 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		matchersCache:                storecache.NoopMatchersCache,
 	}
 
+	if cfg.BlocksStorageConfig.TSDB.MaxExemplars != 0 {
+		flagext.DeprecatedFlagsUsed.Inc()
+		level.Warn(logger).Log("msg", "running with DEPRECATED flag blocks-storage.tsdb.max-exemplars, use the per-tenant max_exemplars limit instead")
+	}
+
 	if cfg.ActiveQueriedSeriesMetricsEnabled || cfg.HeadQueriedSeriesMetricsEnabled {
 		i.activeQueriedSeriesService = NewActiveQueriedSeriesService(logger, registerer)
 	}
@@ -874,7 +927,8 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		}, i.getOldestUnshippedBlockMetric)
 	}
 
-	i.lifecycler, err = ring.NewLifecycler(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, prometheus.WrapRegistererWithPrefix("cortex_", registerer))
+	ownershipDelegate := &ringOwnershipDelegate{enabled: cfg.UseRingOwnershipForLimits}
+	i.lifecycler, err = ring.NewLifecyclerWithDelegate(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, prometheus.WrapRegistererWithPrefix("cortex_", registerer), ownershipDelegate)
 	if err != nil {
 		return nil, err
 	}
@@ -891,6 +945,20 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		cfg.LifecyclerConfig.RingConfig.ZoneAwarenessEnabled,
 		cfg.AdminLimitMessage,
 	)
+
+	if cfg.UseRingOwnershipForLimits {
+		newRing := func() (*ring.Ring, error) {
+			return newOwnershipRing(cfg.LifecyclerConfig.RingConfig, i.lifecycler.KVStore, logger)
+		}
+		if _, err := newRing(); err != nil {
+			return nil, errors.Wrap(err, "failed to create the ring for ownership-based limits")
+		}
+		i.ownershipRefresher = newOwnershipRefresher(ownershipDelegate.latest, newRing, i.lifecycler.ID, i.limiter.shuffleShardingEnabled, limits, registerer)
+		i.limiter.ownership = i.ownershipRefresher.ownership
+		if i.ownedSeriesTrackingEnabled() {
+			i.ownershipRefresher.setOwnedRanges = i.setOwnedRanges
+		}
+	}
 
 	i.TSDBState.shipperIngesterID = i.lifecycler.ID
 
@@ -1006,12 +1074,20 @@ func (i *Ingester) starting(ctx context.Context) error {
 	compactionService := services.NewBasicService(nil, i.compactionLoop, nil)
 	servs = append(servs, compactionService)
 
+	if i.ownershipRefresher != nil {
+		// Its own service: after a ring change a refresh can take seconds, which
+		// must not delay updateLoop and the ingestion rate it ticks.
+		servs = append(servs, services.NewTimerService(ownershipRefreshPeriod, nil, i.refreshOwnership, nil))
+	}
+
 	if i.cfg.BlocksStorageConfig.TSDB.IsBlocksShippingEnabled() {
 		shippingService := services.NewBasicService(nil, i.shipBlocksLoop, nil)
 		servs = append(servs, shippingService)
 	}
 
-	if i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout > 0 {
+	// The close-idle TSDB timeout is now a per-tenant limit, so the timer always runs;
+	// closeAndDeleteIdleUserTSDBs decides per tenant whether any TSDB is actually closed.
+	{
 		interval := i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBInterval
 		if interval == 0 {
 			interval = cortex_tsdb.DefaultCloseIdleTSDBInterval
@@ -1190,17 +1266,20 @@ func (i *Ingester) updateActiveSeries(ctx context.Context) {
 		}
 
 		userDB.activeSeries.Purge(purgeTime)
-		i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.Active()))
-		i.metrics.activeNHSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.ActiveNativeHistogram()))
-		i.metrics.headMetricNamesPerUser.WithLabelValues(userID).Set(float64(userDB.seriesInMetric.ActiveMetricNames()))
-		if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
-			level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
-		}
 
 		// Per-tenant active series trackers (hot-reloadable via runtime config overrides).
 		trackers := i.limits.ActiveSeriesTrackers(userID)
 		userDB.trackerCounter.updateConfig(ctx, userDB.db, trackers)
-		userDB.trackerCounter.updateMetrics(i.metrics.activeSeriesPerTracker, userID, trackers)
+
+		userDB.updateMetricsIfOpen(func() {
+			i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.Active()))
+			i.metrics.activeNHSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.ActiveNativeHistogram()))
+			i.metrics.headMetricNamesPerUser.WithLabelValues(userID).Set(float64(userDB.seriesInMetric.ActiveMetricNames()))
+			if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
+				level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
+			}
+			userDB.trackerCounter.updateMetrics(i.metrics.activeSeriesPerTracker, userID, trackers)
+		})
 	}
 }
 
@@ -1224,7 +1303,9 @@ func (i *Ingester) updateActiveQueriedSeries(ctx context.Context) {
 			}
 
 			// Update metric with window label
-			i.metrics.activeQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+			userDB.updateMetricsIfOpen(func() {
+				i.metrics.activeQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+			})
 		}
 	}
 }
@@ -1246,7 +1327,9 @@ func (i *Ingester) updateHeadQueriedMetrics(ctx context.Context) {
 					level.Error(logutil.WithContext(ctx, i.logger)).Log("msg", "failed to get head queried series count", "user", userID, "window", windowDuration, "err", err)
 					continue
 				}
-				i.metrics.headQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+				userDB.updateMetricsIfOpen(func() {
+					i.metrics.headQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+				})
 			}
 		}
 
@@ -1425,6 +1508,9 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 		perMetricSeriesLimitCount              = 0
 		discardedNativeHistogramCount          = 0
 
+		// Only the ruler sets the write request source to RULE.
+		isRuleSource = req.Source == cortexpb.RULE
+
 		// headMaxTime is snapshotted right after the appender is created. The appender
 		// derives its lower time bound checks (e.g. out of bounds) from the head max
 		// time at creation time. We cannot access the appender's internal bound
@@ -1438,7 +1524,21 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 			}
 		}
 
-		handleAppendFailure = func(err error, timestampMs int64, lbls []cortexpb.LabelAdapter, copiedLabels labels.Labels, matchedLabelSetLimits []validation.LimitsPerLabelSet) (rollback bool) {
+		// isStaleNaN reports whether the failed sample carried the reserved stale NaN
+		// payload. Callers appending native histograms always pass false, because a
+		// staleness marker is only ever appended as a float sample.
+		handleAppendFailure = func(err error, timestampMs int64, lbls []cortexpb.LabelAdapter, copiedLabels labels.Labels, isStaleNaN bool) (rollback bool) {
+			// A staleness marker from the ruler is internal bookkeeping rather than
+			// tenant data. Prometheus' rules.Group.cleanupStaleSeries appends one for
+			// every series a rule stopped producing, and treats out-of-order, too-old
+			// and duplicate-timestamp rejections as expected when the series is now
+			// produced by a different rule group, so it does not account for them.
+			// Do the same here, rather than reporting samples the tenant never sent.
+			// The rejection is still visible to operators: the TSDB counters exported
+			// per user are unaffected, and the ruler logs a warning for every failed
+			// commit.
+			ruleStaleMarker := isRuleSource && isStaleNaN
+
 			// Check if the error is a soft error we can proceed on. If so, we keep track
 			// of it, so that we can return it back to the distributor, which will return a
 			// 400 error to the client. The client (Prometheus) will not retry on 400, and
@@ -1452,18 +1552,24 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 				})
 
 			case errors.Is(cause, storage.ErrOutOfOrderSample):
-				sampleOutOfOrderCount++
-				i.validateMetrics.DiscardedSeriesTracker.Track(sampleOutOfOrder, userID, copiedLabels.Hash())
+				if !ruleStaleMarker {
+					sampleOutOfOrderCount++
+					i.validateMetrics.DiscardedSeriesTracker.Track(sampleOutOfOrder, userID, copiedLabels.Hash())
+				}
 				updateFirstPartial(func() error { return wrappedTSDBIngestErr(err, model.Time(timestampMs), lbls) })
 
 			case errors.Is(cause, storage.ErrDuplicateSampleForTimestamp):
-				newValueForTimestampCount++
-				i.validateMetrics.DiscardedSeriesTracker.Track(newValueForTimestamp, userID, copiedLabels.Hash())
+				if !ruleStaleMarker {
+					newValueForTimestampCount++
+					i.validateMetrics.DiscardedSeriesTracker.Track(newValueForTimestamp, userID, copiedLabels.Hash())
+				}
 				updateFirstPartial(func() error { return wrappedTSDBIngestErr(err, model.Time(timestampMs), lbls) })
 
 			case errors.Is(cause, storage.ErrTooOldSample):
-				sampleTooOldCount++
-				i.validateMetrics.DiscardedSeriesTracker.Track(sampleTooOld, userID, copiedLabels.Hash())
+				if !ruleStaleMarker {
+					sampleTooOldCount++
+					i.validateMetrics.DiscardedSeriesTracker.Track(sampleTooOld, userID, copiedLabels.Hash())
+				}
 				updateFirstPartial(func() error {
 					return wrappedTSDBIngestErrWithHeadMaxTime(err, model.Time(timestampMs), model.Time(headMaxTime), lbls)
 				})
@@ -1491,6 +1597,11 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 			case errors.As(cause, &errMaxSeriesPerLabelSetLimitExceeded{}):
 				perLabelSetSeriesLimitCount++
 				i.validateMetrics.DiscardedSeriesTracker.Track(perLabelsetSeriesLimit, userID, copiedLabels.Hash())
+				// Resolve the matching label sets only here. This is the sole consumer, and
+				// resolving them for every series on the hot path allocated a slice sized to
+				// the tenant's whole limits_per_label_set list on each push, which was then
+				// discarded whenever the append succeeded.
+				matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
 				for _, matchedLabelset := range matchedLabelSetLimits {
 					i.validateMetrics.DiscardedSeriesPerLabelsetTracker.Track(userID, copiedLabels.Hash(), matchedLabelset.Hash, matchedLabelset.Id)
 				}
@@ -1536,8 +1647,6 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 		app.SetOptions(&storage.AppendOptions{DiscardOutOfOrder: true})
 	}
 
-	var newSeries []labels.Labels
-
 	delayObserver := i.metrics.ingestionDelaySeconds.WithLabelValues(userID)
 	nowMs := time.Now().UnixMilli()
 	observeDelay := func(timestampMs int64) {
@@ -1569,7 +1678,6 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 			// Copy the label set because both TSDB and the active series tracker may retain it.
 			copiedLabels = cortexpb.FromLabelAdaptersToLabelsWithCopy(ts.Labels)
 		}
-		matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
 
 		for _, s := range ts.Samples {
 			var err error
@@ -1594,10 +1702,6 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 			} else {
 				// Retain the reference in case there are multiple samples for the series.
 				if ref, err = app.Append(0, copiedLabels, s.TimestampMs, s.Value); err == nil {
-					// Keep track of what series needs to be expired on the postings cache
-					if db.postingCache != nil {
-						newSeries = append(newSeries, copiedLabels)
-					}
 					succeededSamplesCount++
 					continue
 				}
@@ -1605,7 +1709,7 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 			failedSamplesCount++
 
-			if rollback := handleAppendFailure(err, s.TimestampMs, ts.Labels, copiedLabels, matchedLabelSetLimits); !rollback {
+			if rollback := handleAppendFailure(err, s.TimestampMs, ts.Labels, copiedLabels, value.IsStaleNaN(s.Value)); !rollback {
 				continue
 			}
 			// The error looks an issue on our side, so we should rollback.
@@ -1655,10 +1759,6 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 					// Copy the label set because both TSDB and the active series tracker may retain it.
 					copiedLabels = cortexpb.FromLabelAdaptersToLabelsWithCopy(ts.Labels)
 					if ref, err = app.AppendHistogram(0, copiedLabels, hp.TimestampMs, h, fh); err == nil {
-						// Keep track of what series needs to be expired on the postings cache
-						if db.postingCache != nil {
-							newSeries = append(newSeries, copiedLabels)
-						}
 						succeededHistogramsCount++
 						ingestedBucketsObserver.Observe(float64(hp.BucketCount()))
 						continue
@@ -1667,7 +1767,7 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 				failedHistogramsCount++
 
-				if rollback := handleAppendFailure(err, hp.TimestampMs, ts.Labels, copiedLabels, matchedLabelSetLimits); !rollback {
+				if rollback := handleAppendFailure(err, hp.TimestampMs, ts.Labels, copiedLabels, false); !rollback {
 					continue
 				}
 				// The error looks an issue on our side, so we should rollback.
@@ -1740,16 +1840,6 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 	committed = true
 	if err := app.Commit(); err != nil {
 		return nil, wrapWithUser(err, userID)
-	}
-
-	// This is a workaround of https://github.com/prometheus/prometheus/pull/15579
-	// Calling expire here may result in the series names being expired multiple times,
-	// as there may be multiple Push operations concurrently for the same new timeseries.
-	// TODO: alanprot remove this when/if the PR is merged
-	if db.postingCache != nil {
-		for _, s := range newSeries {
-			db.postingCache.ExpireSeries(s)
-		}
 	}
 
 	i.TSDBState.appenderCommitDuration.Observe(time.Since(startCommit).Seconds())
@@ -2796,7 +2886,19 @@ func (i *Ingester) queryStreamChunks(ctx context.Context, userID string, db *use
 		}
 	}
 
+	iterations := 0
 	for ss.Next() {
+		// Interrupt if the context has been canceled or has timed out. The check runs before
+		// the lazy and shard matchers because series they skip never reach SendQueryStream,
+		// which would otherwise be the only place where cancellation is noticed. Checking on
+		// the first iteration as well makes an already canceled request stop immediately.
+		if iterations%util.CheckContextEveryNIterations == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, 0, 0, 0, err
+			}
+		}
+		iterations++
+
 		series := ss.At()
 		lbls := series.Labels()
 
@@ -3059,6 +3161,9 @@ func (i *Ingester) createTSDB(userID string) (*userTSDB, error) {
 
 		blockRetentionPeriod: i.cfg.BlocksStorageConfig.TSDB.Retention.Milliseconds(),
 		postingCache:         postingCache,
+	}
+	if i.ownedSeriesTrackingEnabled() {
+		userDB.ownedSeries = newOwnedSeriesTracker()
 	}
 
 	enableExemplars := false
@@ -3404,7 +3509,7 @@ func (i *Ingester) shipBlocks(ctx context.Context, allowed *users.AllowedTenants
 
 		// Run the shipper's Sync() to upload unshipped blocks. Make sure the TSDB state is active, in order to
 		// avoid any race condition with closing idle TSDBs.
-		if !userDB.casState(active, activeShipping) {
+		if success, _ := userDB.casState(active, activeShipping); !success {
 			level.Info(logutil.WithContext(ctx, i.logger)).Log("msg", "shipper skipped because the TSDB is not active", "user", userID)
 			return nil
 		}
@@ -3518,8 +3623,13 @@ func (i *Ingester) compactBlocks(ctx context.Context, force bool, allowed *users
 		}
 
 		if err != nil {
-			i.TSDBState.compactionsFailed.Inc()
-			level.Warn(logutil.WithContext(ctx, i.logger)).Log("msg", "TSDB blocks compaction for user has failed", "user", userID, "err", err, "compactReason", reason)
+			// Don't treat blocks shipping as a failure
+			if errors.Is(err, errTsdbShipping) {
+				level.Info(logutil.WithContext(ctx, i.logger)).Log("msg", "TSDB blocks compaction for user was skipped", "user", userID, "err", err, "compactReason", reason)
+			} else {
+				i.TSDBState.compactionsFailed.Inc()
+				level.Warn(logutil.WithContext(ctx, i.logger)).Log("msg", "TSDB blocks compaction for user has failed", "user", userID, "err", err, "compactReason", reason)
+			}
 		} else {
 			level.Debug(logutil.WithContext(ctx, i.logger)).Log("msg", "TSDB blocks compaction completed successfully", "user", userID, "compactReason", reason)
 		}
@@ -3534,7 +3644,19 @@ func (i *Ingester) closeAndDeleteIdleUserTSDBs(ctx context.Context) error {
 			return nil
 		}
 
-		result := i.closeAndDeleteUserTSDBIfIdle(userID)
+		// A non-positive close-idle timeout, or an invalid one, disables idle-based closing for
+		// this tenant, so we skip the idle check entirely (and don't record an idleTsdbChecks
+		// result, since no check is performed). A tenant marked for deletion is the one exception:
+		// its local TSDB must still be closed and deleted regardless of the timeout.
+		timeout := i.closeIdleTSDBTimeout(userID)
+		if timeout <= 0 {
+			userDB, err := i.getTSDB(userID)
+			if err != nil || userDB == nil || !userDB.deletionMarkFound.Load() {
+				continue
+			}
+		}
+
+		result := i.closeAndDeleteUserTSDBIfIdle(userID, timeout)
 
 		i.TSDBState.idleTsdbChecks.WithLabelValues(string(result)).Inc()
 	}
@@ -3557,19 +3679,46 @@ func (i *Ingester) expirePostingsCache(ctx context.Context) error {
 	return nil
 }
 
-func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckResult {
+// closeIdleTSDBTimeout returns the close-idle TSDB timeout for the tenant, or 0 (disabled) when it is
+// shorter than the period in which queriers read the tenant's data only from ingesters. The runtime
+// config is not validated on ingesters, so a per-tenant override could otherwise close a TSDB that
+// queriers still read from.
+func (i *Ingester) closeIdleTSDBTimeout(userID string) time.Duration {
+	timeout := i.limits.CloseIdleTSDBTimeout(userID)
+	if timeout <= 0 {
+		return timeout
+	}
+
+	// With query_ingesters_within set, queriers read from ingesters up to that age; with it
+	// disabled, they read data younger than query_store_after only from ingesters.
+	minTimeout, minTimeoutName := i.limits.QueryIngestersWithin(userID), "query_ingesters_within"
+	if minTimeout <= 0 {
+		minTimeout, minTimeoutName = i.limits.QueryStoreAfter(userID), "query_store_after"
+	}
+
+	if timeout < minTimeout {
+		level.Error(i.logger).Log("msg", "invalid close_idle_tsdb_timeout, closing idle TSDB is disabled for the tenant", "user", userID, "err", fmt.Sprintf("close_idle_tsdb_timeout (%s) must be greater than or equal to %s (%s)", timeout, minTimeoutName, minTimeout))
+		return 0
+	}
+	return timeout
+}
+
+// closeAndDeleteUserTSDBIfIdle closes and deletes the tenant's TSDB if it has been idle for longer than
+// closeIdleTSDBTimeout, or if the tenant is marked for deletion. Callers must not pass a non-positive
+// timeout for a tenant whose TSDB should stay open: a TSDB counts as idle immediately with such a timeout.
+func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string, closeIdleTSDBTimeout time.Duration) tsdbCloseCheckResult {
 	userDB, err := i.getTSDB(userID)
 	if err != nil || userDB == nil || userDB.shipper == nil {
 		// We will not delete local data when not using shipping to storage.
 		return tsdbShippingDisabled
 	}
 
-	if result := userDB.shouldCloseTSDB(i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout); !result.shouldClose() {
+	if result := userDB.shouldCloseTSDB(closeIdleTSDBTimeout); !result.shouldClose() {
 		return result
 	}
 
 	// This disables pushes and force-compactions. Not allowed to close while shipping is in progress.
-	if !userDB.casState(active, closing) {
+	if success, _ := userDB.casState(active, closing); !success {
 		return tsdbNotActive
 	}
 
@@ -3582,7 +3731,7 @@ func (i *Ingester) closeAndDeleteUserTSDBIfIdle(userID string) tsdbCloseCheckRes
 
 	// Verify again, things may have changed during the checks and pushes.
 	tenantDeleted := false
-	if result := userDB.shouldCloseTSDB(i.cfg.BlocksStorageConfig.TSDB.CloseIdleTSDBTimeout); !result.shouldClose() {
+	if result := userDB.shouldCloseTSDB(closeIdleTSDBTimeout); !result.shouldClose() {
 		// This will also change TSDB state back to active (via defer above).
 		return result
 	} else if result == tsdbTenantMarkedForDeletion {

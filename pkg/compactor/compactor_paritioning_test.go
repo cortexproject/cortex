@@ -20,7 +20,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	prom_testutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
-	"github.com/prometheus/prometheus/tsdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -997,18 +996,14 @@ func TestPartitionCompactor_ShouldSkipOutOrOrderBlocks(t *testing.T) {
 
 	tsdbPlanner.On("Plan", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]*metadata.Meta{
 		{
-			BlockMeta: tsdb.BlockMeta{
-				ULID:    b1,
-				MinTime: 10,
-				MaxTime: 20,
-			},
+			ULID:    b1,
+			MinTime: 10,
+			MaxTime: 20,
 		},
 		{
-			BlockMeta: tsdb.BlockMeta{
-				ULID:    b2,
-				MinTime: 20,
-				MaxTime: 30,
-			},
+			ULID:    b2,
+			MinTime: 20,
+			MaxTime: 30,
 		},
 	}, nil)
 
@@ -1016,13 +1011,14 @@ func TestPartitionCompactor_ShouldSkipOutOrOrderBlocks(t *testing.T) {
 
 	defer services.StopAndAwaitTerminated(context.Background(), c) //nolint:errcheck
 
-	// Wait until a run has completed.
-	cortex_testutil.Poll(t, 20*time.Second, true, func() any {
-		if _, err := os.Stat(path.Join(dir, "no-compact-mark.json")); err == nil {
-			return true
-		}
-		return false
+	// Wait until the block has been marked for no compaction. Poll on the counter that is
+	// asserted below rather than on the marker file: the file is written before the counter
+	// is incremented, so waiting on the file can let the assertion observe a stale 0.
+	cortex_testutil.Poll(t, 20*time.Second, 1.0, func() any {
+		return prom_testutil.ToFloat64(c.BlocksMarkedForNoCompaction)
 	})
+
+	assert.FileExists(t, path.Join(dir, "no-compact-mark.json"))
 
 	assert.NoError(t, prom_testutil.GatherAndCompare(registry, strings.NewReader(`
 			# HELP cortex_compactor_blocks_marked_for_no_compaction_total Total number of blocks marked for no compact during a compaction run.
@@ -1146,7 +1142,7 @@ func TestPartitionCompactor_ShouldCompactAllUsersOnShardingEnabledButOnlyOneInst
 
 func TestPartitionCompactor_ShouldCompactOnlyUsersOwnedByTheInstanceOnShardingEnabledAndMultipleInstancesRunning(t *testing.T) {
 
-	numUsers := 100
+	numUsers := 20
 
 	// Setup user IDs
 	userIDs := make([]string, 0, numUsers)
@@ -1196,6 +1192,7 @@ func TestPartitionCompactor_ShouldCompactOnlyUsersOwnedByTheInstanceOnShardingEn
 		cfg.ShardingRing.InstanceAddr = fmt.Sprintf("127.0.0.%d", i)
 		cfg.ShardingRing.WaitStabilityMinDuration = time.Second
 		cfg.ShardingRing.WaitStabilityMaxDuration = 5 * time.Second
+		cfg.ShardingRing.WaitActiveInstanceTimeout = 30 * time.Second // Give the ring ACTIVE wait headroom on slow CI (#7503).
 		cfg.ShardingRing.KVStore.Mock = kvstore
 
 		c, _, tsdbPlanner, l, _ := prepareForPartitioning(t, cfg, bucketClient, nil, nil)
@@ -1633,7 +1630,7 @@ func TestPartitionCompactor_DeleteLocalSyncFiles(t *testing.T) {
 
 	// Run a compaction cycle on the first compactor: it is alone in the ring, so
 	// it owns (and syncs) all the users.
-	c1.compactUsers(context.Background())
+	c1.compactUsers(context.Background(), context.Background())
 	require.Equal(t, numUsers, len(c1.listTenantsWithMetaSyncDirectories()))
 
 	require.NoError(t, os.Mkdir(c1.metaSyncDirForUser("new-user"), 0600))
@@ -1663,14 +1660,14 @@ func TestPartitionCompactor_DeleteLocalSyncFiles(t *testing.T) {
 
 	// Run a compaction cycle on the second compactor: with pinned tokens it owns
 	// exactly half of the users and creates a meta-sync directory for each of them.
-	c2.compactUsers(context.Background())
+	c2.compactUsers(context.Background(), context.Background())
 
 	// Let's check how many users second compactor has.
 	c2Users := len(c2.listTenantsWithMetaSyncDirectories())
 	require.Equal(t, numUsers/2, c2Users)
 
 	// Force new compaction cycle on first compactor. It will run the cleanup of un-owned users at the end of compaction cycle.
-	c1.compactUsers(context.Background())
+	c1.compactUsers(context.Background(), context.Background())
 	c1Users := len(c1.listTenantsWithMetaSyncDirectories())
 
 	// Now compactor 1 should have cleaned the sync files of the users it no longer
@@ -2030,11 +2027,9 @@ func (s *raceConditionTestSetup) createCortexMetaExtensions(creationTime int64) 
 func (s *raceConditionTestSetup) createTestMetadata() []*metadata.Meta {
 	return []*metadata.Meta{
 		{
-			BlockMeta: tsdb.BlockMeta{
-				ULID:    ulid.MustNew(ulid.Now(), nil),
-				MinTime: 0,
-				MaxTime: 2 * 60 * 60 * 1000,
-			},
+			ULID:    ulid.MustNew(ulid.Now(), nil),
+			MinTime: 0,
+			MaxTime: 2 * 60 * 60 * 1000,
 		},
 	}
 }

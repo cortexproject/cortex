@@ -14,16 +14,15 @@ import (
 	"github.com/thanos-io/promql-engine/execution/model"
 	"github.com/thanos-io/promql-engine/execution/parse"
 	"github.com/thanos-io/promql-engine/execution/telemetry"
-	"github.com/thanos-io/promql-engine/extlabels"
 	"github.com/thanos-io/promql-engine/query"
 	"github.com/thanos-io/promql-engine/ringbuffer"
 	"github.com/thanos-io/promql-engine/warnings"
 
-	"github.com/efficientgo/core/errors"
 	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/promql/parser/posrange"
+	"github.com/prometheus/prometheus/schema"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
 )
@@ -33,10 +32,27 @@ type matrixScanner struct {
 	metricName string
 	signature  uint64
 
-	buffer           ringbuffer.Buffer
-	iterator         chunkenc.Iterator
-	lastSample       ringbuffer.Sample
-	metricAppearedTs int64
+	buffer          ringbuffer.Buffer
+	iterator        chunkenc.Iterator
+	rawSeries       SignedSeries
+	lastSample      ringbuffer.Sample
+	iteratorDrained bool
+	exhausted       bool
+}
+
+// release drops the per-series state, which must not be read or rebuilt after.
+func (m *matrixScanner) release() {
+	m.buffer = nil
+	m.iterator = nil
+}
+
+// releaseDrained drops the iterator now and the buffer once its window empties.
+func (m *matrixScanner) releaseDrained() {
+	m.iterator = nil
+	if m.buffer.Empty() {
+		m.exhausted = true
+		m.buffer = nil
+	}
 }
 
 type matrixSelector struct {
@@ -54,13 +70,12 @@ type matrixSelector struct {
 	fhReader     *histogram.FloatHistogram
 	opts         *query.Options
 
-	numSteps      int
-	mint          int64
-	maxt          int64
-	step          int64
-	selectRange   int64
-	offset        int64
-	isExtFunction bool
+	numSteps    int
+	mint        int64
+	maxt        int64
+	step        int64
+	selectRange int64
+	offset      int64
 
 	currentStep     int64
 	currentSeries   int64
@@ -69,16 +84,13 @@ type matrixSelector struct {
 	shard     int
 	numShards int
 
-	// Lookback delta for extended range functions.
-	extLookbackDelta int64
+	reusableIter chunkenc.Iterator
 
 	nonCounterMetric string
 	hasFloats        bool
 }
 
-var ErrNativeHistogramsNotSupported = errors.New("native histograms are not supported in extended range functions")
-
-const sampleLimitCheckInterval = 500
+const sampleLimitCheckInterval = 1
 
 // NewMatrixSelector creates operator which selects vector of series over time.
 func NewMatrixSelector(
@@ -103,12 +115,11 @@ func NewMatrixSelector(
 		scalarArg2:   arg2,
 		fhReader:     &histogram.FloatHistogram{},
 
-		opts:          opts,
-		numSteps:      opts.NumStepsPerBatch(),
-		mint:          opts.Start.UnixMilli(),
-		maxt:          opts.End.UnixMilli(),
-		step:          opts.Step.Milliseconds(),
-		isExtFunction: parse.IsExtFunction(functionName),
+		opts:     opts,
+		numSteps: opts.NumStepsPerBatch(),
+		mint:     opts.Start.UnixMilli(),
+		maxt:     opts.End.UnixMilli(),
+		step:     opts.Step.Milliseconds(),
 
 		selectRange:     selectRange.Milliseconds(),
 		offset:          offset.Milliseconds(),
@@ -117,8 +128,6 @@ func NewMatrixSelector(
 
 		shard:     shard,
 		numShards: numShard,
-
-		extLookbackDelta: opts.ExtLookbackDelta.Milliseconds(),
 	}
 
 	// For instant queries, set the step to a positive value
@@ -182,26 +191,44 @@ func (o *matrixSelector) Next(ctx context.Context, buf []model.StepVector) (int,
 	ts = o.currentStep
 	firstSeries := o.currentSeries
 	batchSamplesDelta := 0
+
 	for ; o.currentSeries-firstSeries < o.seriesBatchSize && o.currentSeries < int64(len(o.scanners)); o.currentSeries++ {
 		var (
 			scanner  = &o.scanners[o.currentSeries]
 			seriesTs = ts
 		)
 
-		sampleCountBefore := scanner.buffer.SampleCount()
+		// Initialize iterators lazily per series. An instant query visits each
+		// series once, so its iterator can be handed to the next one; a range
+		// query revisits every series and each keeps its own chunk position.
+		// TODO: reuse the buffer created for the previous scanner.
+		if scanner.buffer == nil && !scanner.exhausted {
+			if o.opts.IsInstantQuery() {
+				o.reusableIter = scanner.rawSeries.Iterator(o.reusableIter)
+				scanner.iterator = o.reusableIter
+			} else {
+				scanner.iterator = scanner.rawSeries.Iterator(nil)
+			}
+			scanner.buffer = o.newBuffer(ctx)
+		}
 
-		for currStep := 0; currStep < n && seriesTs <= o.maxt; currStep++ {
+		var sampleCountBefore int
+		if !scanner.exhausted {
+			sampleCountBefore = scanner.buffer.SampleCount()
+		}
+
+		for currStep := 0; !scanner.exhausted && currStep < n && seriesTs <= o.maxt; currStep++ {
 			maxt := seriesTs - o.offset
 			mint := maxt - o.selectRange
 
-			if err := scanner.selectPoints(mint, maxt, seriesTs, o.fhReader, o.isExtFunction); err != nil {
+			if err := scanner.selectPoints(mint, maxt, seriesTs, o.fhReader); err != nil {
 				return 0, err
 			}
 			// TODO(saswatamcode): Handle multi-arg functions for matrixSelectors.
 			// Also, allow operator to exist independently without being nested
 			// under parser.Call by implementing new data model.
 			// https://github.com/thanos-io/promql-engine/issues/39
-			f, h, ok, warn, err := scanner.buffer.Eval(ctx, o.scalarArg, o.scalarArg2, scanner.metricAppearedTs)
+			f, h, ok, warn, err := scanner.buffer.Eval(ctx, o.scalarArg, o.scalarArg2)
 			if err != nil {
 				return 0, err
 			}
@@ -223,8 +250,14 @@ func (o *matrixSelector) Next(ctx context.Context, buf []model.StepVector) (int,
 			seriesTs += o.step
 		}
 
-		sampleCountAfter := scanner.buffer.SampleCount()
-		batchSamplesDelta += sampleCountAfter - sampleCountBefore
+		if o.opts.IsInstantQuery() {
+			scanner.release()
+		} else if !scanner.exhausted {
+			batchSamplesDelta += scanner.buffer.SampleCount() - sampleCountBefore
+			if scanner.iteratorDrained {
+				scanner.releaseDrained()
+			}
+		}
 
 		if o.shouldCheckSampleLimit(firstSeries) {
 			if err := o.updateSampleTracker(batchSamplesDelta); err != nil {
@@ -262,22 +295,19 @@ func (o *matrixSelector) loadSeries(ctx context.Context) error {
 
 		o.scanners = make([]matrixScanner, len(series))
 		o.series = make([]labels.Labels, len(series))
-		var b labels.ScratchBuilder
 
 		for i, s := range series {
 			origLbls := s.Labels()
 			lbls := origLbls
 			if o.functionName != "last_over_time" && o.functionName != "first_over_time" {
-				lbls = extlabels.DropReserved(lbls, b)
+				lbls = lbls.DropReserved(schema.IsMetadataLabel)
 			}
 			o.scanners[i] = matrixScanner{
-				labels:           lbls,
-				metricName:       origLbls.Get(labels.MetricName),
-				signature:        s.Signature,
-				iterator:         s.Iterator(nil),
-				lastSample:       ringbuffer.Sample{T: math.MinInt64},
-				buffer:           o.newBuffer(ctx),
-				metricAppearedTs: math.MinInt64,
+				labels:     lbls,
+				metricName: origLbls.Get(labels.MetricName),
+				signature:  s.Signature,
+				rawSeries:  s,
+				lastSample: ringbuffer.Sample{T: math.MinInt64},
 			}
 			o.series[i] = lbls
 		}
@@ -346,7 +376,7 @@ func (o *matrixSelector) newBuffer(ctx context.Context) ringbuffer.Buffer {
 		}
 	}
 
-	if o.isExtFunction {
+	if parse.IsExtFunction(o.functionName) {
 		return ringbuffer.NewWithExtLookback(ctx, 8, o.selectRange, o.offset, o.opts.ExtLookbackDelta.Milliseconds()-1, o.call)
 	}
 	return ringbuffer.New(ctx, 8, o.selectRange, o.offset, o.call)
@@ -361,45 +391,38 @@ func (o *matrixSelector) String() string {
 	return fmt.Sprintf("[matrixSelector] {%v}[%s] %v mod %v", o.storage.Matchers(), r, o.shard, o.numShards)
 }
 
-// matrixIterSlice populates a matrix vector covering the requested range for a
-// single time series, with points retrieved from an iterator.
+// selectPoints advances one series' buffer to the requested range and offers
+// it points retrieved from the iterator.
 //
-// As an optimization, the matrix vector may already contain points of the same
-// time series from the evaluation of an earlier step (with lower mint and maxt
-// values). Any such points falling before mint are discarded; points that fall
-// into the [mint, maxt] range are retained; only points with later timestamps
-// are populated from the iterator.
+// As an optimization, the buffer may already contain points from an earlier
+// evaluation step. Reset advances it to the new range, and Push applies the
+// implementation-specific admission rule to both the prefetched point and new
+// iterator points. Ordinary buffers retain (mint, maxt]; extended buffers may
+// additionally retain one baseline at or before mint.
 // TODO(fpetkovski): Add max samples limit.
 func (m *matrixScanner) selectPoints(
 	mint, maxt, evalt int64,
 	fh *histogram.FloatHistogram,
-	isExtFunction bool,
 ) error {
 	m.buffer.Reset(mint, evalt)
+	if m.iteratorDrained {
+		return nil
+	}
 	if m.lastSample.T > maxt {
 		return nil
 	}
 
-	if bufMaxt := m.buffer.MaxT() + 1; bufMaxt > mint {
-		mint = bufMaxt
-	}
-	mint = max(mint, m.buffer.MaxT()+1)
-	if m.lastSample.T > mint {
+	if m.lastSample.T != math.MinInt64 {
 		m.buffer.Push(m.lastSample.T, m.lastSample.V)
 		m.lastSample.T = math.MinInt64
-		mint = max(mint, m.buffer.MaxT()+1)
 	}
 
-	appendedPointBeforeMint := !ringbuffer.Empty(m.buffer)
 	for valType := m.iterator.Next(); valType != chunkenc.ValNone; valType = m.iterator.Next() {
 		switch valType {
 		case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
-			if isExtFunction {
-				return ErrNativeHistogramsNotSupported
-			}
 			var t int64
 			t, fh = m.iterator.AtFloatHistogram(fh)
-			if value.IsStaleNaN(fh.Sum) || t < mint {
+			if value.IsStaleNaN(fh.Sum) {
 				continue
 			}
 			if t > maxt {
@@ -409,40 +432,28 @@ func (m *matrixScanner) selectPoints(
 				} else {
 					fh.CopyTo(m.lastSample.V.H)
 				}
+				m.lastSample.V.F = 0
 				return nil
 			}
-			if t > mint {
-				m.buffer.Push(t, ringbuffer.Value{H: fh})
-			}
+			m.buffer.Push(t, ringbuffer.Value{H: fh})
 		case chunkenc.ValFloat:
 			t, v := m.iterator.At()
 			if value.IsStaleNaN(v) {
 				continue
 			}
-			if m.metricAppearedTs == math.MinInt64 {
-				m.metricAppearedTs = t
-			}
 			if t > maxt {
 				m.lastSample.T, m.lastSample.V.F, m.lastSample.V.H = t, v, nil
 				return nil
 			}
-			if isExtFunction {
-				if t > mint || !appendedPointBeforeMint {
-					m.buffer.Push(t, ringbuffer.Value{F: v})
-					appendedPointBeforeMint = true
-				} else {
-					m.buffer.ReadIntoLast(func(s *ringbuffer.Sample) {
-						s.T, s.V.F, s.V.H = t, v, nil
-					})
-				}
-			} else {
-				if t > mint {
-					m.buffer.Push(t, ringbuffer.Value{F: v})
-				}
-			}
+			m.buffer.Push(t, ringbuffer.Value{F: v})
 		}
 	}
-	return m.iterator.Err()
+	// Next returns ValNone on error as well as at the end of the series.
+	if err := m.iterator.Err(); err != nil {
+		return err
+	}
+	m.iteratorDrained = true
+	return nil
 }
 
 // emitRingbufferWarnings converts warnings.Warnings flags to proper annotations with metric names.

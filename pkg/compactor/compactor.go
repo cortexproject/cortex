@@ -52,11 +52,15 @@ const (
 )
 
 var (
-	errInvalidBlockRanges = "compactor block range periods should be divisible by the previous one, but %s is not divisible by %s"
-	RingOp                = ring.NewOp([]ring.InstanceState{ring.ACTIVE}, nil)
+	errInvalidBlockRanges                   = "compactor block range periods should be divisible by the previous one, but %s is not divisible by %s"
+	errInvalidBlockRangesCompactionDelayLen = "compactor block ranges compaction delay must have the same number of entries as compactor block ranges, but got %d and %d"
+	errNegativeBlockRangesCompactionDelay   = "compactor block ranges compaction delay cannot be negative, but got %s at position %d"
+	RingOp                                  = ring.NewOp([]ring.InstanceState{ring.ACTIVE}, nil)
 
 	supportedShardingStrategies              = []string{util.ShardingStrategyDefault, util.ShardingStrategyShuffle}
 	errInvalidShardingStrategy               = errors.New("invalid sharding strategy")
+	errInvalidBlockMergeFanIn                = errors.New("invalid block merge fan-in, the value must not be negative")
+	errInvalidCompactionDrainTimeout         = errors.New("invalid compaction drain timeout, the value must not be negative")
 	errInvalidTenantShardSize                = errors.New("invalid tenant shard size, the value must be greater than 0")
 	supportedCompactionStrategies            = []string{util.CompactionStrategyDefault, util.CompactionStrategyPartitioning}
 	errInvalidCompactionStrategy             = errors.New("invalid compaction strategy")
@@ -171,16 +175,17 @@ var (
 		return NewPartitionCompactionBlockDeletableChecker()
 	}
 
-	DefaultCompactionLifecycleCallbackFactory = func(_ context.Context, _ objstore.InstrumentedBucket, _ log.Logger, _ int, _ string, _ string, _ *compactorMetrics) compact.CompactionLifecycleCallback {
+	DefaultCompactionLifecycleCallbackFactory = func(_ context.Context, _ objstore.InstrumentedBucket, _ log.Logger, _ int, _ int, _ string, _ string, _ *compactorMetrics) compact.CompactionLifecycleCallback {
 		return compact.DefaultCompactionLifecycleCallback{}
 	}
 
-	ShardedCompactionLifecycleCallbackFactory = func(ctx context.Context, userBucket objstore.InstrumentedBucket, logger log.Logger, metaSyncConcurrency int, compactDir string, userID string, compactorMetrics *compactorMetrics) compact.CompactionLifecycleCallback {
+	ShardedCompactionLifecycleCallbackFactory = func(ctx context.Context, userBucket objstore.InstrumentedBucket, logger log.Logger, metaSyncConcurrency int, blockMergeFanIn int, compactDir string, userID string, compactorMetrics *compactorMetrics) compact.CompactionLifecycleCallback {
 		return NewShardedCompactionLifecycleCallback(
 			ctx,
 			userBucket,
 			logger,
 			metaSyncConcurrency,
+			blockMergeFanIn,
 			compactDir,
 			userID,
 			compactorMetrics,
@@ -234,6 +239,7 @@ type CompactionLifecycleCallbackFactory func(
 	userBucket objstore.InstrumentedBucket,
 	logger log.Logger,
 	metaSyncConcurrency int,
+	blockMergeFanIn int,
 	compactDir string,
 	userID string,
 	compactorMetrics *compactorMetrics,
@@ -255,13 +261,16 @@ type Limits interface {
 // Config holds the Compactor config.
 type Config struct {
 	BlockRanges                           cortex_tsdb.DurationList `yaml:"block_ranges"`
+	BlockRangesCompactionDelay            cortex_tsdb.DurationList `yaml:"block_ranges_compaction_delay"`
 	BlockSyncConcurrency                  int                      `yaml:"block_sync_concurrency"`
 	MetaSyncConcurrency                   int                      `yaml:"meta_sync_concurrency"`
+	BlockMergeFanIn                       int                      `yaml:"block_merge_fan_in"`
 	ConsistencyDelay                      time.Duration            `yaml:"consistency_delay"`
 	DataDir                               string                   `yaml:"data_dir"`
 	CompactionInterval                    time.Duration            `yaml:"compaction_interval"`
 	CompactionRetries                     int                      `yaml:"compaction_retries"`
 	CompactionConcurrency                 int                      `yaml:"compaction_concurrency"`
+	CompactionDrainTimeout                time.Duration            `yaml:"compaction_drain_timeout"`
 	CleanupInterval                       time.Duration            `yaml:"cleanup_interval"`
 	CleanupConcurrency                    int                      `yaml:"cleanup_concurrency"`
 	DeletionDelay                         time.Duration            `yaml:"deletion_delay"`
@@ -317,13 +326,16 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	cfg.retryMaxBackoff = time.Minute
 
 	f.Var(&cfg.BlockRanges, "compactor.block-ranges", "List of compaction time ranges.")
+	f.Var(&cfg.BlockRangesCompactionDelay, "compactor.block-ranges-compaction-delay", "Per compaction time range, the minimum age the end of a compaction group's time range must reach before the group becomes eligible for compaction. Positionally matched against -compactor.block-ranges: it must either be empty or have the same number of entries, and no entry may be negative. When empty, every range defaults to twice -compactor.cleanup-interval. This is a lower bound: a group only becomes eligible on a compaction run, so the effective wait can be up to -compactor.compaction-interval longer. Only used by the partitioning compaction strategy.")
 	f.DurationVar(&cfg.ConsistencyDelay, "compactor.consistency-delay", 0, fmt.Sprintf("Minimum age of fresh (non-compacted) blocks before they are being processed. Malformed blocks older than the maximum of consistency-delay and %s will be removed.", compact.PartialUploadThresholdAge))
 	f.IntVar(&cfg.BlockSyncConcurrency, "compactor.block-sync-concurrency", 20, "Number of Go routines to use when syncing block index and chunks files from the long term storage.")
 	f.IntVar(&cfg.MetaSyncConcurrency, "compactor.meta-sync-concurrency", 20, "Number of Go routines to use when syncing block meta files from the long term storage.")
+	f.IntVar(&cfg.BlockMergeFanIn, "compactor.block-merge-fan-in", 0, "Number of per-block series sets merged per subtree during compaction. Each subtree advances in its own goroutine, so a group of blocks larger than this value no longer issues every index read from a single goroutine. Only affects partitioning compaction. 0 disables it and keeps one flat merge over all blocks. Useful range is 32 to 128; lower values create more goroutines without adding disk concurrency.")
 	f.StringVar(&cfg.DataDir, "compactor.data-dir", "./data", "Data directory in which to cache blocks and process compactions")
 	f.DurationVar(&cfg.CompactionInterval, "compactor.compaction-interval", time.Hour, "The frequency at which the compaction runs")
 	f.IntVar(&cfg.CompactionRetries, "compactor.compaction-retries", 3, "How many times to retry a failed compaction within a single compaction run.")
 	f.IntVar(&cfg.CompactionConcurrency, "compactor.compaction-concurrency", 1, "Max number of concurrent compactions running.")
+	f.DurationVar(&cfg.CompactionDrainTimeout, "compactor.compaction-drain-timeout", 0, "How long to let a compaction that is already running finish once shutdown has been requested, before cancelling it. As soon as shutdown is requested the compactor stops planning new compaction groups and stops picking up further tenants, regardless of this setting. 0 cancels the running compaction immediately, discarding the work it has done so far. A compaction is only allowed to finish if the process is given at least this long to terminate, so this value should be below the deployment's termination grace period.")
 	f.DurationVar(&cfg.CleanupInterval, "compactor.cleanup-interval", 15*time.Minute, "How frequently compactor should run blocks cleanup and maintenance, as well as update the bucket index.")
 	f.IntVar(&cfg.CleanupConcurrency, "compactor.cleanup-concurrency", 20, "Max number of tenants for which blocks cleanup and maintenance should run concurrently.")
 	f.BoolVar(&cfg.ShardingEnabled, "compactor.sharding-enabled", false, "Shard tenants across multiple compactor instances. Sharding is required if you run multiple compactor instances, in order to coordinate compactions and avoid race conditions leading to the same tenant blocks simultaneously compacted by different instances.")
@@ -363,6 +375,27 @@ func (cfg *Config) Validate(limits validation.Limits) error {
 		if cfg.BlockRanges[i]%cfg.BlockRanges[i-1] != 0 {
 			return errors.Errorf(errInvalidBlockRanges, cfg.BlockRanges[i].String(), cfg.BlockRanges[i-1].String())
 		}
+	}
+
+	// The compaction delay is matched to block ranges by position, so it must either be
+	// left empty (every range falls back to the default delay) or cover every range.
+	if len(cfg.BlockRangesCompactionDelay) > 0 {
+		if len(cfg.BlockRangesCompactionDelay) != len(cfg.BlockRanges) {
+			return errors.Errorf(errInvalidBlockRangesCompactionDelayLen, len(cfg.BlockRangesCompactionDelay), len(cfg.BlockRanges))
+		}
+		for i, delay := range cfg.BlockRangesCompactionDelay {
+			if delay < 0 {
+				return errors.Errorf(errNegativeBlockRangesCompactionDelay, delay.String(), i)
+			}
+		}
+	}
+
+	if cfg.BlockMergeFanIn < 0 {
+		return errInvalidBlockMergeFanIn
+	}
+
+	if cfg.CompactionDrainTimeout < 0 {
+		return errInvalidCompactionDrainTimeout
 	}
 
 	// Make sure a valid sharding strategy is being used
@@ -432,6 +465,9 @@ type Compactor struct {
 
 	// Client used to run operations on the bucket storing blocks.
 	bucketClient objstore.InstrumentedBucket
+
+	compactionCtx    context.Context
+	cancelCompaction context.CancelFunc
 
 	// Ring used for sharding compactions.
 	ringLifecycler         *ring.Lifecycler
@@ -631,23 +667,30 @@ func newCompactor(
 }
 
 // Start the compactor.
-func (c *Compactor) starting(ctx context.Context) error {
+func (c *Compactor) starting(ctx context.Context) (err error) {
 	begin := time.Now()
 	defer func() {
 		c.CompactorStartDurationSeconds.Set(time.Since(begin).Seconds())
 		level.Info(c.logger).Log("msg", "compactor started", "duration", time.Since(begin), "duration_ms", time.Since(begin).Milliseconds())
 	}()
 
-	var err error
+	// The TSDB compactor, the GCS token source and the ring lifecycler keep the
+	// context they are started with, so all three use the compaction context.
+	c.compactionCtx, c.cancelCompaction = compactionContext(ctx, c.compactorCfg.CompactionDrainTimeout)
+	defer func() {
+		if err != nil {
+			c.cancelCompaction()
+		}
+	}()
 
 	// Create bucket client.
-	c.bucketClient, err = c.bucketClientFactory(ctx)
+	c.bucketClient, err = c.bucketClientFactory(c.compactionCtx)
 	if err != nil {
 		return errors.Wrap(err, "failed to create bucket client")
 	}
 
 	// Create blocks compactor dependencies.
-	c.blocksCompactor, c.blocksPlannerFactory, err = c.blocksCompactorFactory(ctx, c.compactorCfg, c.logger, c.registerer)
+	c.blocksCompactor, c.blocksPlannerFactory, err = c.blocksCompactorFactory(c.compactionCtx, c.compactorCfg, c.logger, c.registerer)
 	if err != nil {
 		return errors.Wrap(err, "failed to initialize compactor dependencies")
 	}
@@ -702,7 +745,7 @@ func (c *Compactor) starting(ctx context.Context) error {
 			c.ringSubservicesWatcher = services.NewFailureWatcher()
 			c.ringSubservicesWatcher.WatchManager(c.ringSubservices)
 
-			err = services.StartManagerAndAwaitHealthy(ctx, c.ringSubservices)
+			err = services.StartManagerAndAwaitHealthy(c.compactionCtx, c.ringSubservices)
 		}
 
 		if err != nil {
@@ -774,6 +817,7 @@ func (c *Compactor) stopping(_ error) error {
 	defer func() {
 		level.Info(c.logger).Log("msg", "compactor stopped", "duration", time.Since(begin), "duration_ms", time.Since(begin).Milliseconds())
 	}()
+	defer c.cancelCompaction()
 
 	ctx := context.Background()
 
@@ -782,6 +826,29 @@ func (c *Compactor) stopping(_ error) error {
 		return services.StopManagerAndAwaitStopped(ctx, c.ringSubservices)
 	}
 	return nil
+}
+
+// compactionContext detaches from ctx so an in-flight compaction can finish
+// after shutdown, for up to drainTimeout. Zero returns ctx itself.
+func compactionContext(ctx context.Context, drainTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if drainTimeout <= 0 {
+		return ctx, func() {}
+	}
+
+	compactionCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	go func() {
+		select {
+		case <-ctx.Done():
+			select {
+			case <-time.After(drainTimeout):
+			case <-compactionCtx.Done():
+			}
+		case <-compactionCtx.Done():
+		}
+		cancel()
+	}()
+
+	return compactionCtx, cancel
 }
 
 func (c *Compactor) running(ctx context.Context) error {
@@ -802,7 +869,7 @@ func (c *Compactor) running(ctx context.Context) error {
 		return ctx.Err()
 	case <-time.After(time.Duration(rand.Int63n(int64(float64(c.compactorCfg.CompactionInterval) * 0.1)))):
 	}
-	c.compactUsers(ctx)
+	c.compactUsers(ctx, c.compactionCtx)
 
 	ticker := time.NewTicker(c.compactorCfg.CompactionInterval)
 	defer ticker.Stop()
@@ -813,7 +880,7 @@ func (c *Compactor) running(ctx context.Context) error {
 			// Insert jitter right before compaction starts, so that there will always
 			// have jitter even compaction time is longer than CompactionInterval
 			time.Sleep(time.Duration(rand.Int63n(int64(float64(c.compactorCfg.CompactionInterval) * 0.1))))
-			c.compactUsers(ctx)
+			c.compactUsers(ctx, c.compactionCtx)
 		case <-ctx.Done():
 			return nil
 		case err := <-c.ringSubservicesWatcher.Chan():
@@ -822,7 +889,9 @@ func (c *Compactor) running(ctx context.Context) error {
 	}
 }
 
-func (c *Compactor) compactUsers(ctx context.Context) {
+// ctx decides whether another tenant is picked up; compactionCtx runs the
+// compaction and can outlive ctx by -compactor.compaction-drain-timeout.
+func (c *Compactor) compactUsers(ctx, compactionCtx context.Context) {
 	succeeded := false
 	interrupted := false
 	compactionErrorCount := 0
@@ -908,9 +977,9 @@ func (c *Compactor) compactUsers(ctx context.Context) {
 
 		level.Info(c.logger).Log("msg", "starting compaction of user blocks", "user", userID)
 
-		if err = c.compactUserWithRetries(ctx, userID); err != nil {
+		if err = c.compactUserWithRetries(compactionCtx, ctx, userID); err != nil {
 			// TODO: patch thanos error types to support errors.Is(err, context.Canceled) here
-			if ctx.Err() != nil && ctx.Err() == context.Canceled {
+			if compactionCtx.Err() != nil && compactionCtx.Err() == context.Canceled {
 				interrupted = true
 				level.Info(c.logger).Log("msg", "interrupting compaction of user blocks", "user", userID)
 				return
@@ -955,7 +1024,7 @@ func (c *Compactor) compactUsers(ctx context.Context) {
 	succeeded = true
 }
 
-func (c *Compactor) compactUserWithRetries(ctx context.Context, userID string) error {
+func (c *Compactor) compactUserWithRetries(ctx, shutdownCtx context.Context, userID string) error {
 	var lastErr error
 
 	retries := backoff.New(ctx, backoff.Config{
@@ -965,7 +1034,7 @@ func (c *Compactor) compactUserWithRetries(ctx context.Context, userID string) e
 	})
 
 	for retries.Ongoing() {
-		lastErr = c.compactUser(ctx, userID)
+		lastErr = c.compactUser(ctx, shutdownCtx, userID)
 		if lastErr == nil {
 			return nil
 		}
@@ -984,6 +1053,12 @@ func (c *Compactor) compactUserWithRetries(ctx context.Context, userID string) e
 		}
 		c.compactorMetrics.compactionErrorsCount.WithLabelValues(userID, retriableError).Inc()
 
+		// Break rather than return, so lastErr is handled as when retries run
+		// out: a completed or visited partition is not counted as a failure.
+		if shutdownCtx.Err() != nil {
+			break
+		}
+
 		retries.Wait()
 	}
 
@@ -995,8 +1070,36 @@ func (c *Compactor) compactUserWithRetries(ctx context.Context, userID string) e
 	return lastErr
 }
 
-func (c *Compactor) compactUser(ctx context.Context, userID string) error {
-	bucket := bucket.NewUserBucketClient(userID, c.bucketClient, c.limits)
+// shutdownGatedGrouper stops building new groups at shutdown. Under the
+// partitioning strategy, building a group claims its partition in the bucket.
+type shutdownGatedGrouper struct {
+	shutdownCtx context.Context
+	grouper     compact.Grouper
+}
+
+func (g *shutdownGatedGrouper) Groups(blocks map[ulid.ULID]*metadata.Meta) ([]*compact.Group, error) {
+	if g.shutdownCtx.Err() != nil {
+		return nil, nil
+	}
+	return g.grouper.Groups(blocks)
+}
+
+// shutdownGatedPlanner stops planning groups already queued at shutdown. An
+// empty plan is a group with nothing to do and does not ask for a rerun.
+type shutdownGatedPlanner struct {
+	shutdownCtx context.Context
+	planner     compact.Planner
+}
+
+func (p *shutdownGatedPlanner) Plan(ctx context.Context, metasByMinTime []*metadata.Meta, errChan chan error, extensions any) ([]*metadata.Meta, error) {
+	if p.shutdownCtx.Err() != nil {
+		return nil, nil
+	}
+	return p.planner.Plan(ctx, metasByMinTime, errChan, extensions)
+}
+
+func (c *Compactor) compactUser(ctx, shutdownCtx context.Context, userID string) error {
+	bucket := newParquetFilteredBucket(bucket.NewUserBucketClient(userID, c.bucketClient, c.limits))
 
 	reg := prometheus.NewRegistry()
 
@@ -1090,14 +1193,21 @@ func (c *Compactor) compactUser(ctx context.Context, userID string) error {
 
 	currentCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	planner := c.blocksPlannerFactory(currentCtx, bucket, ulogger, c.compactorCfg, noCompactMarkerFilter, c.ringLifecycler, userID, c.blockVisitMarkerReadFailed, c.blockVisitMarkerWriteFailed, c.compactorMetrics, ignoreDeletionMarkFilter)
+	grouper := c.blocksGrouperFactory(currentCtx, c.compactorCfg, bucket, ulogger, c.BlocksMarkedForNoCompaction, c.blockVisitMarkerReadFailed, c.blockVisitMarkerWriteFailed, syncerMetrics, c.compactorMetrics, c.ring, c.ringLifecycler, c.limits, userID, noCompactMarkerFilter, c.ingestionReplicationFactor)
+	if c.compactorCfg.CompactionDrainTimeout > 0 {
+		planner = &shutdownGatedPlanner{shutdownCtx: shutdownCtx, planner: planner}
+		grouper = &shutdownGatedGrouper{shutdownCtx: shutdownCtx, grouper: grouper}
+	}
 	compactor, err := compact.NewBucketCompactorWithCheckerAndCallback(
 		ulogger,
 		syncer,
-		c.blocksGrouperFactory(currentCtx, c.compactorCfg, bucket, ulogger, c.BlocksMarkedForNoCompaction, c.blockVisitMarkerReadFailed, c.blockVisitMarkerWriteFailed, syncerMetrics, c.compactorMetrics, c.ring, c.ringLifecycler, c.limits, userID, noCompactMarkerFilter, c.ingestionReplicationFactor),
-		c.blocksPlannerFactory(currentCtx, bucket, ulogger, c.compactorCfg, noCompactMarkerFilter, c.ringLifecycler, userID, c.blockVisitMarkerReadFailed, c.blockVisitMarkerWriteFailed, c.compactorMetrics, ignoreDeletionMarkFilter),
+		grouper,
+		planner,
 		c.blocksCompactor,
 		c.blockDeletableCheckerFactory(currentCtx, bucket, ulogger),
-		c.compactionLifecycleCallbackFactory(currentCtx, bucket, ulogger, c.compactorCfg.MetaSyncConcurrency, c.compactDirForUser(userID), userID, c.compactorMetrics),
+		c.compactionLifecycleCallbackFactory(currentCtx, bucket, ulogger, c.compactorCfg.MetaSyncConcurrency, c.compactorCfg.BlockMergeFanIn, c.compactDirForUser(userID), userID, c.compactorMetrics),
 		c.compactDirForUser(userID),
 		bucket,
 		c.compactorCfg.CompactionConcurrency,

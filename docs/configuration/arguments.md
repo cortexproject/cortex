@@ -307,7 +307,7 @@ It also talks to a KVStore and has its own copies of the same flags used by the 
 
 ## Runtime Configuration file
 
-Cortex has a concept of "runtime config" file, which is simply a file that is reloaded while Cortex is running. It is used by some Cortex components to allow an operator to change some aspects of Cortex configuration without restarting it. The file is specified by using the `-runtime-config.file=<filename>` flag and reload period (which defaults to 10 seconds) can be changed by the `-runtime-config.reload-period=<duration>` flag. Previously this mechanism was only used by limits overrides, and flags were called `-limits.per-user-override-config=<filename>` and `-limits.per-user-override-period=10s` respectively. These are still used, if `-runtime-config.file=<filename>` is not specified.
+Cortex has a concept of "runtime config" file, which is simply a file that is reloaded while Cortex is running. It is used by some Cortex components to allow an operator to change some aspects of Cortex configuration without restarting it. The file is specified by using the `-runtime-config.file=<filename>` flag and reload period (which defaults to 10 seconds) can be changed by the `-runtime-config.reload-period=<duration>` flag.
 
 At the moment, runtime configuration may contain per-user limits, multi KV store, and ingester instance limits.
 
@@ -366,6 +366,8 @@ Valid per-tenant limits are (with their corresponding flags for default values):
   The `global` strategy enforces the limit globally, configuring a per-distributor local rate limiter as `ingestion_rate / N`, where N is the number of distributor replicas (it's automatically adjusted if the number of replicas changes). The `ingestion_burst_size` refers to the per-distributor local rate limiter (even in the case of the `global` strategy) and should be set at least to the maximum number of samples expected in a single push request. For this reason, the `global` strategy requires that push requests are evenly distributed across the pool of distributors; if you use a load balancer in front of the distributors you should already be covered, while if you have a custom setup (i.e. an authentication gateway in front) make sure traffic is evenly balanced across distributors.
 
   The `global` strategy requires the distributors to form their own ring, which is used to keep track of the current number of healthy distributor replicas. The ring is configured by `distributor: { ring: {}}` / `-distributor.ring.*`.
+
+  For a deeper walkthrough of the per-tenant and per-instance ingestion limiters, the native histogram limiter, error responses and related metrics, see the [Rate Limiting](../guides/rate-limiting.md) guide.
 
 - `max_label_name_length` / `-validation.max-length-label-name`
 - `max_label_value_length` / `-validation.max-length-label-value`
@@ -501,7 +503,7 @@ When running more than one Alertmanager replica, the replicas must form a gossip
 
 If a reverse proxy is used in front of Cortex, it might be difficult to troubleshoot errors. The following 3 settings can be used to log the IP address passed along by the reverse proxy in headers like X-Forwarded-For.
 
-- `-server.log_source_ips_enabled`
+- `-server.log-source-ips-enabled`
 
   Set this to `true` to add logging of the IP when a Forwarded, X-Real-IP or X-Forwarded-For header is used. A field called `sourceIPs` will be added to error logs when data is pushed into Cortex.
 

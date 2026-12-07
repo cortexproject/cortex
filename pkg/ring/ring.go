@@ -196,8 +196,16 @@ type Ring struct {
 
 	ringInstanceIdByAddr map[string]string
 
+	// Instances that ever renewed their tokens, i.e. with a RenewedTimestamp. Only shuffle
+	// sharding with lookback uses them. Immutable.
+	ringRenewedInstances []string
+
 	// When did a set of instances change the last time (instance changing state or heartbeat is ignored for this timestamp).
 	lastTopologyChange time.Time
+
+	// Set only on a subring: the KV store's last update time when the subring copied its
+	// instances from the parent ring. Heartbeat checks compare the copied heartbeats with it.
+	storageLastUpdate time.Time
 
 	// List of zones for which there's at least 1 instance in the ring. This list is guaranteed
 	// to be sorted alphabetically.
@@ -208,15 +216,30 @@ type Ring struct {
 	// If set to nil, no caching is done (used by tests, and subrings).
 	shuffledSubringCache map[subringCacheKey]*cachedSubring
 
-	memberOwnershipGaugeVec *prometheus.GaugeVec
-	numMembersGaugeVec      *prometheus.GaugeVec
-	totalTokensGauge        prometheus.Gauge
-	numTokensGaugeVec       *prometheus.GaugeVec
-	oldestTimestampGaugeVec *prometheus.GaugeVec
-	duplicateTokensGauge    prometheus.Gauge
-	reportedOwners          map[string]struct{}
+	// Cached result of ZonalOwnership. Nil when not computed, or after a change
+	// of tokens or of which instances are READONLY. Guarded by mtx.
+	zonalOwnership map[string]float64
+	// Each instance's owned ranges, from the same walk as zonalOwnership.
+	zonalOwnedRanges map[string][]TokenRange
+
+	memberOwnershipGaugeVec      *prometheus.GaugeVec
+	memberZonalOwnershipGaugeVec *prometheus.GaugeVec
+	numMembersGaugeVec           *prometheus.GaugeVec
+	totalTokensGauge             prometheus.Gauge
+	numTokensGaugeVec            *prometheus.GaugeVec
+	oldestTimestampGaugeVec      *prometheus.GaugeVec
+	duplicateTokensGauge         prometheus.Gauge
+	reportedOwners               map[string]struct{}
+	reportedZonalOwners          map[zonalOwner]struct{}
 
 	logger log.Logger
+}
+
+// zonalOwner identifies a single series of the per-zone ownership metric, so that stale
+// label values can be deleted when a member leaves the ring or moves to another zone.
+type zonalOwner struct {
+	member string
+	zone   string
 }
 
 type subringCacheKey struct {
@@ -274,6 +297,11 @@ func NewWithStoreClientAndStrategy(cfg Config, name, key string, store kv.Client
 			Help:        "The percent ownership of the ring by member",
 			ConstLabels: map[string]string{"name": name}},
 			[]string{"member"}),
+		memberZonalOwnershipGaugeVec: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
+			Name:        "ring_member_zonal_ownership_percent",
+			Help:        "The fraction of its own zone's token space owned by the member. Values within a zone sum to 1. Only reported when zone awareness is enabled.",
+			ConstLabels: map[string]string{"name": name}},
+			[]string{"member", "zone"}),
 		numMembersGaugeVec: promauto.With(reg).NewGaugeVec(prometheus.GaugeOpts{
 			Name:        "ring_members",
 			Help:        "Number of members in the ring",
@@ -359,6 +387,10 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 		// when watching the ring for updates).
 		r.mtx.Lock()
 		r.ringDesc = ringDesc
+		if rc == EqualButReadOnly {
+			// An instance became or stopped being READONLY.
+			r.invalidateZonalOwnership()
+		}
 		if rc == EqualButReadOnly && r.shuffledSubringCache != nil {
 			// Invalidate all cached subrings.
 			r.shuffledSubringCache = make(map[subringCacheKey]*cachedSubring)
@@ -374,14 +406,17 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 	ringInstanceByToken := ringDesc.getTokensInfo()
 	ringInstanceByAddr := ringDesc.getInstancesByAddr()
 	ringZones := getZones(ringTokensByZone)
+	ringRenewedInstances := ringDesc.getRenewedInstances()
 
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
 	r.ringDesc = ringDesc
+	r.invalidateZonalOwnership()
 	r.ringTokens = ringTokens
 	r.ringTokensByZone = ringTokensByZone
 	r.ringInstanceByToken = ringInstanceByToken
 	r.ringInstanceIdByAddr = ringInstanceByAddr
+	r.ringRenewedInstances = ringRenewedInstances
 	r.previousRingZones = r.ringZones
 	r.ringZones = ringZones
 	r.lastTopologyChange = now
@@ -390,6 +425,14 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 		r.shuffledSubringCache = make(map[subringCacheKey]*cachedSubring)
 	}
 	r.updateRingMetrics(rc)
+}
+
+// lastUpdateTime returns the time to compare heartbeats with. It must be called with r.mtx held.
+func (r *Ring) lastUpdateTime() time.Time {
+	if !r.storageLastUpdate.IsZero() {
+		return r.storageLastUpdate
+	}
+	return r.KVClient.LastUpdateTime(r.key)
 }
 
 // Get returns n (or more) instances which form the replicas for the given key.
@@ -471,7 +514,7 @@ func (r *Ring) Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts [
 		instances = append(instances, instance)
 	}
 
-	healthyInstances, maxFailure, err := r.strategy.Filter(instances, op, r.cfg.ReplicationFactor, r.cfg.HeartbeatTimeout, r.cfg.ZoneAwarenessEnabled, r.KVClient.LastUpdateTime(r.key))
+	healthyInstances, maxFailure, err := r.strategy.Filter(instances, op, r.cfg.ReplicationFactor, r.cfg.HeartbeatTimeout, r.cfg.ZoneAwarenessEnabled, r.lastUpdateTime())
 	if err != nil {
 		return ReplicationSet{}, err
 	}
@@ -491,7 +534,7 @@ func (r *Ring) GetAllHealthy(op Operation) (ReplicationSet, error) {
 		return ReplicationSet{}, ErrEmptyRing
 	}
 
-	storageLastUpdate := r.KVClient.LastUpdateTime(r.key)
+	storageLastUpdate := r.lastUpdateTime()
 	instances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
 	for _, instance := range r.ringDesc.Ingesters {
 		if r.IsHealthy(&instance, op, storageLastUpdate) {
@@ -515,7 +558,7 @@ func (r *Ring) GetAllInstanceDescs(op Operation) ([]InstanceDesc, []InstanceDesc
 	}
 	healthyInstances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
 	unhealthyInstances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
-	storageLastUpdate := r.KVClient.LastUpdateTime(r.key)
+	storageLastUpdate := r.lastUpdateTime()
 	for _, instance := range r.ringDesc.Ingesters {
 		if r.IsHealthy(&instance, op, storageLastUpdate) {
 			healthyInstances = append(healthyInstances, instance)
@@ -536,7 +579,7 @@ func (r *Ring) GetInstanceDescsForOperation(op Operation) (map[string]InstanceDe
 		return map[string]InstanceDesc{}, ErrEmptyRing
 	}
 
-	storageLastUpdate := r.KVClient.LastUpdateTime(r.key)
+	storageLastUpdate := r.lastUpdateTime()
 	instanceDescs := make(map[string]InstanceDesc, 0)
 	for id, instance := range r.ringDesc.Ingesters {
 		if r.IsHealthy(&instance, op, storageLastUpdate) {
@@ -559,7 +602,7 @@ func (r *Ring) GetReplicationSetForOperation(op Operation) (ReplicationSet, erro
 	// Build the initial replication set, excluding unhealthy instances.
 	healthyInstances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
 	zoneFailures := make(map[string]struct{})
-	storageLastUpdate := r.KVClient.LastUpdateTime(r.key)
+	storageLastUpdate := r.lastUpdateTime()
 
 	for _, instance := range r.ringDesc.Ingesters {
 		if r.IsHealthy(&instance, op, storageLastUpdate) {
@@ -626,11 +669,18 @@ func (r *Ring) GetReplicationSetForOperation(op Operation) (ReplicationSet, erro
 	}, nil
 }
 
+// countTokensByAz returns the number of tokens per zone and member, and the token range
+// owned by each member within its own zone. With zone-aware replication each zone's tokens
+// span the whole hash space independently, so the ranges owned by the members of a zone sum
+// to the full space (math.MaxUint32+1).
+// The ring read lock must be already taken when calling this function.
 func (r *Ring) countTokensByAz() (map[string]map[string]uint32, map[string]int64) {
 	numTokens := map[string]map[string]uint32{}
 	owned := map[string]int64{}
 
-	for zone, zonalTokens := range r.ringDesc.getTokensByZone() {
+	// r.ringTokensByZone is already merged and sorted per zone by updateRingState, so reuse it
+	// rather than recomputing it here.
+	for zone, zonalTokens := range r.ringTokensByZone {
 		numTokens[zone] = map[string]uint32{}
 		for i := 1; i <= len(zonalTokens); i++ {
 			index := i % len(zonalTokens)
@@ -645,6 +695,9 @@ func (r *Ring) countTokensByAz() (map[string]map[string]uint32, map[string]int64
 	for id, info := range r.ringDesc.Ingesters {
 		if _, ok := owned[id]; !ok {
 			owned[id] = 0
+			if _, ok := numTokens[info.Zone]; !ok {
+				numTokens[info.Zone] = map[string]uint32{}
+			}
 			numTokens[info.Zone][id] = 0
 		}
 	}
@@ -701,7 +754,7 @@ func (r *Ring) updateRingMetrics(compareResult CompareResult) {
 
 	for _, instance := range r.ringDesc.Ingesters {
 		s := instance.State.String()
-		if !r.IsHealthy(&instance, Reporting, r.KVClient.LastUpdateTime(r.key)) {
+		if !r.IsHealthy(&instance, Reporting, r.lastUpdateTime()) {
 			s = unhealthy
 		}
 		if _, ok := numByStateByZone[s]; !ok {
@@ -740,6 +793,28 @@ func (r *Ring) updateRingMetrics(compareResult CompareResult) {
 		for k := range prevOwners {
 			r.memberOwnershipGaugeVec.DeleteLabelValues(k)
 			r.numTokensGaugeVec.DeleteLabelValues(k)
+		}
+
+		// Zone-aware replication routes each write within a single zone, so the ownership
+		// computed above over the merged token list of all zones is not the hash range a
+		// member actually serves: it also depends on where the other zones' tokens fall.
+		// Report the per-zone ownership too, which is what the write path uses.
+		if r.cfg.ZoneAwarenessEnabled {
+			prevZonalOwners := r.reportedZonalOwners
+			r.reportedZonalOwners = make(map[zonalOwner]struct{}, len(prevZonalOwners))
+			numTokensByZone, ownedRangeByZone := r.countTokensByAz()
+			for zone, members := range numTokensByZone {
+				for id := range members {
+					r.memberZonalOwnershipGaugeVec.WithLabelValues(id, zone).Set(float64(ownedRangeByZone[id]) / float64(math.MaxUint32+1))
+					owner := zonalOwner{member: id, zone: zone}
+					delete(prevZonalOwners, owner)
+					r.reportedZonalOwners[owner] = struct{}{}
+				}
+			}
+
+			for owner := range prevZonalOwners {
+				r.memberZonalOwnershipGaugeVec.DeleteLabelValues(owner.member, owner.zone)
+			}
 		}
 	}
 
@@ -888,15 +963,18 @@ func (r *Ring) shuffleShard(identifier string, size int, lookbackPeriod time.Dur
 				instance := r.ringDesc.Ingesters[instanceID]
 				shard[instanceID] = instance
 
-				// If the lookback is enabled and this instance has been registered within the lookback period
-				// then we should include it in the subring but continuing selecting instances.
+				// If the lookback is enabled and this instance has been registered or renewed its tokens
+				// within the lookback period then we should include it in the subring but continuing
+				// selecting instances: it may not hold the data of the ranges it got, so the read path
+				// also needs their previous owners.
 				// If an instance is in READONLY we should always extend. The write path will filter it out when GetRing.
 				// The read path should extend to get new ingester used on write
-				withinLookback := lookbackPeriod > 0 && instance.RegisteredTimestamp >= lookbackUntil
+				lookbackStart := max(instance.RegisteredTimestamp, instance.RenewedTimestamp)
+				withinLookback := lookbackPeriod > 0 && lookbackStart >= lookbackUntil
 				if withinLookback {
 					// Track when this instance will leave the lookback window; that's the earliest
 					// point at which the cached subring's membership would change.
-					if expiry := instance.RegisteredTimestamp + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
+					if expiry := lookbackStart + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
 						minLookbackExpiry = expiry
 					}
 				}
@@ -913,6 +991,27 @@ func (r *Ring) shuffleShard(identifier string, size int, lookbackPeriod time.Dur
 			// instances which haven't been already selected.
 			if !found {
 				break
+			}
+		}
+	}
+
+	// An instance that renewed its tokens within the lookback period may still hold data of
+	// tenants whose subring it no longer belongs to, so include it in every subring. While
+	// it's unhealthy, its zone then counts as failed for every tenant's reads, not only for
+	// the tenants it holds data of: queries fail rather than miss data.
+	if lookbackPeriod > 0 {
+		for _, instanceID := range r.ringRenewedInstances {
+			instance := r.ringDesc.Ingesters[instanceID]
+			if instance.RenewedTimestamp < lookbackUntil {
+				continue
+			}
+			if _, ok := shard[instanceID]; ok {
+				// Already selected by the walk, which also tracks its expiry.
+				continue
+			}
+			shard[instanceID] = instance
+			if expiry := instance.RenewedTimestamp + lookbackInSeconds; minLookbackExpiry == 0 || expiry < minLookbackExpiry {
+				minLookbackExpiry = expiry
 			}
 		}
 	}
@@ -942,6 +1041,8 @@ func (r *Ring) shuffleShard(identifier string, size int, lookbackPeriod time.Dur
 
 		// For caching to work, remember this value.
 		lastTopologyChange: r.lastTopologyChange,
+
+		storageLastUpdate: r.lastUpdateTime(),
 	}, shuffleShardExpiry
 }
 
@@ -1012,6 +1113,7 @@ func (r *Ring) getCachedShuffledSubring(identifier string, size int, lookbackPer
 		cachedIng.Timestamp = ing.Timestamp
 		subring.ringDesc.Ingesters[name] = cachedIng
 	}
+	subring.storageLastUpdate = r.lastUpdateTime()
 	return subring
 }
 

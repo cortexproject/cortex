@@ -139,9 +139,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{block1hto2hExt1Ulid, block0hto1hExt1Ulid},
 				{block3hto4hExt1Ulid, block2hto3hExt1Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 3
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 3
 `,
 		},
 		"test no compaction": {
@@ -149,9 +150,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			ranges:      []time.Duration{2 * time.Hour, 4 * time.Hour},
 			blocks:      map[ulid.ULID]*metadata.Meta{block0hto1hExt1Ulid: blocks[block0hto1hExt1Ulid], block0hto1hExt2Ulid: blocks[block0hto1hExt2Ulid], block0to1hExt3Ulid: blocks[block0to1hExt3Ulid]},
 			expected:    [][]ulid.ULID{},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 0
 `,
 		},
 		"test smallest range first": {
@@ -163,9 +165,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{block3hto4hExt1Ulid, block2hto3hExt1Ulid},
 				{block4hto6hExt2Ulid, block6hto8hExt2Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 3
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 2
 `,
 		},
 		"test oldest min time first": {
@@ -176,9 +179,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{block1hto2hExt1Ulid, block0hto1hExt1Ulid, block1hto2hExt1UlidCopy},
 				{block3hto4hExt1Ulid, block2hto3hExt1Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 2
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 2
 `,
 		},
 		"test overlapping blocks": {
@@ -188,9 +192,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			expected: [][]ulid.ULID{
 				{block21hto40hExt1Ulid, block21hto40hExt1UlidCopy},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="144000000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="72000000",user="test-user"} 1
 `,
 		},
 		"test imperfect maxTime blocks": {
@@ -200,9 +205,9 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			expected: [][]ulid.ULID{
 				{block0hto45mExt1Ulid, block0hto1h30mExt1Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 1
 `,
 		},
 		"test prematurely created blocks": {
@@ -210,9 +215,9 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			ranges:      []time.Duration{2 * time.Hour},
 			blocks:      map[ulid.ULID]*metadata.Meta{blocklast1hExt1UlidCopy: blocks[blocklast1hExt1UlidCopy], blocklast1hExt1Ulid: blocks[blocklast1hExt1Ulid]},
 			expected:    [][]ulid.ULID{},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 0
 `,
 		},
 		"test group with all blocks visited": {
@@ -230,9 +235,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{id: block1hto2hExt2Ulid, compactorID: otherCompactorID, isExpired: false},
 				{id: block0hto1hExt2Ulid, compactorID: otherCompactorID, isExpired: false},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 1
 `,
 		},
 		"test group with one block visited": {
@@ -249,9 +255,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			}{
 				{id: block1hto2hExt2Ulid, compactorID: otherCompactorID, isExpired: false},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 1
 `,
 		},
 		"test group block visit marker file expired": {
@@ -269,9 +276,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{id: block1hto2hExt2Ulid, compactorID: otherCompactorID, isExpired: true},
 				{id: block0hto1hExt2Ulid, compactorID: otherCompactorID, isExpired: true},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 1
 `,
 		},
 		"test group with one block visited by current compactor": {
@@ -288,9 +296,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 			}{
 				{id: block1hto2hExt2Ulid, compactorID: testCompactorID, isExpired: false},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 1
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 1
 `,
 		},
 		"test basic grouping with concurrency 2": {
@@ -301,9 +310,10 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{block1hto2hExt2Ulid, block0hto1hExt2Ulid},
 				{block1hto2hExt1Ulid, block0hto1hExt1Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 2
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 0
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="7200000",user="test-user"} 2
 `,
 		},
 		"test should skip block with no compact marker": {
@@ -314,9 +324,9 @@ func TestShuffleShardingGrouper_Groups(t *testing.T) {
 				{block1hto2hExt2Ulid, block0hto1hExt2Ulid},
 				{block1hto2hExt1Ulid, block0hto1hExt1Ulid},
 			},
-			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted. Only available with shuffle-sharding strategy
+			metrics: `# HELP cortex_compactor_remaining_planned_compactions Total number of plans that remain to be compacted, per compaction time range. Only available with shuffle-sharding strategy
         	          # TYPE cortex_compactor_remaining_planned_compactions gauge
-        	          cortex_compactor_remaining_planned_compactions{user="test-user"} 2
+        	          cortex_compactor_remaining_planned_compactions{time_range_milliseconds="14400000",user="test-user"} 2
 `,
 			noCompactBlocks: map[ulid.ULID]*metadata.NoCompactMark{block2hto3hExt1Ulid: {}},
 		},
@@ -432,167 +442,167 @@ func TestGroupBlocksByCompactableRanges(t *testing.T) {
 		"only 1 block in input": {
 			ranges: []int64{20},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
+				{MinTime: 10, MaxTime: 20},
 			},
 			expected: nil,
 		},
 		"only 1 block for each range (single range)": {
 			ranges: []int64{20},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 40, MaxTime: 60},
 			},
 			expected: nil,
 		},
 		"only 1 block for each range (multiple ranges)": {
 			ranges: []int64{10, 20},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 40, MaxTime: 60},
 			},
 			expected: nil,
 		},
 		"input blocks can be compacted on the 1st range only": {
 			ranges: []int64{20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 25, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 50}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 50, MaxTime: 60}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 60, MaxTime: 70}},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 25, MaxTime: 30},
+				{MinTime: 30, MaxTime: 40},
+				{MinTime: 40, MaxTime: 50},
+				{MinTime: 50, MaxTime: 60},
+				{MinTime: 60, MaxTime: 70},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 20, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 25, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
+					{MinTime: 20, MaxTime: 30},
+					{MinTime: 25, MaxTime: 30},
+					{MinTime: 30, MaxTime: 40},
 				}},
 				{rangeStart: 40, rangeEnd: 60, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 50}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 50, MaxTime: 60}},
+					{MinTime: 40, MaxTime: 50},
+					{MinTime: 50, MaxTime: 60},
 				}},
 			},
 		},
 		"input blocks can be compacted on the 2nd range only": {
 			ranges: []int64{10, 20},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 60, MaxTime: 70}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 70, MaxTime: 80}},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 30, MaxTime: 40},
+				{MinTime: 40, MaxTime: 60},
+				{MinTime: 60, MaxTime: 70},
+				{MinTime: 70, MaxTime: 80},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 20, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
+					{MinTime: 20, MaxTime: 30},
+					{MinTime: 30, MaxTime: 40},
 				}},
 				{rangeStart: 60, rangeEnd: 80, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 60, MaxTime: 70}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 70, MaxTime: 80}},
+					{MinTime: 60, MaxTime: 70},
+					{MinTime: 70, MaxTime: 80},
 				}},
 			},
 		},
 		"input blocks can be compacted on a mix of 1st and 2nd ranges, guaranteeing no overlaps and giving preference to smaller ranges": {
 			ranges: []int64{10, 20},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 10}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 7, MaxTime: 10}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 60, MaxTime: 70}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 70, MaxTime: 80}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 75, MaxTime: 80}},
+				{MinTime: 0, MaxTime: 10},
+				{MinTime: 7, MaxTime: 10},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 30, MaxTime: 40},
+				{MinTime: 40, MaxTime: 60},
+				{MinTime: 60, MaxTime: 70},
+				{MinTime: 70, MaxTime: 80},
+				{MinTime: 75, MaxTime: 80},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 10, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 10}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 7, MaxTime: 10}},
+					{MinTime: 0, MaxTime: 10},
+					{MinTime: 7, MaxTime: 10},
 				}},
 				{rangeStart: 70, rangeEnd: 80, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 70, MaxTime: 80}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 75, MaxTime: 80}},
+					{MinTime: 70, MaxTime: 80},
+					{MinTime: 75, MaxTime: 80},
 				}},
 				{rangeStart: 20, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
+					{MinTime: 20, MaxTime: 30},
+					{MinTime: 30, MaxTime: 40},
 				}},
 			},
 		},
 		"input blocks have already been compacted with the largest range": {
 			ranges: []int64{10, 20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 70}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
+				{MinTime: 0, MaxTime: 40},
+				{MinTime: 40, MaxTime: 70},
+				{MinTime: 80, MaxTime: 120},
 			},
 			expected: nil,
 		},
 		"input blocks match the largest range but can be compacted because overlapping": {
 			ranges: []int64{10, 20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 70}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
+				{MinTime: 0, MaxTime: 40},
+				{MinTime: 40, MaxTime: 70},
+				{MinTime: 80, MaxTime: 120},
+				{MinTime: 80, MaxTime: 120},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 80, rangeEnd: 120, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
+					{MinTime: 80, MaxTime: 120},
+					{MinTime: 80, MaxTime: 120},
 				}},
 			},
 		},
 		"a block with time range crossing two 1st level ranges should be NOT considered for 1st level compaction": {
 			ranges: []int64{20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 30}}, // This block spans across two 1st level ranges.
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 10, MaxTime: 30}, // This block spans across two 1st level ranges.
+				{MinTime: 20, MaxTime: 30},
+				{MinTime: 30, MaxTime: 40},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 20, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 40}},
+					{MinTime: 20, MaxTime: 30},
+					{MinTime: 30, MaxTime: 40},
 				}},
 			},
 		},
 		"a block with time range crossing two 1st level ranges should BE considered for 2nd level compaction": {
 			ranges: []int64{20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 30}}, // This block spans across two 1st level ranges.
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 40}},
+				{MinTime: 0, MaxTime: 20},
+				{MinTime: 10, MaxTime: 30}, // This block spans across two 1st level ranges.
+				{MinTime: 20, MaxTime: 40},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 30}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 40}},
+					{MinTime: 0, MaxTime: 20},
+					{MinTime: 10, MaxTime: 30},
+					{MinTime: 20, MaxTime: 40},
 				}},
 			},
 		},
 		"a block with time range larger then the largest compaction range should NOT be considered for compaction": {
 			ranges: []int64{10, 20, 40},
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 30, MaxTime: 150}}, // This block is larger then the largest compaction range.
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 70}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
+				{MinTime: 0, MaxTime: 40},
+				{MinTime: 30, MaxTime: 150}, // This block is larger then the largest compaction range.
+				{MinTime: 40, MaxTime: 70},
+				{MinTime: 80, MaxTime: 120},
+				{MinTime: 80, MaxTime: 120},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 80, rangeEnd: 120, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 80, MaxTime: 120}},
+					{MinTime: 80, MaxTime: 120},
+					{MinTime: 80, MaxTime: 120},
 				}},
 			},
 		},
@@ -619,80 +629,80 @@ func TestGroupBlocksByRange(t *testing.T) {
 		"only 1 block in input": {
 			timeRange: 20,
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
+				{MinTime: 10, MaxTime: 20},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 20, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
+					{MinTime: 10, MaxTime: 20},
 				}},
 			},
 		},
 		"only 1 block per range": {
 			timeRange: 20,
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 15}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
+				{MinTime: 10, MaxTime: 15},
+				{MinTime: 40, MaxTime: 60},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 20, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 15}},
+					{MinTime: 10, MaxTime: 15},
 				}},
 				{rangeStart: 40, rangeEnd: 60, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
+					{MinTime: 40, MaxTime: 60},
 				}},
 			},
 		},
 		"multiple blocks per range": {
 			timeRange: 20,
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 15}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 50, MaxTime: 55}},
+				{MinTime: 10, MaxTime: 15},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 40, MaxTime: 60},
+				{MinTime: 50, MaxTime: 55},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 20, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 15}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
+					{MinTime: 10, MaxTime: 15},
+					{MinTime: 10, MaxTime: 20},
 				}},
 				{rangeStart: 40, rangeEnd: 60, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 40, MaxTime: 60}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 50, MaxTime: 55}},
+					{MinTime: 40, MaxTime: 60},
+					{MinTime: 50, MaxTime: 55},
 				}},
 			},
 		},
 		"a block with time range larger then the range should be excluded": {
 			timeRange: 20,
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}}, // This block is larger then the range.
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
+				{MinTime: 0, MaxTime: 20},
+				{MinTime: 0, MaxTime: 40}, // This block is larger then the range.
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 20, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
+					{MinTime: 0, MaxTime: 20},
+					{MinTime: 10, MaxTime: 20},
 				}},
 				{rangeStart: 20, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
+					{MinTime: 20, MaxTime: 30},
 				}},
 			},
 		},
 		"blocks with different time ranges but all fitting within the input range": {
 			timeRange: 40,
 			blocks: []*metadata.Meta{
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-				{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
+				{MinTime: 0, MaxTime: 20},
+				{MinTime: 0, MaxTime: 40},
+				{MinTime: 10, MaxTime: 20},
+				{MinTime: 20, MaxTime: 30},
 			},
 			expected: []blocksGroup{
 				{rangeStart: 0, rangeEnd: 40, blocks: []*metadata.Meta{
-					{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 20}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 0, MaxTime: 40}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 10, MaxTime: 20}},
-					{BlockMeta: tsdb.BlockMeta{MinTime: 20, MaxTime: 30}},
+					{MinTime: 0, MaxTime: 20},
+					{MinTime: 0, MaxTime: 40},
+					{MinTime: 10, MaxTime: 20},
+					{MinTime: 20, MaxTime: 30},
 				}},
 			},
 		},

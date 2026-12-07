@@ -324,8 +324,8 @@ tenant_federation:
   [user_sync_interval: <duration> | default = 5m]
 
   # [Experimental] Cache size of regex match results used by regex resolver.
-  # Each cache entry includes both regex patterns (e.g. `user-.+`) and resolved
-  # tenant IDs (e.g. `user-1`). Set to 0 or less to disable caching.
+  # Each cache entry maps a regex (e.g. `user-.+`) to the tenant IDs it matches.
+  # Set to 0 or less to disable caching.
   # CLI flag: -tenant-federation.regex-cache-size
   [regex_cache_size: <int> | default = 1000]
 
@@ -725,7 +725,7 @@ The `alertmanager_storage_config` configures the Cortex alertmanager storage bac
 
 ```yaml
 # Backend storage to use. Supported backends are: s3, gcs, azure, swift, oci,
-# filesystem, configdb, local.
+# oss, filesystem, configdb, local.
 # CLI flag: -alertmanager-storage.backend
 [backend: <string> | default = "s3"]
 
@@ -1055,6 +1055,24 @@ oci:
   # CLI flag: -alertmanager-storage.oci.request-retry-interval
   [request_retry_interval: <int> | default = 10]
 
+oss:
+  # The Alibaba Cloud OSS endpoint to connect to, e.g.
+  # oss-cn-hangzhou.aliyuncs.com.
+  # CLI flag: -alertmanager-storage.oss.endpoint
+  [endpoint: <string> | default = ""]
+
+  # The Alibaba Cloud OSS bucket name.
+  # CLI flag: -alertmanager-storage.oss.bucket
+  [bucket: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key ID.
+  # CLI flag: -alertmanager-storage.oss.access-key-id
+  [access_key_id: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key secret.
+  # CLI flag: -alertmanager-storage.oss.access-key-secret
+  [access_key_secret: <string> | default = ""]
+
 filesystem:
   # Local filesystem storage directory.
   # CLI flag: -alertmanager-storage.filesystem.dir
@@ -1097,7 +1115,7 @@ The `blocks_storage_config` configures the blocks storage.
 
 ```yaml
 # Backend storage to use. Supported backends are: s3, gcs, azure, swift, oci,
-# filesystem.
+# oss, filesystem.
 # CLI flag: -blocks-storage.backend
 [backend: <string> | default = "s3"]
 
@@ -1426,6 +1444,24 @@ oci:
   # The fixed interval in seconds to wait between request retry attempts.
   # CLI flag: -blocks-storage.oci.request-retry-interval
   [request_retry_interval: <int> | default = 10]
+
+oss:
+  # The Alibaba Cloud OSS endpoint to connect to, e.g.
+  # oss-cn-hangzhou.aliyuncs.com.
+  # CLI flag: -blocks-storage.oss.endpoint
+  [endpoint: <string> | default = ""]
+
+  # The Alibaba Cloud OSS bucket name.
+  # CLI flag: -blocks-storage.oss.bucket
+  [bucket: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key ID.
+  # CLI flag: -blocks-storage.oss.access-key-id
+  [access_key_id: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key secret.
+  # CLI flag: -blocks-storage.oss.access-key-secret
+  [access_key_secret: <string> | default = ""]
 
 filesystem:
   # Local filesystem storage directory.
@@ -2749,9 +2785,9 @@ bucket_store:
   [ignore_deletion_mark_delay: <duration> | default = 6h]
 
   # The blocks created since `now() - ignore_blocks_within` will not be synced.
-  # This should be used together with `-querier.query-store-after` to filter out
+  # This should be used together with `-limits.query-store-after` to filter out
   # the blocks that are too new to be queried. A reasonable value for this flag
-  # would be `-querier.query-store-after -
+  # would be `-limits.query-store-after -
   # blocks-storage.bucket-store.bucket-index.max-stale-period` to give some
   # buffer. 0 to disable.
   # CLI flag: -blocks-storage.bucket-store.ignore-blocks-within
@@ -2938,15 +2974,6 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.flush-blocks-on-shutdown
   [flush_blocks_on_shutdown: <boolean> | default = false]
 
-  # If TSDB has not received any data for this duration, and all blocks from
-  # TSDB have been shipped, TSDB is closed and deleted from local disk. If set
-  # to positive value, this value must be greater than
-  # -limits.query-ingesters-within flag to make sure that TSDB is not closed
-  # prematurely, which could cause partial query results. 0 or negative value
-  # disables closing of idle TSDB.
-  # CLI flag: -blocks-storage.tsdb.close-idle-tsdb-timeout
-  [close_idle_tsdb_timeout: <duration> | default = 0s]
-
   # The size of the in-memory queue used before flushing chunks to the disk.
   # CLI flag: -blocks-storage.tsdb.head-chunks-write-queue-size
   [head_chunks_write_queue_size: <int> | default = 0]
@@ -2955,10 +2982,10 @@ tsdb:
   # CLI flag: -blocks-storage.tsdb.max-tsdb-opening-concurrency-on-startup
   [max_tsdb_opening_concurrency_on_startup: <int> | default = 10]
 
-  # Deprecated, use maxExemplars in limits instead. If the MaxExemplars value in
-  # limits is set to zero, cortex will fallback on this value. This setting
-  # enables support for exemplars in TSDB and sets the maximum number that will
-  # be stored. 0 or less means disabled.
+  # Deprecated (use the per-tenant max_exemplars limit instead) and will be
+  # removed in v1.24.0: the global fallback for the maximum number of exemplars
+  # stored in TSDB, used only when the per-tenant max_exemplars limit is 0. 0 or
+  # less means exemplars are disabled.
   # CLI flag: -blocks-storage.tsdb.max-exemplars
   [max_exemplars: <int> | default = 0]
 
@@ -2977,7 +3004,7 @@ tsdb:
   # compacted blocks.
   expanded_postings_cache:
     # If enabled, ingesters will cache expanded postings for the head block.
-    # Only queries with with an equal matcher for metric __name__ are cached.
+    # Only queries with an equal matcher for metric __name__ are cached.
     head:
       # Whether the postings cache is enabled or not
       # CLI flag: -blocks-storage.expanded_postings_cache.head.enabled
@@ -3067,6 +3094,17 @@ The `compactor_config` configures the compactor for the blocks storage.
 # CLI flag: -compactor.block-ranges
 [block_ranges: <list of duration> | default = 2h0m0s,12h0m0s,24h0m0s]
 
+# Per compaction time range, the minimum age the end of a compaction group's
+# time range must reach before the group becomes eligible for compaction.
+# Positionally matched against -compactor.block-ranges: it must either be empty
+# or have the same number of entries, and no entry may be negative. When empty,
+# every range defaults to twice -compactor.cleanup-interval. This is a lower
+# bound: a group only becomes eligible on a compaction run, so the effective
+# wait can be up to -compactor.compaction-interval longer. Only used by the
+# partitioning compaction strategy.
+# CLI flag: -compactor.block-ranges-compaction-delay
+[block_ranges_compaction_delay: <list of duration> | default = ]
+
 # Number of Go routines to use when syncing block index and chunks files from
 # the long term storage.
 # CLI flag: -compactor.block-sync-concurrency
@@ -3076,6 +3114,15 @@ The `compactor_config` configures the compactor for the blocks storage.
 # storage.
 # CLI flag: -compactor.meta-sync-concurrency
 [meta_sync_concurrency: <int> | default = 20]
+
+# Number of per-block series sets merged per subtree during compaction. Each
+# subtree advances in its own goroutine, so a group of blocks larger than this
+# value no longer issues every index read from a single goroutine. Only affects
+# partitioning compaction. 0 disables it and keeps one flat merge over all
+# blocks. Useful range is 32 to 128; lower values create more goroutines without
+# adding disk concurrency.
+# CLI flag: -compactor.block-merge-fan-in
+[block_merge_fan_in: <int> | default = 0]
 
 # Minimum age of fresh (non-compacted) blocks before they are being processed.
 # Malformed blocks older than the maximum of consistency-delay and 48h0m0s will
@@ -3098,6 +3145,16 @@ The `compactor_config` configures the compactor for the blocks storage.
 # Max number of concurrent compactions running.
 # CLI flag: -compactor.compaction-concurrency
 [compaction_concurrency: <int> | default = 1]
+
+# How long to let a compaction that is already running finish once shutdown has
+# been requested, before cancelling it. As soon as shutdown is requested the
+# compactor stops planning new compaction groups and stops picking up further
+# tenants, regardless of this setting. 0 cancels the running compaction
+# immediately, discarding the work it has done so far. A compaction is only
+# allowed to finish if the process is given at least this long to terminate, so
+# this value should be below the deployment's termination grace period.
+# CLI flag: -compactor.compaction-drain-timeout
+[compaction_drain_timeout: <duration> | default = 0s]
 
 # How frequently compactor should run blocks cleanup and maintenance, as well as
 # update the bucket index.
@@ -3757,6 +3814,14 @@ otlp:
   # If true, suffixes will be added to the metrics for name normalization.
   # CLI flag: -distributor.otlp.add-metric-suffixes
   [add_metric_suffixes: <boolean> | default = true]
+
+  # EXPERIMENTAL: If true, the distributor accepts OTLP metrics over gRPC
+  # (opentelemetry.proto.collector.metrics.v1.MetricsService/Export) on the gRPC
+  # server port. The tenant is read from the X-Scope-OrgID gRPC metadata. The
+  # maximum request size is set by -server.grpc-max-recv-msg-size-bytes, not by
+  # -distributor.otlp-max-recv-msg-size.
+  # CLI flag: -distributor.otlp.grpc-enabled
+  [grpc_enabled: <boolean> | default = false]
 ```
 
 ### `etcd_config`
@@ -3844,11 +3909,6 @@ The `fifo_cache_config` configures the local in-memory cache.
 # The expiry duration for the cache.
 # CLI flag: -frontend.fifocache.duration
 [validity: <duration> | default = 0s]
-
-# Deprecated (use max-size-items or max-size-bytes instead): The number of
-# entries to cache.
-# CLI flag: -frontend.fifocache.size
-[size: <int> | default = 0]
 ```
 
 ### `flusher_config`
@@ -4201,6 +4261,23 @@ lifecycler:
 # Enable uploading compacted blocks.
 # CLI flag: -ingester.upload-compacted-blocks-enabled
 [upload_compacted_blocks_enabled: <boolean> | default = true]
+
+# Experimental: Convert global series and metadata limits to local ones using
+# the share of each tenant's hash space this ingester owns within its zone,
+# instead of assuming every ingester owns an equal share. Requires zone-aware
+# replication. While the number of zones in the ring differs from the
+# replication factor, the equal-share conversion is used. Applies only to the
+# limits that are divided across ingesters.
+# CLI flag: -ingester.use-ring-ownership-for-limits
+[use_ring_ownership_for_limits: <boolean> | default = false]
+
+# Experimental: Check the per-user series limit against the head series whose
+# tokens are in the ranges this ingester owns, instead of every head series, so
+# series that moved to other ingesters stop counting before head compaction
+# removes them. Only effective with -ingester.use-ring-ownership-for-limits and
+# -distributor.shard-by-all-labels.
+# CLI flag: -ingester.owned-series-limit-enabled
+[owned_series_limit_enabled: <boolean> | default = false]
 
 instance_limits:
   # Max ingestion rate (samples/sec) that ingester will accept. This limit is
@@ -4623,9 +4700,10 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # series matching its matchers and exposes the count as a metric.
 [active_series_trackers: <list of ActiveSeriesTrackerConfig> | default = []]
 
-# [EXPERIMENTAL] True to enable native histogram.
+# Enable ingestion of native histogram samples. When disabled, native histogram
+# samples are discarded.
 # CLI flag: -blocks-storage.tsdb.enable-native-histograms
-[enable_native_histograms: <boolean> | default = false]
+[enable_native_histograms: <boolean> | default = true]
 
 # Maximum length (in bytes) of an unoptimized regex pattern. This is a
 # pre-flight check to reject expensive regex queries. 0 to disable. This is only
@@ -4671,7 +4749,8 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 
 # Enables support for exemplars in TSDB and sets the maximum number that will be
 # stored. less than zero means disabled. If the value is set to zero, cortex
-# will fallback to blocks-storage.tsdb.max-exemplars value.
+# will fallback to the deprecated blocks-storage.tsdb.max-exemplars value; that
+# fallback is removed in v1.24.0.
 # CLI flag: -ingester.max-exemplars
 [max_exemplars: <int> | default = 0]
 
@@ -4737,8 +4816,9 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 
 # Per-tenant TTL for cached query results that overlap with the out-of-order
 # time window. These results may still receive out-of-order samples, so they
-# typically use a shorter TTL. 0 (default) means use the global cache backend
-# TTL configuration.
+# typically use a shorter TTL. 0 (default) means fall back to
+# frontend.results-cache-ttl, and if that is also 0, use the global cache
+# backend TTL configuration.
 # CLI flag: -frontend.out-of-order-results-cache-ttl
 [out_of_order_results_cache_ttl: <duration> | default = 0s]
 
@@ -4764,8 +4844,8 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 
 # Maximum lookback duration for querying data from ingesters. Queries for data
 # older than this will only query the long-term storage. This is a per-tenant
-# limit that can be overridden in the runtime configuration. Should be less than
-# or equal to close-idle-tsdb-timeout.
+# limit that can be overridden in the runtime configuration. Must be less than
+# or equal to -limits.close-idle-tsdb-timeout when both are positive.
 # CLI flag: -limits.query-ingesters-within
 [query_ingesters_within: <duration> | default = 0s]
 
@@ -4780,6 +4860,15 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # equal to query-ingesters-within.
 # CLI flag: -limits.shuffle-sharding-ingesters-lookback-period
 [shuffle_sharding_ingesters_lookback_period: <duration> | default = 0s]
+
+# If TSDB has not received any data for this duration, and all blocks from TSDB
+# have been shipped, TSDB is closed and deleted from local disk. This is a
+# per-tenant limit that can be overridden in the runtime configuration. When
+# positive, it must be greater than or equal to -limits.query-ingesters-within
+# and -limits.query-store-after, so that a TSDB is not closed while queriers
+# still read its data only from ingesters. 0 to disable.
+# CLI flag: -limits.close-idle-tsdb-timeout
+[close_idle_tsdb_timeout: <duration> | default = 0s]
 
 # The maximum number of rows that can be fetched when querying parquet storage.
 # Each row maps to a series in a parquet file. This limit applies before
@@ -4829,12 +4918,6 @@ query_rejection:
   # the specified properties are checked, and an AND operator is applied to
   # them.
   [query_attributes: <list of QueryAttribute> | default = []]
-
-# Deprecated(use ruler.query-offset instead) and will be removed in v1.19.0:
-# Duration to delay the evaluation of rules to ensure the underlying metrics
-# have been pushed to Cortex.
-# CLI flag: -ruler.evaluation-delay-duration
-[ruler_evaluation_delay_duration: <duration> | default = 0s]
 
 # The default tenant's shard size when the shuffle-sharding strategy is used by
 # ruler. When this setting is specified in the per-tenant overrides, a value of
@@ -4922,6 +5005,12 @@ query_rejection:
 # order of precedence. These are applied during Parquet file generation.
 # CLI flag: -parquet-converter.sort-columns
 [parquet_converter_sort_columns: <list of string> | default = []]
+
+# [Experimental] Maximum number of distinct label names allowed in a TSDB block
+# for parquet conversion. If exceeded, the converter writes a no-convert marker.
+# 0 to disable.
+# CLI flag: -parquet-converter.max-block-label-names
+[parquet_converter_max_block_label_names: <int> | default = 0]
 
 # S3 server-side encryption type. Required to enable server-side encryption
 # overrides for a specific tenant. If not set, the default S3 client settings
@@ -5274,11 +5363,6 @@ The `querier_config` configures the Cortex querier.
 # CLI flag: -querier.timeout
 [timeout: <duration> | default = 2m]
 
-# Deprecated (This feature will be always on after v1.18): Use streaming RPCs
-# for metadata APIs from ingester.
-# CLI flag: -querier.ingester-metadata-streaming
-[ingester_metadata_streaming: <boolean> | default = true]
-
 # Use LabelNames ingester RPCs with match params.
 # CLI flag: -querier.ingester-label-names-with-matchers
 [ingester_label_names_with_matchers: <boolean> | default = false]
@@ -5426,6 +5510,11 @@ thanos_engine:
   # CLI flag: -querier.decoding-concurrency
   [decoding_concurrency: <int> | default = 0]
 
+  # Maximum number of series processed per batch in selectors. 0 disables
+  # batching.
+  # CLI flag: -querier.selector-batch-size
+  [selector_batch_size: <int> | default = 0]
+
 # If enabled, ignore max query length check at Querier select method. Users can
 # choose to ignore it since the validation can be done before Querier evaluation
 # like at Query Frontend or Ruler.
@@ -5541,6 +5630,11 @@ query_protection:
     # when resource thresholds are breached.
     # CLI flag: -querier.query-protection.eviction.max-evictions-per-cycle
     [max_evictions_per_cycle: <int> | default = 1]
+
+# Pool the merge iterator scratch buffer (batchesBuf) via sync.Pool instead of
+# allocating one per iterator.
+# CLI flag: -querier.pool-iterator-batches-buf
+[pool_iterator_batches_buf: <boolean> | default = false]
 ```
 
 ### `query_frontend_config`
@@ -6033,6 +6127,26 @@ ruler_client:
 # CLI flag: -ruler.notification-timeout
 [notification_timeout: <duration> | default = 10s]
 
+notification_backoff:
+  # Minimum delay between notification retries. Only applies when
+  # -ruler.notification.backoff-retries is greater than 0.
+  # CLI flag: -ruler.notification.backoff-min-period
+  [min_period: <duration> | default = 100ms]
+
+  # Maximum delay between notification retries. Only applies when
+  # -ruler.notification.backoff-retries is greater than 0.
+  # CLI flag: -ruler.notification.backoff-max-period
+  [max_period: <duration> | default = 1s]
+
+  # Maximum number of times to retry a notification that the Alertmanager failed
+  # to accept with a retriable error, which is a transport error or a 5xx
+  # response. A notification that is not retried is dropped and the alert is not
+  # delivered until the next evaluation of its rule group. Retries happen within
+  # -ruler.notification-timeout and delay the other notifications of the same
+  # tenant, so keep this number small. Set to 0 to disable the retries.
+  # CLI flag: -ruler.notification.backoff-retries
+  [max_retries: <int> | default = 0]
+
 alertmanager_client:
   # Path to the client certificate file, which will be used for authenticating
   # with the server. Also requires the key path to be configured.
@@ -6236,8 +6350,38 @@ ring:
 # CLI flag: -ruler.disabled-tenants
 [disabled_tenants: <string> | default = ""]
 
+# Maximum number of rules returned by the Prometheus ListRules API. If there are
+# more rulegroups, the response will include a pagination token which can be
+# used to fetch the next set. The API will always return at least one rulegroup,
+# even if it contains more rules than the limit. Defaults to 0, which is
+# unlimited
+# CLI flag: -ruler.list-rules-max-rules
+[list_rules_max_rules: <int> | default = 0]
+
+# [Experimental] Enable federated rule groups. A federated rule group lists the
+# tenants to query in its `source_tenants` field, while the resulting series and
+# alerts always belong to the tenant owning the rule group. Requires
+# -tenant-federation.enabled=true.
+# CLI flag: -ruler.enable-federated-rules
+[enable_federated_rules: <boolean> | default = false]
+
+# [Experimental] Comma separated list of tenants allowed to create federated
+# rule groups. If specified, only these tenants can create federated rule
+# groups, otherwise all tenants can.
+# CLI flag: -ruler.allowed-federated-tenants
+[allowed_federated_tenants: <string> | default = ""]
+
+# [Experimental] Comma separated list of tenants that cannot create federated
+# rule groups. If specified, a tenant that would normally be allowed to create
+# federated rule groups is denied instead.
+# CLI flag: -ruler.disallowed-federated-tenants
+[disallowed_federated_tenants: <string> | default = ""]
+
 # Report query statistics for ruler queries to complete as a per user metric and
-# as an info level log message.
+# as an info level log message. When -ruler.frontend-address is configured,
+# fetched series/chunks/samples statistics are not available in the Ruler.
+# Enable -frontend.enabled-ruler-query-stats to get the statistics from the
+# Query Frontend.
 # CLI flag: -ruler.query-stats-enabled
 [query_stats_enabled: <boolean> | default = false]
 
@@ -6276,6 +6420,11 @@ thanos_engine:
   # to GOMAXPROCS / 2.
   # CLI flag: -ruler.decoding-concurrency
   [decoding_concurrency: <int> | default = 0]
+
+  # Maximum number of series processed per batch in selectors. 0 disables
+  # batching.
+  # CLI flag: -ruler.selector-batch-size
+  [selector_batch_size: <int> | default = 0]
 ```
 
 ### `ruler_storage_config`
@@ -6284,7 +6433,7 @@ The `ruler_storage_config` configures the Cortex ruler storage backend.
 
 ```yaml
 # Backend storage to use. Supported backends are: s3, gcs, azure, swift, oci,
-# filesystem, configdb, local.
+# oss, filesystem, configdb, local.
 # CLI flag: -ruler-storage.backend
 [backend: <string> | default = "s3"]
 
@@ -6614,6 +6763,24 @@ oci:
   # CLI flag: -ruler-storage.oci.request-retry-interval
   [request_retry_interval: <int> | default = 10]
 
+oss:
+  # The Alibaba Cloud OSS endpoint to connect to, e.g.
+  # oss-cn-hangzhou.aliyuncs.com.
+  # CLI flag: -ruler-storage.oss.endpoint
+  [endpoint: <string> | default = ""]
+
+  # The Alibaba Cloud OSS bucket name.
+  # CLI flag: -ruler-storage.oss.bucket
+  [bucket: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key ID.
+  # CLI flag: -ruler-storage.oss.access-key-id
+  [access_key_id: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key secret.
+  # CLI flag: -ruler-storage.oss.access-key-secret
+  [access_key_secret: <string> | default = ""]
+
 filesystem:
   # Local filesystem storage directory.
   # CLI flag: -ruler-storage.filesystem.dir
@@ -6664,7 +6831,7 @@ The `runtime_configuration_storage_config` configures the storage backend for th
 [file: <string> | default = ""]
 
 # Backend storage to use. Supported backends are: s3, gcs, azure, swift, oci,
-# filesystem.
+# oss, filesystem.
 # CLI flag: -runtime-config.backend
 [backend: <string> | default = "filesystem"]
 
@@ -6993,6 +7160,24 @@ oci:
   # The fixed interval in seconds to wait between request retry attempts.
   # CLI flag: -runtime-config.oci.request-retry-interval
   [request_retry_interval: <int> | default = 10]
+
+oss:
+  # The Alibaba Cloud OSS endpoint to connect to, e.g.
+  # oss-cn-hangzhou.aliyuncs.com.
+  # CLI flag: -runtime-config.oss.endpoint
+  [endpoint: <string> | default = ""]
+
+  # The Alibaba Cloud OSS bucket name.
+  # CLI flag: -runtime-config.oss.bucket
+  [bucket: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key ID.
+  # CLI flag: -runtime-config.oss.access-key-id
+  [access_key_id: <string> | default = ""]
+
+  # The Alibaba Cloud OSS access key secret.
+  # CLI flag: -runtime-config.oss.access-key-secret
+  [access_key_secret: <string> | default = ""]
 
 filesystem:
   # Local filesystem storage directory.

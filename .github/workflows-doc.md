@@ -11,6 +11,10 @@ If you wish to add a new CI or CD job, add it to the existing current test-build
 test-build-deploy.yml specifies a workflow that runs all Cortex continuous integration and continuous deployment jobs. The workflow is triggered on every pull request and commit to master, however the CD jobs only run when changes are merged onto master . The workflow combines both CI and CD jobs, because the CD jobs are dependent on artifacts produced the CI jobs.
 
 
+## License Check
+
+license-check.yml adds the `license-issue` label to issues and pull requests that mention any AGPL licensed project. Cortex must not take code or ideas from such a project, so a maintainer must review each labeled item. The script `scripts/license-check.sh` looks for the name of the project (see `PATTERN` in the script) in the title, the body, all comments and reviews, and the added lines of a pull request (not in `vendor/`). The workflow runs on issue, comment and pull request events, every hour for items that changed recently, and on demand with `workflow_dispatch`. It uses `pull_request_target` so that it can label pull requests from forks, but it never checks out or runs code from the pull request. To test the script locally, run `DRY_RUN=true GITHUB_REPOSITORY=cortexproject/cortex .github/workflows/scripts/license-check.sh <number>`.
+
 ## Specific Jobs
 
 | Job                    | Description                                                                                                                   | Type |

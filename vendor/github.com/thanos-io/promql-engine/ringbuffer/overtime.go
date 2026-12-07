@@ -129,7 +129,13 @@ func (r *OverTimeBuffer) SampleCount() int {
 
 func (r *OverTimeBuffer) MaxT() int64 { return r.lastTimestamp }
 
+// Empty reports whether any sample is retained for the current step range.
+func (r *OverTimeBuffer) Empty() bool { return r.firstTimestamps[0] == math.MaxInt64 }
+
 func (r *OverTimeBuffer) Push(t int64, v Value) {
+	if t <= r.stepRanges[0].mint {
+		return
+	}
 	// Set the lastSample sample for the current evaluation step.
 	r.lastTimestamp = t
 
@@ -186,9 +192,7 @@ func (r *OverTimeBuffer) Reset(mint int64, evalt int64) {
 	r.firstTimestamps[lastSample] = math.MaxInt64
 }
 
-func (r *OverTimeBuffer) ReadIntoLast(func(*Sample)) {}
-
-func (r *OverTimeBuffer) Eval(ctx context.Context, _, _ float64, _ int64) (float64, *histogram.FloatHistogram, bool, warnings.Warnings, error) {
+func (r *OverTimeBuffer) Eval(ctx context.Context, _, _ float64) (float64, *histogram.FloatHistogram, bool, warnings.Warnings, error) {
 	var warn warnings.Warnings
 
 	if r.stepStates[0].warn != nil {

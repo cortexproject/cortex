@@ -235,6 +235,31 @@ func TestOverrides_MaxChunksPerQueryFromStore(t *testing.T) {
 	assert.Equal(t, 2000000, overrides.MaxChunksPerQueryFromStore("test"))
 }
 
+func TestOverrides_EnableNativeHistograms(t *testing.T) {
+	defaults := Limits{}
+	flagext.DefaultValues(&defaults)
+	SetDefaultLimitsForYAMLUnmarshalling(defaults)
+
+	var yamlUnset, yamlDisabled, jsonUnset, jsonDisabled Limits
+	require.NoError(t, yaml.UnmarshalStrict([]byte(`ingestion_rate: 1`), &yamlUnset))
+	require.NoError(t, yaml.UnmarshalStrict([]byte(`enable_native_histograms: false`), &yamlDisabled))
+	require.NoError(t, json.Unmarshal([]byte(`{"ingestion_rate": 1}`), &jsonUnset))
+	require.NoError(t, json.Unmarshal([]byte(`{"enable_native_histograms": false}`), &jsonDisabled))
+
+	overrides := NewOverrides(defaults, newMockTenantLimits(map[string]*Limits{
+		"yaml-unset":    &yamlUnset,
+		"yaml-disabled": &yamlDisabled,
+		"json-unset":    &jsonUnset,
+		"json-disabled": &jsonDisabled,
+	}))
+
+	assert.True(t, overrides.EnableNativeHistograms("no-override"))
+	assert.True(t, overrides.EnableNativeHistograms("yaml-unset"))
+	assert.False(t, overrides.EnableNativeHistograms("yaml-disabled"))
+	assert.True(t, overrides.EnableNativeHistograms("json-unset"))
+	assert.False(t, overrides.EnableNativeHistograms("json-disabled"))
+}
+
 func TestOverridesManager_GetOverrides(t *testing.T) {
 	tenantLimits := map[string]*Limits{}
 
@@ -943,23 +968,6 @@ func TestCompileQueryPriorityRegex(t *testing.T) {
 	require.Nil(t, l.QueryPriority.Priorities[0].QueryAttributes[0].CompiledRegex)
 }
 
-func TestEvaluationDelayHigherThanRulerQueryOffset(t *testing.T) {
-	tenant := "tenant"
-	evaluationDelay := time.Duration(10)
-	tenantLimits := map[string]*Limits{
-		tenant: {
-			RulerQueryOffset:     5,
-			RulerEvaluationDelay: model.Duration(evaluationDelay),
-		},
-	}
-
-	defaults := Limits{}
-	ov := NewOverrides(defaults, newMockTenantLimits(tenantLimits))
-
-	rulerQueryOffset := ov.RulerQueryOffset(tenant)
-	assert.Equal(t, evaluationDelay, rulerQueryOffset)
-}
-
 func TestLimitsPerLabelSetsForSeries(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -1069,19 +1077,19 @@ func TestLimits_ValidateQueryLimits(t *testing.T) {
 			closeIdleTSDBTimeout:                   0,
 			expectedError:                          "",
 		},
-		"invalid: queryIngestersWithin >= closeIdleTSDBTimeout": {
+		"valid: queryIngestersWithin == closeIdleTSDBTimeout": {
 			queryIngestersWithin:                   25 * time.Hour,
 			queryStoreAfter:                        24 * time.Hour,
 			shuffleShardingIngestersLookbackPeriod: 25 * time.Hour,
 			closeIdleTSDBTimeout:                   25 * time.Hour,
-			expectedError:                          "query_ingesters_within (25h0m0s) must be less than close_idle_tsdb_timeout (25h0m0s)",
+			expectedError:                          "",
 		},
 		"invalid: queryIngestersWithin > closeIdleTSDBTimeout": {
 			queryIngestersWithin:                   26 * time.Hour,
 			queryStoreAfter:                        24 * time.Hour,
 			shuffleShardingIngestersLookbackPeriod: 26 * time.Hour,
 			closeIdleTSDBTimeout:                   25 * time.Hour,
-			expectedError:                          "query_ingesters_within (26h0m0s) must be less than close_idle_tsdb_timeout (25h0m0s)",
+			expectedError:                          "query_ingesters_within (26h0m0s) must be less than or equal to close_idle_tsdb_timeout (25h0m0s)",
 		},
 		"invalid: queryStoreAfter >= queryIngestersWithin": {
 			queryIngestersWithin:                   24 * time.Hour,
@@ -1103,6 +1111,27 @@ func TestLimits_ValidateQueryLimits(t *testing.T) {
 			shuffleShardingIngestersLookbackPeriod: 20 * time.Hour,
 			closeIdleTSDBTimeout:                   26 * time.Hour,
 			expectedError:                          "shuffle_sharding_ingesters_lookback_period (20h0m0s) is less than query_store_after (24h0m0s)",
+		},
+		"invalid: closeIdleTSDBTimeout < queryStoreAfter with queryIngestersWithin disabled": {
+			queryIngestersWithin:                   0,
+			queryStoreAfter:                        12 * time.Hour,
+			shuffleShardingIngestersLookbackPeriod: 0,
+			closeIdleTSDBTimeout:                   1 * time.Hour,
+			expectedError:                          "close_idle_tsdb_timeout (1h0m0s) must be greater than or equal to query_store_after (12h0m0s)",
+		},
+		"boundary: closeIdleTSDBTimeout == queryStoreAfter with queryIngestersWithin disabled": {
+			queryIngestersWithin:                   0,
+			queryStoreAfter:                        12 * time.Hour,
+			shuffleShardingIngestersLookbackPeriod: 0,
+			closeIdleTSDBTimeout:                   12 * time.Hour,
+			expectedError:                          "",
+		},
+		"valid: closeIdleTSDBTimeout with queryIngestersWithin and queryStoreAfter disabled": {
+			queryIngestersWithin:                   0,
+			queryStoreAfter:                        0,
+			shuffleShardingIngestersLookbackPeriod: 0,
+			closeIdleTSDBTimeout:                   1 * time.Hour,
+			expectedError:                          "",
 		},
 		"valid: shuffleShardingLookback between queryStoreAfter and queryIngestersWithin": {
 			queryIngestersWithin:                   25 * time.Hour,
@@ -1154,9 +1183,10 @@ func TestLimits_ValidateQueryLimits(t *testing.T) {
 				QueryIngestersWithin:                   model.Duration(testData.queryIngestersWithin),
 				QueryStoreAfter:                        model.Duration(testData.queryStoreAfter),
 				ShuffleShardingIngestersLookbackPeriod: model.Duration(testData.shuffleShardingIngestersLookbackPeriod),
+				CloseIdleTSDBTimeout:                   model.Duration(testData.closeIdleTSDBTimeout),
 			}
 
-			err := limits.ValidateQueryLimits("test-tenant", testData.closeIdleTSDBTimeout)
+			err := limits.ValidateQueryLimits("test-tenant")
 
 			if testData.expectedError == "" {
 				assert.NoError(t, err, "expected no error but got: %v", err)
@@ -1254,16 +1284,16 @@ func TestQueryLimits_TenantOverridesValidation(t *testing.T) {
 			tenantID:      "invalid-tenant",
 			expectedError: "query_store_after (25h0m0s) must be less than query_ingesters_within (24h0m0s)",
 		},
-		"invalid tenant: queryIngestersWithin >= closeIdleTSDBTimeout": {
+		"invalid tenant: queryIngestersWithin > closeIdleTSDBTimeout": {
 			tenantLimits: map[string]*Limits{
 				"invalid-tenant": {
-					QueryIngestersWithin:                   model.Duration(26 * time.Hour),
+					QueryIngestersWithin:                   model.Duration(27 * time.Hour),
 					QueryStoreAfter:                        model.Duration(24 * time.Hour),
-					ShuffleShardingIngestersLookbackPeriod: model.Duration(26 * time.Hour),
+					ShuffleShardingIngestersLookbackPeriod: model.Duration(27 * time.Hour),
 				},
 			},
 			tenantID:      "invalid-tenant",
-			expectedError: "query_ingesters_within (26h0m0s) must be less than close_idle_tsdb_timeout (26h0m0s)",
+			expectedError: "query_ingesters_within (27h0m0s) must be less than or equal to close_idle_tsdb_timeout (26h0m0s)",
 		},
 		"invalid tenant: shuffleShardingLookback < queryStoreAfter": {
 			tenantLimits: map[string]*Limits{
@@ -1280,8 +1310,10 @@ func TestQueryLimits_TenantOverridesValidation(t *testing.T) {
 
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			limits := testData.tenantLimits[testData.tenantID]
-			err := limits.ValidateQueryLimits(testData.tenantID, closeIdleTSDBTimeout)
+			// The tenant inherits close_idle_tsdb_timeout from the defaults.
+			limits := *testData.tenantLimits[testData.tenantID]
+			limits.CloseIdleTSDBTimeout = model.Duration(closeIdleTSDBTimeout)
+			err := limits.ValidateQueryLimits(testData.tenantID)
 
 			if testData.expectedError == "" {
 				assert.NoError(t, err, "expected no error but got: %v", err)
@@ -1294,4 +1326,78 @@ func TestQueryLimits_TenantOverridesValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQueryLimits_PerTenantCloseIdleTSDBTimeout(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		tenantCloseIdleTSDBTimeout time.Duration
+		queryIngestersWithin       time.Duration
+		expectedError              string
+	}{
+		"tenant override allows larger query_ingesters_within": {
+			tenantCloseIdleTSDBTimeout: 30 * time.Hour,
+			queryIngestersWithin:       27 * time.Hour,
+			expectedError:              "",
+		},
+		"tenant override allows query_ingesters_within equal to close_idle_tsdb_timeout": {
+			tenantCloseIdleTSDBTimeout: 28 * time.Hour,
+			queryIngestersWithin:       28 * time.Hour,
+			expectedError:              "",
+		},
+		"tenant override is validated against its own close_idle_tsdb_timeout": {
+			tenantCloseIdleTSDBTimeout: 28 * time.Hour,
+			queryIngestersWithin:       29 * time.Hour,
+			expectedError:              "query_ingesters_within (29h0m0s) must be less than or equal to close_idle_tsdb_timeout (28h0m0s)",
+		},
+		"zero close_idle_tsdb_timeout skips validation": {
+			tenantCloseIdleTSDBTimeout: 0,
+			queryIngestersWithin:       100 * time.Hour,
+			expectedError:              "",
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			limits := Limits{
+				QueryIngestersWithin: model.Duration(testData.queryIngestersWithin),
+				CloseIdleTSDBTimeout: model.Duration(testData.tenantCloseIdleTSDBTimeout),
+			}
+
+			err := limits.ValidateQueryLimits("test-tenant")
+
+			if testData.expectedError == "" {
+				assert.NoError(t, err, "expected no error but got: %v", err)
+			} else {
+				assert.Error(t, err, "expected error but got none")
+				if err != nil {
+					assert.Contains(t, err.Error(), testData.expectedError, "error message mismatch")
+				}
+			}
+		})
+	}
+}
+
+func TestCloseIdleTSDBTimeout_OverridesAccessor(t *testing.T) {
+	t.Parallel()
+
+	tenantLimits := map[string]*Limits{
+		"tenant-with-override": {
+			CloseIdleTSDBTimeout: model.Duration(30 * time.Hour),
+		},
+		"tenant-with-zero": {
+			CloseIdleTSDBTimeout: 0,
+		},
+	}
+
+	defaults := Limits{
+		CloseIdleTSDBTimeout: 0,
+	}
+
+	ov := NewOverrides(defaults, newMockTenantLimits(tenantLimits))
+
+	assert.Equal(t, 30*time.Hour, ov.CloseIdleTSDBTimeout("tenant-with-override"))
+	assert.Equal(t, time.Duration(0), ov.CloseIdleTSDBTimeout("tenant-with-zero"))
+	assert.Equal(t, time.Duration(0), ov.CloseIdleTSDBTimeout("unknown-tenant"))
 }

@@ -1271,13 +1271,15 @@ func (i *Ingester) updateActiveSeries(ctx context.Context) {
 		trackers := i.limits.ActiveSeriesTrackers(userID)
 		userDB.trackerCounter.updateConfig(ctx, userDB.db, trackers)
 
+		// UpdateMetric takes the state lock itself, only around its gauge writes.
+		if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
+			level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
+		}
+
 		userDB.updateMetricsIfOpen(func() {
 			i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.Active()))
 			i.metrics.activeNHSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.ActiveNativeHistogram()))
 			i.metrics.headMetricNamesPerUser.WithLabelValues(userID).Set(float64(userDB.seriesInMetric.ActiveMetricNames()))
-			if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
-				level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
-			}
 			userDB.trackerCounter.updateMetrics(i.metrics.activeSeriesPerTracker, userID, trackers)
 		})
 	}

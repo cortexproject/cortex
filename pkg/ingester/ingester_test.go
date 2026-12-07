@@ -257,6 +257,72 @@ func TestIngesterDeletionRace(t *testing.T) {
 	})
 }
 
+// The per-labelset backfill scans the head index, so it must not hold the TSDB state lock:
+// a state change waiting behind it would block the tenant's pushes and queries.
+func TestLabelSetCounter_UpdateMetricBackfillsWithoutStateLock(t *testing.T) {
+	limits := defaultLimitsTestConfig()
+	limits.LimitsPerLabelSet = []validation.LimitsPerLabelSet{
+		{LabelSet: labels.FromStrings("label1", "value1"), Limits: validation.LimitsPerLabelSetEntry{MaxSeries: 10}},
+	}
+	b, err := json.Marshal(limits)
+	require.NoError(t, err)
+	require.NoError(t, limits.UnmarshalJSON(b))
+	tenantLimits := newMockTenantLimits(map[string]*validation.Limits{userID: &limits})
+
+	r := prometheus.NewRegistry()
+	i, err := prepareIngesterWithBlocksStorageAndLimits(t, defaultIngesterTestConfig(t), limits, tenantLimits, "", r)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i))
+	})
+	test.Poll(t, time.Second, ring.ACTIVE, func() any {
+		return i.lifecycler.GetState()
+	})
+
+	ctx := user.InjectOrgID(context.Background(), userID)
+	req, _ := mockWriteRequest(t, labels.FromStrings("__name__", "test", "label1", "value1"), 1, util.TimeToMillis(time.Now()))
+	_, err = i.Push(ctx, req)
+	require.NoError(t, err)
+
+	db, err := i.getTSDB(userID)
+	require.NoError(t, err)
+	forgetTrackedLabelSets := func() {
+		for _, s := range db.labelSetCounter.shards {
+			s.Lock()
+			clear(s.valuesCounter)
+			s.Unlock()
+		}
+	}
+
+	// With the state write lock held, collecting the gauge values, backfill included, still finishes.
+	forgetTrackedLabelSets()
+	db.stateMtx.Lock()
+	done := make(chan error, 1)
+	go func() {
+		var updates []labelSetGaugeUpdate
+		done <- db.labelSetCounter.collectGaugeUpdates(context.Background(), db, &updates)
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		db.stateMtx.Unlock()
+		t.Fatal("labelset backfill waited for the TSDB state lock")
+	}
+	db.stateMtx.Unlock()
+
+	// A closed TSDB gets no labelset gauges back.
+	forgetTrackedLabelSets()
+	ok, _ := db.casState(active, closed)
+	require.True(t, ok)
+	t.Cleanup(func() { db.casState(closed, active) })
+	i.metrics.usagePerLabelSet.Reset()
+	i.metrics.limitsPerLabelSet.Reset()
+	require.NoError(t, db.labelSetCounter.UpdateMetric(context.Background(), db, i.metrics))
+	require.NoError(t, testutil.GatherAndCompare(r, strings.NewReader(""), "cortex_ingester_usage_per_labelset", "cortex_ingester_limits_per_labelset"))
+}
+
 func TestIngesterPerLabelsetLimitExceeded(t *testing.T) {
 	limits := defaultLimitsTestConfig()
 	limits.EnableNativeHistograms = true

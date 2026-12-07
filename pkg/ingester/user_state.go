@@ -255,7 +255,36 @@ func (m *labelSetCounter) decreaseSeriesLabelSet(u *userTSDB, metric labels.Labe
 	}
 }
 
+// labelSetGaugeUpdate is one change UpdateMetric makes to the per-labelset gauges.
+type labelSetGaugeUpdate struct {
+	lbls   string
+	usage  float64
+	limit  float64
+	delete bool
+}
+
+// UpdateMetric refreshes the per-labelset gauges. Counts, including any backfill from the head
+// index, are computed before the gauges are written under the TSDB state lock, so a backfill
+// does not hold the state lock.
 func (m *labelSetCounter) UpdateMetric(ctx context.Context, u *userTSDB, metrics *ingesterMetrics) error {
+	var updates []labelSetGaugeUpdate
+	err := m.collectGaugeUpdates(ctx, u, &updates)
+
+	u.updateMetricsIfOpen(func() {
+		for _, up := range updates {
+			if up.delete {
+				metrics.usagePerLabelSet.DeleteLabelValues(u.userID, "max_series", up.lbls)
+				metrics.limitsPerLabelSet.DeleteLabelValues(u.userID, "max_series", up.lbls)
+				continue
+			}
+			metrics.usagePerLabelSet.WithLabelValues(u.userID, "max_series", up.lbls).Set(up.usage)
+			metrics.limitsPerLabelSet.WithLabelValues(u.userID, "max_series", up.lbls).Set(up.limit)
+		}
+	})
+	return err
+}
+
+func (m *labelSetCounter) collectGaugeUpdates(ctx context.Context, u *userTSDB, updates *[]labelSetGaugeUpdate) error {
 	currentLbsLimitHash := map[uint64]validation.LimitsPerLabelSet{}
 	limits := m.limiter.limits.LimitsPerLabelSet(u.userID)
 	for _, l := range limits {
@@ -270,8 +299,7 @@ func (m *labelSetCounter) UpdateMetric(ctx context.Context, u *userTSDB, metrics
 			lbls := entry.labels.String()
 			// This limit no longer exists
 			if _, ok := currentLbsLimitHash[h]; !ok {
-				metrics.usagePerLabelSet.DeleteLabelValues(u.userID, "max_series", lbls)
-				metrics.limitsPerLabelSet.DeleteLabelValues(u.userID, "max_series", lbls)
+				*updates = append(*updates, labelSetGaugeUpdate{lbls: lbls, delete: true})
 				if entry.labels.Len() > 0 {
 					nonDefaultPartitionChanged = true
 				}
@@ -280,8 +308,7 @@ func (m *labelSetCounter) UpdateMetric(ctx context.Context, u *userTSDB, metrics
 			// Delay exposing default partition metrics from current label limits as if
 			// another label set is added or removed then we need to backfill default partition again.
 			if entry.labels.Len() > 0 {
-				metrics.usagePerLabelSet.WithLabelValues(u.userID, "max_series", lbls).Set(float64(entry.count))
-				metrics.limitsPerLabelSet.WithLabelValues(u.userID, "max_series", lbls).Set(float64(currentLbsLimitHash[h].Limits.MaxSeries))
+				*updates = append(*updates, labelSetGaugeUpdate{lbls: lbls, usage: float64(entry.count), limit: float64(currentLbsLimitHash[h].Limits.MaxSeries)})
 				delete(currentLbsLimitHash, h)
 			}
 		}
@@ -314,9 +341,7 @@ func (m *labelSetCounter) UpdateMetric(ctx context.Context, u *userTSDB, metrics
 		if err != nil {
 			return err
 		}
-		lbls := l.LabelSet.String()
-		metrics.usagePerLabelSet.WithLabelValues(u.userID, "max_series", lbls).Set(float64(count))
-		metrics.limitsPerLabelSet.WithLabelValues(u.userID, "max_series", lbls).Set(float64(l.Limits.MaxSeries))
+		*updates = append(*updates, labelSetGaugeUpdate{lbls: l.LabelSet.String(), usage: float64(count), limit: float64(l.Limits.MaxSeries)})
 	}
 
 	return nil

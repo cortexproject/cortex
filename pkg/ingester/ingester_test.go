@@ -6290,6 +6290,56 @@ func TestIngesterCompactAndCloseIdleTSDB(t *testing.T) {
     `), metricsToCheck...))
 }
 
+// Closing a TSDB deletes the tenant's metrics before the tenant is removed from the ingester.
+// A periodic update running in between must not export them again, or they are never deleted.
+func TestIngester_PeriodicMetricsUpdateSkipsClosedTSDB(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.LifecyclerConfig.JoinAfter = 0
+	cfg.ActiveQueriedSeriesMetricsEnabled = true
+	cfg.HeadQueriedSeriesMetricsEnabled = true
+
+	r := prometheus.NewRegistry()
+	i, err := prepareIngesterWithBlocksStorage(t, cfg, r)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	t.Cleanup(func() {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), i))
+	})
+	test.Poll(t, 1*time.Second, ring.ACTIVE, func() any {
+		return i.lifecycler.GetState()
+	})
+
+	perUserGauges := []string{
+		"cortex_ingester_active_series",
+		"cortex_ingester_active_native_histogram_series",
+		"cortex_ingester_head_metric_names",
+		"cortex_ingester_active_queried_series",
+		"cortex_ingester_queried_head_series",
+	}
+	updateMetrics := func() {
+		ctx := context.Background()
+		i.updateActiveSeries(ctx)
+		i.updateActiveQueriedSeries(ctx)
+		i.updateHeadQueriedMetrics(ctx)
+	}
+
+	pushSingleSampleWithMetadata(t, i)
+	updateMetrics()
+	require.Equal(t, 1.0, testutil.ToFloat64(i.metrics.activeSeriesPerUser.WithLabelValues(userID)))
+
+	// Reproduce the state closeAndDeleteUserTSDBIfIdle leaves between deleting the tenant's
+	// metrics and removing its TSDB from TSDBState.dbs.
+	db, err := i.getTSDB(userID)
+	require.NoError(t, err)
+	ok, _ := db.casState(active, closed)
+	require.True(t, ok)
+	t.Cleanup(func() { db.casState(closed, active) })
+	i.metrics.deletePerUserMetrics(userID)
+
+	updateMetrics()
+	require.NoError(t, testutil.GatherAndCompare(r, strings.NewReader(""), perUserGauges...))
+}
+
 // closeIdleTSDBTestConfig returns an ingester config that compacts, ships and checks idle TSDBs
 // every closeIdleInterval, so that a test can observe the close-idle loop within seconds.
 func closeIdleTSDBTestConfig(t *testing.T, closeIdleInterval time.Duration) Config {

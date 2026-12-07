@@ -17,6 +17,7 @@ import (
 	promutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -2107,4 +2108,199 @@ func TestQuerier_SkipsVerticalShardThatCannotMatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeSampleSeries struct {
+	lbls    labels.Labels
+	samples []int64
+}
+
+type fakeLabelsAndSampleQueryable struct {
+	labelNames  []string
+	labelValues map[string][]string
+	series      []fakeSampleSeries
+	selectCalls int
+}
+
+func (f *fakeLabelsAndSampleQueryable) UseQueryable(_ time.Time, _ string, _, _ int64) bool {
+	return true
+}
+
+func (f *fakeLabelsAndSampleQueryable) Querier(mint, maxt int64) (storage.Querier, error) {
+	return &fakeLabelsAndSampleQuerier{parent: f, mint: mint, maxt: maxt}, nil
+}
+
+type fakeLabelsAndSampleQuerier struct {
+	parent     *fakeLabelsAndSampleQueryable
+	mint, maxt int64
+}
+
+func (q *fakeLabelsAndSampleQuerier) LabelValues(_ context.Context, name string, _ *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return append([]string(nil), q.parent.labelValues[name]...), nil, nil
+}
+
+func (q *fakeLabelsAndSampleQuerier) LabelNames(_ context.Context, _ *storage.LabelHints, _ ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return append([]string(nil), q.parent.labelNames...), nil, nil
+}
+
+func (q *fakeLabelsAndSampleQuerier) Close() error { return nil }
+
+func (q *fakeLabelsAndSampleQuerier) Select(_ context.Context, _ bool, _ *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
+	q.parent.selectCalls++
+	var matched []storage.Series
+	for _, s := range q.parent.series {
+		ok := true
+		for _, m := range matchers {
+			if !m.Matches(s.lbls.Get(m.Name)) {
+				ok = false
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		samples := append([]int64(nil), s.samples...)
+		matched = append(matched, &storage.SeriesEntry{
+			Lset: s.lbls,
+			SampleIteratorFn: func(_ chunkenc.Iterator) chunkenc.Iterator {
+				return &fakeChunkIterator{timestamps: samples, idx: -1}
+			},
+		})
+	}
+	return series.NewConcreteSeriesSet(true, matched)
+}
+
+type fakeChunkIterator struct {
+	timestamps []int64
+	idx        int
+}
+
+func (f *fakeChunkIterator) Next() chunkenc.ValueType {
+	f.idx++
+	if f.idx >= len(f.timestamps) {
+		return chunkenc.ValNone
+	}
+	return chunkenc.ValFloat
+}
+
+func (f *fakeChunkIterator) Seek(t int64) chunkenc.ValueType {
+	if f.idx < 0 {
+		f.idx = 0
+	}
+	for f.idx < len(f.timestamps) && f.timestamps[f.idx] < t {
+		f.idx++
+	}
+	if f.idx >= len(f.timestamps) {
+		return chunkenc.ValNone
+	}
+	return chunkenc.ValFloat
+}
+
+func (f *fakeChunkIterator) At() (int64, float64) { return f.timestamps[f.idx], 1 }
+func (f *fakeChunkIterator) AtHistogram(*histogram.Histogram) (int64, *histogram.Histogram) {
+	return f.timestamps[f.idx], nil
+}
+func (f *fakeChunkIterator) AtFloatHistogram(*histogram.FloatHistogram) (int64, *histogram.FloatHistogram) {
+	return f.timestamps[f.idx], nil
+}
+func (f *fakeChunkIterator) AtT() int64 { return f.timestamps[f.idx] }
+func (f *fakeChunkIterator) Err() error { return nil }
+
+func TestQuerier_LabelQueries_ExplicitStartZero(t *testing.T) {
+	t.Parallel()
+
+	var cfg Config
+	flagext.DefaultValues(&cfg)
+	cfg.ActiveQueryTrackerDir = ""
+
+	limits := DefaultLimitsConfig()
+	overrides := validation.NewOverrides(limits, nil)
+
+	distributor := &MockDistributor{}
+	distributor.On("LabelNamesStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"__name__"}, nil)
+	distributor.On("LabelValuesForLabelNameStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"head_metric"}, nil)
+
+	storeQ := &fakeLabelsAndSampleQueryable{
+		labelNames:  []string{"__name__", "store_label"},
+		labelValues: map[string][]string{"__name__": {"store_metric"}},
+	}
+
+	distributorQueryable := newDistributorQueryable(distributor, cfg.IngesterLabelNamesWithMatchers, batch.NewChunkMergeIterator, nil, 1, overrides, nil)
+	queryable := NewQueryable(distributorQueryable, []QueryableWithFilter{storeQ}, cfg, overrides, nil, log.NewNopLogger(), nil)
+	ctx := user.InjectOrgID(context.Background(), "test")
+
+	// Explicit start=0, end=1000 must still query stores (not fall into the omitted-start shortcut).
+	q, err := queryable.Querier(0, 1000)
+	require.NoError(t, err)
+
+	names, _, err := q.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "store_label"}, names)
+
+	vals, _, err := q.LabelValues(ctx, "__name__", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"head_metric", "store_metric"}, vals)
+
+	// Negative start (omitted start in Prometheus API) with max_query_lookback=0 still uses ingester-only path.
+	qOmitted, err := queryable.Querier(-1, 1000)
+	require.NoError(t, err)
+	names, _, err = qOmitted.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__"}, names)
+}
+
+func TestQuerier_LabelsExactTimeRange(t *testing.T) {
+	t.Parallel()
+
+	var cfg Config
+	flagext.DefaultValues(&cfg)
+	cfg.ActiveQueryTrackerDir = ""
+	cfg.LabelsExactTimeRange = true
+
+	limits := DefaultLimitsConfig()
+	overrides := validation.NewOverrides(limits, nil)
+
+	// Both series live in the same block/head overlapping [1000, 2000],
+	// but only "in_range" has a sample within [1000, 2000].
+	storeQ := &fakeLabelsAndSampleQueryable{
+		labelNames:  []string{"__name__", "in_only", "out_only"},
+		labelValues: map[string][]string{"env": {"in_env", "out_env"}},
+		series: []fakeSampleSeries{
+			{
+				lbls:    labels.FromStrings("__name__", "m_out", "env", "out_env", "out_only", "1"),
+				samples: []int64{500, 2500},
+			},
+			{
+				lbls:    labels.FromStrings("__name__", "m_in", "env", "in_env", "in_only", "1"),
+				samples: []int64{500, 1500, 2500},
+			},
+		},
+	}
+	distributorQ := &fakeLabelsAndSampleQueryable{}
+	queryable := NewQueryable(distributorQ, []QueryableWithFilter{storeQ}, cfg, overrides, nil, log.NewNopLogger(), nil)
+	ctx := user.InjectOrgID(context.Background(), "test")
+
+	q, err := queryable.Querier(1000, 2000)
+	require.NoError(t, err)
+
+	names, _, err := q.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "env", "in_only"}, names)
+
+	vals, _, err := q.LabelValues(ctx, "env", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"in_env"}, vals)
+
+	// Respects matchers and limit.
+	vals, _, err = q.LabelValues(ctx, "__name__", &storage.LabelHints{Limit: 1}, labels.MustNewMatcher(labels.MatchEqual, "env", "in_env"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"m_in"}, vals)
+
+	// Omitted start (mint < 0) keeps fast metadata-only path without calling Select.
+	prevCalls := storeQ.selectCalls
+	qOmitted, err := queryable.Querier(-1, 2000)
+	require.NoError(t, err)
+	_, _, err = qOmitted.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, prevCalls, storeQ.selectCalls)
 }

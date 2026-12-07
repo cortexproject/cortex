@@ -3710,6 +3710,68 @@ func Test_Ingester_LabelValues(t *testing.T) {
 
 }
 
+func Test_Ingester_MetadataStrictTimeRange(t *testing.T) {
+	series := []struct {
+		lbls      labels.Labels
+		value     float64
+		timestamp int64
+	}{
+		{labels.FromStrings("__name__", "test_1", "env", "prod"), 1, 100000},
+		{labels.FromStrings("__name__", "test_2", "env", "staging"), 2, 200000},
+	}
+
+	cfg := defaultIngesterTestConfig(t)
+	cfg.MetadataStrictTimeRange = true
+
+	i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+
+	test.Poll(t, 1*time.Second, ring.ACTIVE, func() any {
+		return i.lifecycler.GetState()
+	})
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	for _, s := range series {
+		req, _ := mockWriteRequest(t, s.lbls, s.value, s.timestamp)
+		_, err := i.Push(ctx, req)
+		require.NoError(t, err)
+	}
+
+	// Completely before TSDB min time (queryIngestersWithin == 0): strict mode must return empty.
+	lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+		StartTimestampMs: 100,
+		EndTimestampMs:   1000,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, lnRes.LabelNames)
+
+	lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
+		LabelName:        "env",
+		StartTimestampMs: 100,
+		EndTimestampMs:   1000,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, lvRes.LabelValues)
+
+	// Overlapping TSDB head range: returns labels from head.
+	lnRes, err = i.LabelNames(ctx, &client.LabelNamesRequest{
+		StartTimestampMs: 90000,
+		EndTimestampMs:   210000,
+	})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"__name__", "env"}, lnRes.LabelNames)
+
+	lvRes, err = i.LabelValues(ctx, &client.LabelValuesRequest{
+		LabelName:        "env",
+		StartTimestampMs: 90000,
+		EndTimestampMs:   210000,
+	})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"prod", "staging"}, lvRes.LabelValues)
+}
+
 func Test_Ingester_LabelValue_MaxInflightQueryRequest(t *testing.T) {
 	cfg := defaultIngesterTestConfig(t)
 	cfg.DefaultLimits.MaxInflightQueryRequests = 1

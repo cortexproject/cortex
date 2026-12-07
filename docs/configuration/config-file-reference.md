@@ -3146,6 +3146,16 @@ The `compactor_config` configures the compactor for the blocks storage.
 # CLI flag: -compactor.compaction-concurrency
 [compaction_concurrency: <int> | default = 1]
 
+# How long to let a compaction that is already running finish once shutdown has
+# been requested, before cancelling it. As soon as shutdown is requested the
+# compactor stops planning new compaction groups and stops picking up further
+# tenants, regardless of this setting. 0 cancels the running compaction
+# immediately, discarding the work it has done so far. A compaction is only
+# allowed to finish if the process is given at least this long to terminate, so
+# this value should be below the deployment's termination grace period.
+# CLI flag: -compactor.compaction-drain-timeout
+[compaction_drain_timeout: <duration> | default = 0s]
+
 # How frequently compactor should run blocks cleanup and maintenance, as well as
 # update the bucket index.
 # CLI flag: -compactor.cleanup-interval
@@ -4260,6 +4270,14 @@ lifecycler:
 # limits that are divided across ingesters.
 # CLI flag: -ingester.use-ring-ownership-for-limits
 [use_ring_ownership_for_limits: <boolean> | default = false]
+
+# Experimental: Check the per-user series limit against the head series whose
+# tokens are in the ranges this ingester owns, instead of every head series, so
+# series that moved to other ingesters stop counting before head compaction
+# removes them. Only effective with -ingester.use-ring-ownership-for-limits and
+# -distributor.shard-by-all-labels.
+# CLI flag: -ingester.owned-series-limit-enabled
+[owned_series_limit_enabled: <boolean> | default = false]
 
 instance_limits:
   # Max ingestion rate (samples/sec) that ingester will accept. This limit is

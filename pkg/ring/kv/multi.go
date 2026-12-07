@@ -295,6 +295,12 @@ func (m *MultiClient) Get(ctx context.Context, key string) (any, error) {
 	return kv.client.Get(ctx, key)
 }
 
+// GetInstance is a part of the kv.Client interface. Like Get, it reads the primary store.
+func (m *MultiClient) GetInstance(ctx context.Context, key, instanceID string) (any, error) {
+	_, kv := m.getPrimaryClient()
+	return kv.client.GetInstance(ctx, key, instanceID)
+}
+
 // Delete is a part of the kv.Client interface.
 func (m *MultiClient) Delete(ctx context.Context, key string) error {
 	_, kv := m.getPrimaryClient()

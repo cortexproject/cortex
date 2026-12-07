@@ -259,7 +259,7 @@ func TestIngesterDeletionRace(t *testing.T) {
 
 // The per-labelset backfill scans the head index, so it must not hold the TSDB state lock:
 // a state change waiting behind it would block the tenant's pushes and queries.
-func TestLabelSetCounter_UpdateMetricBackfillsWithoutStateLock(t *testing.T) {
+func TestIngester_UpdateActiveSeriesBackfillsLabelSetsWithoutStateLock(t *testing.T) {
 	limits := defaultLimitsTestConfig()
 	limits.LimitsPerLabelSet = []validation.LimitsPerLabelSet{
 		{LabelSet: labels.FromStrings("label1", "value1"), Limits: validation.LimitsPerLabelSetEntry{MaxSeries: 10}},
@@ -287,39 +287,42 @@ func TestLabelSetCounter_UpdateMetricBackfillsWithoutStateLock(t *testing.T) {
 
 	db, err := i.getTSDB(userID)
 	require.NoError(t, err)
-	forgetTrackedLabelSets := func() {
-		for _, s := range db.labelSetCounter.shards {
-			s.Lock()
-			clear(s.valuesCounter)
-			s.Unlock()
-		}
+	limitHash := db.limiter.limits.LimitsPerLabelSet(userID)[0].Hash
+	shard := db.labelSetCounter.shards[util.HashFP(model.Fingerprint(limitHash))%numMetricCounterShards]
+	tracked := func() bool {
+		shard.RLock()
+		defer shard.RUnlock()
+		_, ok := shard.valuesCounter[limitHash]
+		return ok
+	}
+	untrack := func() {
+		shard.Lock()
+		delete(shard.valuesCounter, limitHash)
+		shard.Unlock()
 	}
 
-	// With the state write lock held, collecting the gauge values, backfill included, still finishes.
-	forgetTrackedLabelSets()
+	// Hold the state write lock, as a pending state change would, and check the backfill still runs.
+	untrack()
 	db.stateMtx.Lock()
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		var updates []labelSetGaugeUpdate
-		done <- db.labelSetCounter.collectGaugeUpdates(context.Background(), db, &updates)
+		i.updateActiveSeries(context.Background())
+		close(done)
 	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		db.stateMtx.Unlock()
-		t.Fatal("labelset backfill waited for the TSDB state lock")
-	}
+	backfilled := assert.Eventually(t, tracked, 5*time.Second, 10*time.Millisecond, "labelset backfill waited for the TSDB state lock")
 	db.stateMtx.Unlock()
+	<-done
+	require.True(t, backfilled)
+	require.Equal(t, 1.0, testutil.ToFloat64(i.metrics.usagePerLabelSet.WithLabelValues(userID, "max_series", `{label1="value1"}`)))
 
 	// A closed TSDB gets no labelset gauges back.
-	forgetTrackedLabelSets()
+	untrack()
 	ok, _ := db.casState(active, closed)
 	require.True(t, ok)
 	t.Cleanup(func() { db.casState(closed, active) })
-	i.metrics.usagePerLabelSet.Reset()
-	i.metrics.limitsPerLabelSet.Reset()
-	require.NoError(t, db.labelSetCounter.UpdateMetric(context.Background(), db, i.metrics))
+	i.metrics.deletePerUserMetrics(userID)
+	i.updateActiveSeries(context.Background())
+	require.True(t, tracked())
 	require.NoError(t, testutil.GatherAndCompare(r, strings.NewReader(""), "cortex_ingester_usage_per_labelset", "cortex_ingester_limits_per_labelset"))
 }
 

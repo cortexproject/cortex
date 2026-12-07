@@ -263,9 +263,8 @@ type labelSetGaugeUpdate struct {
 	delete bool
 }
 
-// UpdateMetric refreshes the per-labelset gauges. Counts, including any backfill from the head
-// index, are computed before the gauges are written under the TSDB state lock, so a backfill
-// does not hold the state lock.
+// UpdateMetric refreshes the per-labelset gauges. Counts, backfill included, are computed
+// without the TSDB state lock, which is held only to write the gauges.
 func (m *labelSetCounter) UpdateMetric(ctx context.Context, u *userTSDB, metrics *ingesterMetrics) error {
 	var updates []labelSetGaugeUpdate
 	err := m.collectGaugeUpdates(ctx, u, &updates)

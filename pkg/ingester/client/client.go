@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/opentracing/opentracing-go"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,6 +25,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/util/grpcclient"
 	"github.com/cortexproject/cortex/pkg/util/grpcencoding/snappyblock"
+	util_log "github.com/cortexproject/cortex/pkg/util/log"
 	"github.com/cortexproject/cortex/pkg/util/users"
 )
 
@@ -117,7 +119,8 @@ func (c *closableHealthAndIngesterClient) PushStreamConnection(ctx context.Conte
 		}
 
 		if err := cortexpb.InjectSpanIntoStreamWriteRequest(opentracing.GlobalTracer(), opentracing.SpanFromContext(ctx), streamReq); err != nil {
-			return nil, err
+			// Tracing must not fail the write: send the request without the trace context.
+			level.Warn(util_log.WithContext(ctx, util_log.Logger)).Log("msg", "failed to inject trace context into stream write request", "err", err)
 		}
 
 		job := &streamWriteJob{

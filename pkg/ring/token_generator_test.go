@@ -27,7 +27,7 @@ func TestGenerateTokens(t *testing.T) {
 
 	for name, tc := range testCase {
 		t.Run(name, func(t *testing.T) {
-			tokens := tc.tg.GenerateTokens(NewDesc(), "", "", 1000000, true)
+			tokens := tc.tg.GenerateTokens(NewDesc(), "", "", 1000000, true, false)
 
 			dups := make(map[uint32]int)
 
@@ -64,7 +64,7 @@ func TestGenerateTokens_IgnoresOldTokens(t *testing.T) {
 			for i := range 500 {
 				id := strconv.Itoa(i)
 				zone := strconv.Itoa(i % 3)
-				tokens := tc.tg.GenerateTokens(d, id, zone, 500, true)
+				tokens := tc.tg.GenerateTokens(d, id, zone, 500, true, false)
 				d.AddIngester(id, id, zone, tokens, ACTIVE, time.Now())
 				for _, v := range tokens {
 					if dups[v] {
@@ -101,9 +101,9 @@ func TestMinimizeSpreadTokenGenerator(t *testing.T) {
 
 	// Test generating tokens for an ingester that already have tokens in the ring
 	rg := NewRandomTokenGenerator()
-	rTokens := rg.GenerateTokens(rindDesc, "partial", zones[0], 256, true)
+	rTokens := rg.GenerateTokens(rindDesc, "partial", zones[0], 256, true, false)
 	rindDesc.AddIngester("partial", "partial", zones[0], rTokens, ACTIVE, time.Now())
-	nTokens := minimizeTokenGenerator.GenerateTokens(rindDesc, "partial", zones[0], 256, true)
+	nTokens := minimizeTokenGenerator.GenerateTokens(rindDesc, "partial", zones[0], 256, true, false)
 	rindDesc.AddIngester("partial", "partial", zones[0], append(rTokens, nTokens...), ACTIVE, time.Now())
 	assertDistancePerIngester(t, rindDesc, 0.02)
 
@@ -111,18 +111,18 @@ func TestMinimizeSpreadTokenGenerator(t *testing.T) {
 	// Should fallback to random generator when more than 1 ingester does not have tokens and force flag is set
 	rindDesc.AddIngester("pendingIngester-1", "pendingIngester-1", zones[0], []uint32{}, PENDING, time.Now())
 	rindDesc.AddIngester("pendingIngester-2", "pendingIngester-2", zones[0], []uint32{}, PENDING, time.Now().Add(-10*time.Minute))
-	tokens := minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, true)
+	tokens := minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, true, false)
 	require.Len(t, tokens, 512)
 	require.Equal(t, mTokenGenerator.called, 1)
 
 	// Should generate for the ingester with with the smaller registered
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false, false)
 	require.Len(t, tokens, 512)
 	require.Equal(t, mTokenGenerator.called, 1)
 
 	// Should generate tokens on other AZs
 	rindDesc.AddIngester("pendingIngester-1-az-2", "pendingIngester-1-az-2", zones[0], []uint32{}, PENDING, time.Now())
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1-az-2", zones[1], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1-az-2", zones[1], 512, false, false)
 	require.Len(t, tokens, 512)
 	require.Equal(t, mTokenGenerator.called, 1)
 	// Lets remove this pending ingester to no interfere with the next tests
@@ -130,9 +130,9 @@ func TestMinimizeSpreadTokenGenerator(t *testing.T) {
 
 	// Should generate tokens only for the ingesters with the smaller registered time when multiples
 	// ingesters does not have tokens
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, false, false)
 	require.Len(t, tokens, 0)
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false, false)
 	require.Len(t, tokens, 512)
 
 	// Should generate tokens only for the ingesters with the smaller Id when multiples ingesters does not have tokens
@@ -140,16 +140,16 @@ func TestMinimizeSpreadTokenGenerator(t *testing.T) {
 	now := time.Now()
 	rindDesc.AddIngester("pendingIngester-1", "pendingIngester-1", zones[0], []uint32{}, PENDING, now)
 	rindDesc.AddIngester("pendingIngester-2", "pendingIngester-2", zones[0], []uint32{}, PENDING, now)
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-1", zones[0], 512, false, false)
 	require.Len(t, tokens, 512)
-	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false)
+	tokens = minimizeTokenGenerator.GenerateTokens(rindDesc, "pendingIngester-2", zones[0], 512, false, false)
 	require.Len(t, tokens, 0)
 }
 
 func generateTokensForIngesters(t *testing.T, rindDesc *Desc, prefix string, zones []string, minimizeTokenGenerator *MinimizeSpreadTokenGenerator, dups map[uint32]bool) {
 	for _, zone := range zones {
 		id := fmt.Sprintf("%v-%v", prefix, zone)
-		tokens := minimizeTokenGenerator.GenerateTokens(rindDesc, id, zone, 512, true)
+		tokens := minimizeTokenGenerator.GenerateTokens(rindDesc, id, zone, 512, true, false)
 		for _, token := range tokens {
 			if dups[token] {
 				t.Fatal("GenerateTokens returned duplicated tokens")
@@ -169,9 +169,9 @@ type mockedTokenGenerator struct {
 	RandomTokenGenerator
 }
 
-func (m *mockedTokenGenerator) GenerateTokens(d *Desc, id, zone string, numTokens int, force bool) []uint32 {
+func (m *mockedTokenGenerator) GenerateTokens(d *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool) []uint32 {
 	m.called++
-	return m.RandomTokenGenerator.GenerateTokens(d, id, zone, numTokens, force)
+	return m.RandomTokenGenerator.GenerateTokens(d, id, zone, numTokens, force, ignoreReadOnly)
 }
 
 func newMockedTokenGenerator(totalZones int) *mockedTokenGenerator {
@@ -229,7 +229,7 @@ func TestMinimizeSpreadTokenGenerator_IgnoresReadOnlyIngesters(t *testing.T) {
 		if i >= numActive {
 			state = READONLY
 		}
-		ringDesc.AddIngester(id, id, zone, seeded.GenerateTokens(ringDesc, id, zone, tokensPerIngester, true), state, registeredAt)
+		ringDesc.AddIngester(id, id, zone, seeded.GenerateTokens(ringDesc, id, zone, tokensPerIngester, true, false), state, registeredAt)
 	}
 
 	readOnlyTokensBefore := map[string][]uint32{}
@@ -254,7 +254,7 @@ func TestMinimizeSpreadTokenGenerator_IgnoresReadOnlyIngesters(t *testing.T) {
 		}
 		ringDesc.AddIngester(id, id, zone, kept, ACTIVE, registeredAt)
 
-		newTokens := generator.GenerateTokens(ringDesc, id, zone, tokensToRenew, true)
+		newTokens := generator.GenerateTokens(ringDesc, id, zone, tokensToRenew, true, true)
 		require.Len(t, newTokens, tokensToRenew)
 
 		tokens := append(kept, newTokens...)
@@ -312,7 +312,7 @@ type seededTokenGenerator struct {
 	rnd *rand.Rand
 }
 
-func (g *seededTokenGenerator) GenerateTokens(d *Desc, _, _ string, numTokens int, _ bool) []uint32 {
+func (g *seededTokenGenerator) GenerateTokens(d *Desc, _, _ string, numTokens int, _ bool, _ bool) []uint32 {
 	used := map[uint32]bool{}
 	for _, token := range d.GetTokens() {
 		used[token] = true
@@ -353,7 +353,7 @@ func TestMinimizeSpreadTokenGenerator_TokenlessDonorAndCollision(t *testing.T) {
 
 	var tokens []uint32
 	require.NotPanics(t, func() {
-		tokens = generator.GenerateTokens(ringDesc, "joining", zone, 1, true)
+		tokens = generator.GenerateTokens(ringDesc, "joining", zone, 1, true, true)
 	})
 	require.Len(t, tokens, 1)
 	// The collision must not discard the range: the token still comes from splitting it, not from the random fallback.
@@ -365,4 +365,79 @@ func TestMinimizeSpreadTokenGenerator_TokenlessDonorAndCollision(t *testing.T) {
 	// token, which must be about its expected 1/3 of the ring.
 	ownership := float64(tokenDistance(1000, tokens[0])) / float64(maxTokenValue+1)
 	require.InDelta(t, 1.0/3, ownership, 0.001)
+}
+
+func TestMinimizeSpreadTokenGenerator_InitialAssignmentCountsReadOnly(t *testing.T) {
+	const zone = "zone1"
+	registeredAt := time.Unix(1700000000, 0)
+
+	// A single ACTIVE ingester owns the whole ring via its token at 1000, and a READONLY ingester holds a
+	// token two thirds of the way around. A new tokenless "joining" ingester generates one token.
+	twoThirds := int64(float64(2) / 3 * maxTokenValue)
+	readOnlyToken := uint32(1000 + twoThirds)
+
+	newRing := func() *Desc {
+		d := NewDesc()
+		d.AddIngester("active", "active", zone, []uint32{1000}, ACTIVE, registeredAt)
+		d.AddIngester("readonly", "readonly", zone, []uint32{readOnlyToken}, READONLY, registeredAt)
+		d.AddIngester("joining", "joining", zone, []uint32{}, PENDING, registeredAt)
+		return d
+	}
+
+	// Initial assignment (ignoreReadOnly=false) counts the READONLY ingester as part of the ring, so the
+	// joining ingester balances against two instances and takes about a third of the ring. This is what keeps
+	// a batch of instances warm-started in READONLY from all clustering on the same gaps.
+	defaultInner := newMockedTokenGenerator(1)
+	defaultGen := &MinimizeSpreadTokenGenerator{innerGenerator: defaultInner}
+	defaultTokens := defaultGen.GenerateTokens(newRing(), "joining", zone, 1, true, false)
+	require.Len(t, defaultTokens, 1)
+	require.Equal(t, 0, defaultInner.called, "token must come from splitting, not the random fallback")
+	defaultOwnership := float64(tokenDistance(1000, defaultTokens[0])) / float64(maxTokenValue+1)
+	require.InDelta(t, 1.0/3, defaultOwnership, 0.01, "initial assignment must count the READONLY ingester")
+
+	// Renewal (ignoreReadOnly=true) skips the READONLY ingester, so the joining ingester balances only against
+	// the one ACTIVE ingester and takes about half of the ring.
+	renewInner := newMockedTokenGenerator(1)
+	renewGen := &MinimizeSpreadTokenGenerator{innerGenerator: renewInner}
+	renewTokens := renewGen.GenerateTokens(newRing(), "joining", zone, 1, true, true)
+	require.Len(t, renewTokens, 1)
+	require.Equal(t, 0, renewInner.called, "token must come from splitting, not the random fallback")
+	renewOwnership := float64(tokenDistance(1000, renewTokens[0])) / float64(maxTokenValue+1)
+	require.InDelta(t, 1.0/2, renewOwnership, 0.01, "renewal must ignore the READONLY ingester")
+}
+
+// TestMinimizeSpreadTokenGenerator_DoesNotReuseExistingTokens guards the invariant that token
+// generation never emits a token already present in the ring. It deterministically parks a READONLY
+// ingester's token exactly where the renewing ingester's first token would land. READONLY ingesters
+// are excluded from the spread calculation, but their tokens must still be reserved, so the generator
+// must move the colliding token to the next free slot instead of producing a duplicate or discarding
+// the range to the random fallback. A random ring would not reliably force this collision.
+func TestMinimizeSpreadTokenGenerator_DoesNotReuseExistingTokens(t *testing.T) {
+	const zone = "zone1"
+	registeredAt := time.Unix(1700000000, 0)
+
+	// One ACTIVE ingester owns the whole ring from its token at 1000. With the READONLY ingester excluded
+	// from the spread, the renewing ingester expects half the ring, so its first token lands at
+	// 1000 + maxToken/2 -- exactly where the READONLY token sits.
+	half := int64(maxTokenValue) / 2
+	readOnlyToken := uint32(1000 + half)
+
+	ringDesc := NewDesc()
+	ringDesc.AddIngester("active", "active", zone, []uint32{1000}, ACTIVE, registeredAt)
+	ringDesc.AddIngester("readonly", "readonly", zone, []uint32{readOnlyToken}, READONLY, registeredAt)
+	ringDesc.AddIngester("renewing", "renewing", zone, []uint32{}, PENDING, registeredAt)
+
+	inner := newMockedTokenGenerator(1)
+	generator := &MinimizeSpreadTokenGenerator{innerGenerator: inner}
+
+	newTokens := generator.GenerateTokens(ringDesc, "renewing", zone, 1, true, true)
+	require.Len(t, newTokens, 1)
+	require.Equal(t, 0, inner.called, "token must come from a split, not the random fallback")
+	require.NotEqual(t, readOnlyToken, newTokens[0], "generator reused the READONLY ingester's token")
+	require.Equal(t, readOnlyToken+1, newTokens[0], "colliding token must move to the next free slot")
+
+	// Adding the generated token must leave the ring free of duplicates.
+	ringDesc.AddIngester("renewing", "renewing", zone, newTokens, ACTIVE, registeredAt)
+	all := ringDesc.GetTokens()
+	require.Equal(t, len(all), len(slices.Compact(slices.Clone(all))), "ring contains duplicate tokens")
 }

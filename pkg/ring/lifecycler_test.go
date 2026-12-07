@@ -3,6 +3,7 @@ package ring
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cortexproject/cortex/pkg/ring/kv"
 	"github.com/cortexproject/cortex/pkg/ring/kv/consul"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	"github.com/cortexproject/cortex/pkg/util/services"
@@ -126,12 +128,174 @@ func TestLifecycler_RenewTokens(t *testing.T) {
 	require.Equal(t, 51, diff)
 }
 
+func TestLifecycler_RenewTokensSetsRenewedTimestamp(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	lifecyclerConfig.NumTokens = 64
+
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	defer services.StopAndAwaitTerminated(ctx, l1) // nolint:errcheck
+
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.State != ACTIVE {
+			return errors.New("should be active")
+		}
+		if instance.RenewedTimestamp != 0 {
+			return fmt.Errorf("expected no renewed timestamp, got %d", instance.RenewedTimestamp)
+		}
+		return nil
+	})
+
+	// The renewal leaves the registered timestamp as it is.
+	registeredAt := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
+	l1.setRegisteredAt(registeredAt)
+
+	beforeRenew := time.Now().Truncate(time.Second)
+	l1.RenewTokens(0.5, ctx)
+	assert.Equal(t, registeredAt, l1.getRegisteredAt())
+	assert.False(t, l1.getRenewedAt().Before(beforeRenew))
+
+	// The heartbeat keeps writing both, so they must still be in the ring after a few.
+	time.Sleep(3 * lifecyclerConfig.HeartbeatPeriod)
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.RegisteredTimestamp != registeredAt.Unix() {
+			return fmt.Errorf("expected registered timestamp %d, got %d", registeredAt.Unix(), instance.RegisteredTimestamp)
+		}
+		if instance.RenewedTimestamp != l1.getRenewedAt().Unix() {
+			return fmt.Errorf("expected renewed timestamp %d, got %d", l1.getRenewedAt().Unix(), instance.RenewedTimestamp)
+		}
+		return nil
+	})
+}
+
+// A clean shutdown removes the instance from the ring. After the restart, it restores the
+// renewed timestamp from its tokens file.
+func TestLifecycler_RenewedTimestampSurvivesUnregister(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	lifecyclerConfig.NumTokens = 64
+	lifecyclerConfig.TokensFilePath = t.TempDir() + "/tokens"
+	lifecyclerConfig.UnregisterOnShutdown = true
+
+	getInstance := func() (InstanceDesc, bool) {
+		d, err := ringStore.Get(ctx, ringKey)
+		require.NoError(t, err)
+		desc, ok := d.(*Desc)
+		if !ok || desc == nil {
+			return InstanceDesc{}, false
+		}
+		ing, ok := desc.Ingesters["ing1"]
+		return ing, ok
+	}
+
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.State != ACTIVE {
+			return errors.New("should be active")
+		}
+		return nil
+	})
+
+	l1.RenewTokens(0.5, ctx)
+	renewedAt := l1.getRenewedAt()
+	require.False(t, renewedAt.IsZero())
+	renewedTokens := slices.Clone(l1.getTokens())
+	require.NoError(t, services.StopAndAwaitTerminated(ctx, l1))
+
+	_, inRing := getInstance()
+	require.False(t, inRing, "the instance should have unregistered")
+
+	l2, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l2))
+	defer services.StopAndAwaitTerminated(ctx, l2) // nolint:errcheck
+
+	test.Poll(t, 3*time.Second, true, func() any {
+		ing, ok := getInstance()
+		return ok && ing.State == ACTIVE && ing.RenewedTimestamp == renewedAt.Unix() && slices.Equal(Tokens(ing.Tokens), renewedTokens)
+	})
+	assert.Equal(t, renewedAt, l2.getRenewedAt())
+}
+
+func TestTokenFile_RenewedTimestamp(t *testing.T) {
+	path := t.TempDir() + "/tokens"
+
+	// A file written by a version without the field reads as never renewed.
+	require.NoError(t, os.WriteFile(path, []byte(`{"previousState":"ACTIVE","tokens":[1,2]}`), 0o644))
+	tf, err := LoadTokenFile(path)
+	require.NoError(t, err)
+	assert.Zero(t, tf.RenewedTimestamp)
+
+	tf.RenewedTimestamp = 123
+	require.NoError(t, tf.StoreToFile(path))
+	tf, err = LoadTokenFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, int64(123), tf.RenewedTimestamp)
+	assert.Equal(t, Tokens{1, 2}, tf.Tokens)
+}
+
+// After a restart, the instance keeps the renewed timestamp it finds in its ring entry.
+func TestLifecycler_InitRingAdoptsRenewedTimestamp(t *testing.T) {
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	ctx := context.Background()
+	renewedAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	require.NoError(t, ringStore.CAS(ctx, ringKey, func(any) (any, bool, error) {
+		desc := NewDesc()
+		ing := desc.AddIngester("ing1", "0.0.0.0:1", "zone1", []uint32{1}, ACTIVE, renewedAt)
+		ing.RenewedTimestamp = renewedAt.Unix()
+		desc.Ingesters["ing1"] = ing
+		return desc, true, nil
+	}))
+
+	lifecyclerConfig := testLifecyclerConfig(ringConfig, "ing1")
+	l1, err := NewLifecycler(lifecyclerConfig, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l1))
+	defer services.StopAndAwaitTerminated(ctx, l1) // nolint:errcheck
+
+	// initRing runs once the service is running, so wait for it to adopt the timestamp.
+	test.Poll(t, 3*time.Second, renewedAt, func() any {
+		return l1.getRenewedAt()
+	})
+	time.Sleep(3 * lifecyclerConfig.HeartbeatPeriod)
+	waitRingInstance(t, 3*time.Second, l1, func(instance InstanceDesc) error {
+		if instance.RenewedTimestamp != renewedAt.Unix() {
+			return fmt.Errorf("expected renewed timestamp %d, got %d", renewedAt.Unix(), instance.RenewedTimestamp)
+		}
+		return nil
+	})
+}
+
 // tokenRefusingGenerator never returns tokens, mimicking MinimizeSpreadTokenGenerator
 // declining to generate for every instance but the earliest registered one when several
 // instances in the same zone hold no tokens. autoJoin() always calls it with force=false.
 type tokenRefusingGenerator struct{}
 
-func (g *tokenRefusingGenerator) GenerateTokens(*Desc, string, string, int, bool) []uint32 {
+func (g *tokenRefusingGenerator) GenerateTokens(*Desc, string, string, int, bool, bool) []uint32 {
 	return []uint32{}
 }
 
@@ -513,6 +677,10 @@ func (m *MockClient) Get(ctx context.Context, key string) (any, error) {
 	return nil, nil
 }
 
+func (m *MockClient) GetInstance(ctx context.Context, key, _ string) (any, error) {
+	return m.Get(ctx, key)
+}
+
 func (m *MockClient) Delete(ctx context.Context, key string) error {
 	if m.DeleteFunc != nil {
 		return m.DeleteFunc(ctx, key)
@@ -711,6 +879,131 @@ func TestCheckReady_CheckRingHealth(t *testing.T) {
 
 			assert.GreaterOrEqual(t, time.Since(startTime), testData.expectedFirstMinReady)
 			assert.LessOrEqual(t, time.Since(startTime), testData.expectedFirstMaxReady)
+		})
+	}
+}
+
+// oneRowStore is a KV store that can also read one instance. Like the DynamoDB
+// client, it keeps the time of its last read of the whole ring.
+type oneRowStore struct {
+	kv.Client
+	lastFullRead time.Time
+	readErr      error
+	fullReads    int
+	oneRowReads  int
+}
+
+func (s *oneRowStore) Get(ctx context.Context, key string) (any, error) {
+	s.fullReads++
+	s.lastFullRead = time.Now()
+	return s.Client.Get(ctx, key)
+}
+
+func (s *oneRowStore) LastUpdateTime(string) time.Time { return s.lastFullRead }
+
+func (s *oneRowStore) GetInstance(ctx context.Context, key, instanceID string) (any, error) {
+	s.oneRowReads++
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	value, err := s.Client.Get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	row := NewDesc()
+	if instance, ok := value.(*Desc).Ingesters[instanceID]; ok {
+		row.Ingesters[instanceID] = instance
+	}
+	return row, nil
+}
+
+// The self-only readiness check reads one row when the KV store can, and it
+// measures the heartbeat age from the time of the check. LastUpdateTime can be
+// older, or unset, and must not decide the answer.
+func TestCheckReady_SelfOnlyReadsOneRow(t *testing.T) {
+	now := time.Now()
+	instance := func(id string, state InstanceState, heartbeatAge time.Duration) InstanceDesc {
+		return InstanceDesc{Addr: id + ":9095", State: state, Tokens: []uint32{1}, Timestamp: now.Add(-heartbeatAge).Unix()}
+	}
+	const live, expired = 10 * time.Second, 120 * time.Second
+
+	tests := map[string]struct {
+		instances       map[string]InstanceDesc
+		checkRingHealth bool
+		lastFullRead    time.Time
+		readErr         error
+		expectedErr     string
+	}{
+		"ready, and the expired heartbeat of another instance is not read": {
+			instances: map[string]InstanceDesc{"ing-a": instance("ing-a", ACTIVE, live), "ing-b": instance("ing-b", ACTIVE, expired)},
+		},
+		"the ring health check still reads the whole ring": {
+			instances:       map[string]InstanceDesc{"ing-a": instance("ing-a", ACTIVE, live), "ing-b": instance("ing-b", ACTIVE, expired)},
+			checkRingHealth: true,
+			expectedErr:     "ing-b:9095 past heartbeat timeout",
+		},
+		"expired heartbeat, the whole ring was never read": {
+			instances:   map[string]InstanceDesc{"ing-a": instance("ing-a", ACTIVE, expired)},
+			expectedErr: "ing-a:9095 past heartbeat timeout",
+		},
+		"expired heartbeat, the whole ring was read 90s ago": {
+			instances:    map[string]InstanceDesc{"ing-a": instance("ing-a", ACTIVE, expired)},
+			lastFullRead: now.Add(-90 * time.Second),
+			expectedErr:  "ing-a:9095 past heartbeat timeout",
+		},
+		"no row for the instance": {
+			instances:   map[string]InstanceDesc{"ing-b": instance("ing-b", ACTIVE, live)},
+			expectedErr: "instance ing-a not found in the ring",
+		},
+		"row in the JOINING state": {
+			instances:   map[string]InstanceDesc{"ing-a": instance("ing-a", JOINING, live)},
+			expectedErr: "instance ing-a:9095 in state JOINING",
+		},
+		"the read fails": {
+			instances:   map[string]InstanceDesc{"ing-a": instance("ing-a", ACTIVE, live)},
+			readErr:     errors.New("query failed"),
+			expectedErr: "error talking to the KV store: query failed",
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			ctx := context.Background()
+
+			ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+			t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+			require.NoError(t, ringStore.CAS(ctx, ringKey, func(any) (any, bool, error) {
+				return &Desc{Ingesters: testData.instances}, true, nil
+			}))
+			store := &oneRowStore{Client: ringStore, lastFullRead: testData.lastFullRead, readErr: testData.readErr}
+
+			var ringConfig Config
+			flagext.DefaultValues(&ringConfig)
+			ringConfig.KVStore.Mock = store
+			ringConfig.HeartbeatTimeout = time.Minute
+
+			// The lifecycler holds tokens and is not started, so that only CheckReady reads the store.
+			cfg := testLifecyclerConfig(ringConfig, "ing-a")
+			cfg.ReadinessCheckRingHealth = testData.checkRingHealth
+			cfg.MinReadyDuration = 0
+			l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ring", ringKey, true, true, log.NewNopLogger(), nil)
+			require.NoError(t, err)
+			l.setTokens(Tokens{1})
+
+			err = l.CheckReady(ctx)
+
+			if testData.expectedErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, testData.expectedErr)
+			}
+			if testData.checkRingHealth {
+				require.Equal(t, 1, store.fullReads)
+				require.Equal(t, 0, store.oneRowReads)
+			} else {
+				require.Equal(t, 0, store.fullReads)
+				require.Equal(t, 1, store.oneRowReads)
+			}
 		})
 	}
 }

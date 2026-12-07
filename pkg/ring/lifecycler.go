@@ -288,8 +288,16 @@ func (i *Lifecycler) checkRingHealthForReadiness(ctx context.Context) error {
 	}
 
 	// If ring health checking is enabled we make sure all instances in the ring are ACTIVE and healthy,
-	// otherwise we just check this instance.
-	desc, err := i.KVStore.Get(ctx, i.RingKey)
+	// otherwise we just check this instance, and we read only this instance when the KV store can.
+	var (
+		desc any
+		err  error
+	)
+	if i.cfg.ReadinessCheckRingHealth {
+		desc, err = i.KVStore.Get(ctx, i.RingKey)
+	} else {
+		desc, err = i.KVStore.GetInstance(ctx, i.RingKey, i.ID)
+	}
 	if err != nil {
 		level.Error(i.logger).Log("msg", "error talking to the KV store", "ring", i.RingName, "err", err)
 		return fmt.Errorf("error talking to the KV store: %s", err)
@@ -314,7 +322,10 @@ func (i *Lifecycler) checkRingHealthForReadiness(ctx context.Context) error {
 			return fmt.Errorf("instance %s not found in the ring", i.ID)
 		}
 
-		if err := instance.IsReady(i.KVStore.LastUpdateTime(i.RingKey), i.cfg.RingConfig.HeartbeatTimeout); err != nil {
+		// The read above just observed this instance, so the heartbeat age is measured from now.
+		// GetInstance might not refresh LastUpdateTime, which can then be older, or unset,
+		// and it would make an expired heartbeat look healthy.
+		if err := instance.IsReady(time.Now(), i.cfg.RingConfig.HeartbeatTimeout); err != nil {
 			return err
 		}
 	}
@@ -433,6 +444,47 @@ func (i *Lifecycler) setRegisteredAt(registeredAt time.Time) {
 	i.stateMtx.Lock()
 	defer i.stateMtx.Unlock()
 	i.registeredAt = registeredAt
+}
+
+// getRenewedAt returns when the instance last renewed its tokens, zero if never. It's kept
+// in the tokens file, so it survives a restart that removes the instance from the ring.
+func (i *Lifecycler) getRenewedAt() time.Time {
+	if ts := i.renewedTimestamp(); ts != 0 {
+		return time.Unix(ts, 0)
+	}
+	return time.Time{}
+}
+
+func (i *Lifecycler) setRenewedAt(renewedAt time.Time) {
+	i.stateMtx.Lock()
+	defer i.stateMtx.Unlock()
+
+	i.tokenFile.RenewedTimestamp = 0
+	if !renewedAt.IsZero() {
+		i.tokenFile.RenewedTimestamp = renewedAt.Unix()
+	}
+	if i.cfg.TokensFilePath != "" {
+		if err := i.tokenFile.StoreToFile(i.cfg.TokensFilePath); err != nil {
+			level.Error(i.logger).Log("msg", "error storing renewed timestamp to disk", "path", i.cfg.TokensFilePath, "err", err)
+		}
+	}
+}
+
+// renewedTimestamp returns the instance's renewed timestamp as stored in the ring.
+func (i *Lifecycler) renewedTimestamp() int64 {
+	i.stateMtx.RLock()
+	defer i.stateMtx.RUnlock()
+	return i.tokenFile.RenewedTimestamp
+}
+
+// addToRing adds or replaces this instance's entry in the ring from its local state:
+// state, registered and renewed timestamps. Update the local state before calling it.
+// Use it instead of Desc.AddIngester, which leaves the renewed timestamp unset.
+func (i *Lifecycler) addToRing(ringDesc *Desc, tokens []uint32) InstanceDesc {
+	instanceDesc := ringDesc.AddIngester(i.ID, i.Addr, i.Zone, tokens, i.GetState(), i.getRegisteredAt())
+	instanceDesc.RenewedTimestamp = i.renewedTimestamp()
+	ringDesc.Ingesters[i.ID] = instanceDesc
+	return instanceDesc
 }
 
 // ClaimTokensFor takes all the tokens for the supplied ingester and assigns them to this ingester.
@@ -767,7 +819,7 @@ func (i *Lifecycler) initRing(ctx context.Context) (bool, error) {
 				if len(tokensFromFile) >= i.cfg.NumTokens && i.autoJoinOnStartup {
 					i.setState(i.getPreviousState())
 					state := i.GetState()
-					ringDesc.AddIngester(i.ID, i.Addr, i.Zone, tokensFromFile, state, registeredAt)
+					i.addToRing(ringDesc, tokensFromFile)
 					level.Info(i.logger).Log("msg", "auto join on startup, adding with token and state", "ring", i.RingName, "state", state)
 					return ringDesc, true, nil
 				}
@@ -779,13 +831,18 @@ func (i *Lifecycler) initRing(ctx context.Context) (bool, error) {
 
 			// Either we are a new ingester, or consul must have restarted
 			level.Info(i.logger).Log("msg", "instance not found in ring, adding with no tokens", "ring", i.RingName)
-			ringDesc.AddIngester(i.ID, i.Addr, i.Zone, []uint32{}, i.GetState(), registeredAt)
+			i.addToRing(ringDesc, []uint32{})
 			return ringDesc, true, nil
 		}
 
 		// The instance already exists in the ring, so we can't change the registered timestamp (even if it's zero)
 		// but we need to update the local state accordingly.
 		i.setRegisteredAt(instanceDesc.GetRegisteredAt())
+		// The ring is authoritative, but an entry written by a version without the renewed
+		// timestamp has none, so keep the one from the tokens file then.
+		if renewedAt := instanceDesc.GetRenewedAt(); !renewedAt.IsZero() {
+			i.setRenewedAt(renewedAt)
+		}
 
 		// If the ingester is in the JOINING state this means it crashed due to
 		// a failed token transfer or some other reason during startup. We want
@@ -889,13 +946,23 @@ func (i *Lifecycler) RenewTokens(ratio float64, ctx context.Context) {
 
 		needTokens := i.cfg.NumTokens - len(ringTokens)
 		level.Info(i.logger).Log("msg", "renewing new tokens", "count", needTokens, "ring", i.RingName)
-		ringDesc.AddIngester(i.ID, i.Addr, i.Zone, ringTokens, i.GetState(), i.getRegisteredAt())
-		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true)
+		i.addToRing(ringDesc, ringTokens)
+		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true, true)
 
 		ringTokens = append(ringTokens, newTokens...)
 		sort.Sort(ringTokens)
 
-		ringDesc.AddIngester(i.ID, i.Addr, i.Zone, ringTokens, i.GetState(), i.getRegisteredAt())
+		// Mark the instance as renewed. For the lookback period, shuffle sharding with
+		// lookback then keeps including the previous owners of its new tokens' ranges, as
+		// for a newly registered instance, and includes it in every subring, since it may
+		// still hold data of the tenants whose subring it left.
+		//
+		// The local state is updated before the CAS commits: the heartbeat writes the
+		// renewed timestamp from it, so updating it afterwards would let a heartbeat in
+		// between revert it in the ring. A retry only moves it to a later time, and if the
+		// CAS fails the instance is just included in more subrings than needed.
+		i.setRenewedAt(time.Now())
+		i.addToRing(ringDesc, ringTokens)
 		i.setTokens(ringTokens)
 		return ringDesc, true, nil
 	})
@@ -927,12 +994,12 @@ func (i *Lifecycler) verifyTokens(ctx context.Context) bool {
 			needTokens := i.cfg.NumTokens - len(ringTokens)
 
 			level.Info(i.logger).Log("msg", "generating new tokens", "count", needTokens, "ring", i.RingName)
-			newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true)
+			newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, true, false)
 
 			ringTokens = append(ringTokens, newTokens...)
 			sort.Sort(ringTokens)
 
-			ringDesc.AddIngester(i.ID, i.Addr, i.Zone, ringTokens, i.GetState(), i.getRegisteredAt())
+			i.addToRing(ringDesc, ringTokens)
 
 			i.setTokens(ringTokens)
 
@@ -993,12 +1060,12 @@ func (i *Lifecycler) autoJoin(ctx context.Context, targetState InstanceState, al
 			// Tokens have been verified. No need to change them.
 			i.setState(targetState)
 			state := i.GetState()
-			ringDesc.AddIngester(i.ID, i.Addr, i.Zone, i.getTokens(), state, i.getRegisteredAt())
+			i.addToRing(ringDesc, i.getTokens())
 			level.Info(i.logger).Log("msg", "auto joined with existing tokens", "ring", i.RingName, "state", state)
 			return ringDesc, true, nil
 		}
 
-		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, false)
+		newTokens := i.tg.GenerateTokens(ringDesc, i.ID, i.Zone, needTokens, false, false)
 		if len(newTokens) != needTokens {
 			// Leave the instance in its current state: it still owns no tokens. Moving it
 			// to targetState here would let a concurrent heartbeat persist a tokenless
@@ -1015,7 +1082,7 @@ func (i *Lifecycler) autoJoin(ctx context.Context, targetState InstanceState, al
 
 		i.setState(targetState)
 		state := i.GetState()
-		ringDesc.AddIngester(i.ID, i.Addr, i.Zone, i.getTokens(), state, i.getRegisteredAt())
+		i.addToRing(ringDesc, i.getTokens())
 		level.Info(i.logger).Log("msg", "auto joined with new tokens", "ring", i.RingName, "state", state)
 
 		return ringDesc, true, nil
@@ -1045,13 +1112,14 @@ func (i *Lifecycler) updateConsul(ctx context.Context) error {
 		if !ok {
 			// consul must have restarted
 			level.Info(i.logger).Log("msg", "found empty ring, inserting tokens", "ring", i.RingName)
-			ringDesc.AddIngester(i.ID, i.Addr, i.Zone, i.getTokens(), i.GetState(), i.getRegisteredAt())
+			i.addToRing(ringDesc, i.getTokens())
 		} else {
 			instanceDesc.Timestamp = time.Now().Unix()
 			instanceDesc.State = i.GetState()
 			instanceDesc.Addr = i.Addr
 			instanceDesc.Zone = i.Zone
 			instanceDesc.RegisteredTimestamp = i.getRegisteredAt().Unix()
+			instanceDesc.RenewedTimestamp = i.renewedTimestamp()
 			ringDesc.Ingesters[i.ID] = instanceDesc
 		}
 		i.delegate.OnRingInstanceHeartbeat(i, ringDesc)

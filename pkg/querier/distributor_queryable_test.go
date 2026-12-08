@@ -202,6 +202,22 @@ func TestDistributorQuerier_MetadataShouldHonorQueryIngestersWithin(t *testing.T
 	}
 }
 
+func TestDistributorQuerier_SelectWithoutTenantIDReturnsError(t *testing.T) {
+	t.Parallel()
+
+	distributor := &MockDistributor{}
+	overrides := validation.NewOverrides(DefaultLimitsConfig(), nil)
+	queryable := newDistributorQueryable(distributor, true, nil, nil, 1, overrides, nil)
+
+	q, err := queryable.Querier(1000, 2000)
+	require.NoError(t, err)
+
+	ss := q.Select(context.Background(), true, &storage.SelectHints{Start: 1000, End: 2000})
+	require.False(t, ss.Next())
+	require.ErrorIs(t, ss.Err(), user.ErrNoOrgID)
+	assert.Empty(t, distributor.Calls)
+}
+
 func TestDistributorQueryableFilter(t *testing.T) {
 	t.Parallel()
 

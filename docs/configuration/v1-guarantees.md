@@ -179,6 +179,5 @@ Currently experimental features are:
   - `-querier.optimizers` / `-ruler.optimizers` (string) CLI flags
   - `-querier.decoding-concurrency` / `-ruler.decoding-concurrency` (int) CLI flags
   - `-querier.selector-batch-size` / `-ruler.selector-batch-size` (int) CLI flags
-- Querier/Ingester: Strict metadata time-range filtering
+- Ingester: Strict metadata time-range filtering
   - `-ingester.metadata-strict-time-range` (boolean) CLI flag / `metadata_strict_time_range` YAML field
-  - `-querier.labels-exact-time-range` (boolean) CLI flag / `labels_exact_time_range` YAML field

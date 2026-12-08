@@ -6684,12 +6684,6 @@
           "type": "number",
           "x-cli-flag": "querier.ingester-query-max-attempts"
         },
-        "labels_exact_time_range": {
-          "default": false,
-          "description": "[Experimental] If true, /api/v1/labels and /api/v1/label/{name}/values verify that matching series have at least one sample within [start, end] when start is specified, instead of relying only on block and TSDB head index time-range overlap.",
-          "type": "boolean",
-          "x-cli-flag": "querier.labels-exact-time-range"
-        },
         "lookback_delta": {
           "default": "5m0s",
           "description": "Time since the last sample after which a time series is considered stale and ignored by expression evaluations.",

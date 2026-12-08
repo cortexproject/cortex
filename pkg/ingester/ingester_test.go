@@ -3720,56 +3720,143 @@ func Test_Ingester_MetadataStrictTimeRange(t *testing.T) {
 		{labels.FromStrings("__name__", "test_2", "env", "staging"), 2, 200000},
 	}
 
-	cfg := defaultIngesterTestConfig(t)
-	cfg.MetadataStrictTimeRange = true
-
-	i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	require.NoError(t, err)
-	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
-	defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
-
-	test.Poll(t, 1*time.Second, ring.ACTIVE, func() any {
-		return i.lifecycler.GetState()
-	})
-
-	ctx := user.InjectOrgID(context.Background(), "test")
-	for _, s := range series {
-		req, _ := mockWriteRequest(t, s.lbls, s.value, s.timestamp)
-		_, err := i.Push(ctx, req)
-		require.NoError(t, err)
+	envMatcher := &client.LabelMatchers{
+		Matchers: []*client.LabelMatcher{
+			{Type: client.EQUAL, Name: "env", Value: "prod"},
+		},
 	}
+	allSeriesMatchers := []*client.LabelMatchers{{
+		Matchers: []*client.LabelMatcher{
+			{Type: client.REGEX_MATCH, Name: model.MetricNameLabel, Value: ".*"},
+		},
+	}}
 
-	// Completely before TSDB min time (queryIngestersWithin == 0): strict mode must return empty.
-	lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
-		StartTimestampMs: 100,
-		EndTimestampMs:   1000,
-	})
-	require.NoError(t, err)
-	assert.Empty(t, lnRes.LabelNames)
+	for testName, strict := range map[string]bool{
+		"strict=false widens to head range":     false,
+		"strict=true honors exact bounds [0,∞)": true,
+	} {
+		t.Run(testName, func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.MetadataStrictTimeRange = strict
 
-	lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
-		LabelName:        "env",
-		StartTimestampMs: 100,
-		EndTimestampMs:   1000,
-	})
-	require.NoError(t, err)
-	assert.Empty(t, lvRes.LabelValues)
+			i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+			require.NoError(t, err)
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+			defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
 
-	// Overlapping TSDB head range: returns labels from head.
-	lnRes, err = i.LabelNames(ctx, &client.LabelNamesRequest{
-		StartTimestampMs: 90000,
-		EndTimestampMs:   210000,
-	})
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"__name__", "env"}, lnRes.LabelNames)
+			test.Poll(t, 1*time.Second, ring.ACTIVE, func() any {
+				return i.lifecycler.GetState()
+			})
 
-	lvRes, err = i.LabelValues(ctx, &client.LabelValuesRequest{
-		LabelName:        "env",
-		StartTimestampMs: 90000,
-		EndTimestampMs:   210000,
-	})
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"prod", "staging"}, lvRes.LabelValues)
+			ctx := user.InjectOrgID(context.Background(), "test")
+			for _, s := range series {
+				req, _ := mockWriteRequest(t, s.lbls, s.value, s.timestamp)
+				_, err := i.Push(ctx, req)
+				require.NoError(t, err)
+			}
+
+			// Completely before TSDB head min time (100..1000): strict=false widens to head range,
+			// whereas strict=true strictly honors [100, 1000] and returns empty.
+			t.Run("before head min", func(t *testing.T) {
+				lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+					StartTimestampMs: 100,
+					EndTimestampMs:   1000,
+				})
+				require.NoError(t, err)
+
+				lnMatchRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+					StartTimestampMs: 100,
+					EndTimestampMs:   1000,
+					Matchers:         envMatcher,
+				})
+				require.NoError(t, err)
+
+				lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
+					LabelName:        "env",
+					StartTimestampMs: 100,
+					EndTimestampMs:   1000,
+				})
+				require.NoError(t, err)
+
+				seriesRes, err := i.MetricsForLabelMatchers(ctx, &client.MetricsForLabelMatchersRequest{
+					StartTimestampMs: 100,
+					EndTimestampMs:   1000,
+					MatchersSet:      allSeriesMatchers,
+				})
+				require.NoError(t, err)
+
+				if strict {
+					assert.Empty(t, lnRes.LabelNames)
+					assert.Empty(t, lnMatchRes.LabelNames)
+					assert.Empty(t, lvRes.LabelValues)
+					assert.Empty(t, seriesRes.Metric)
+				} else {
+					assert.ElementsMatch(t, []string{"__name__", "env"}, lnRes.LabelNames)
+					assert.ElementsMatch(t, []string{"__name__", "env"}, lnMatchRes.LabelNames)
+					assert.ElementsMatch(t, []string{"prod", "staging"}, lvRes.LabelValues)
+					assert.Len(t, seriesRes.Metric, 2)
+				}
+			})
+
+			// Completely after TSDB head max time (300000..400000): empty in both modes.
+			t.Run("after head max", func(t *testing.T) {
+				lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+					StartTimestampMs: 300000,
+					EndTimestampMs:   400000,
+				})
+				require.NoError(t, err)
+				assert.Empty(t, lnRes.LabelNames)
+
+				lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
+					LabelName:        "env",
+					StartTimestampMs: 300000,
+					EndTimestampMs:   400000,
+				})
+				require.NoError(t, err)
+				assert.Empty(t, lvRes.LabelValues)
+
+				seriesRes, err := i.MetricsForLabelMatchers(ctx, &client.MetricsForLabelMatchersRequest{
+					StartTimestampMs: 300000,
+					EndTimestampMs:   400000,
+					MatchersSet:      allSeriesMatchers,
+				})
+				require.NoError(t, err)
+				assert.Empty(t, seriesRes.Metric)
+			})
+
+			// Overlapping TSDB head range (90000..210000): returns all head labels and series.
+			lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+				StartTimestampMs: 90000,
+				EndTimestampMs:   210000,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"__name__", "env"}, lnRes.LabelNames)
+
+			lnMatchRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+				StartTimestampMs: 90000,
+				EndTimestampMs:   210000,
+				Matchers:         envMatcher,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"__name__", "env"}, lnMatchRes.LabelNames)
+
+			lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
+				LabelName:        "env",
+				StartTimestampMs: 90000,
+				EndTimestampMs:   210000,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []string{"prod", "staging"}, lvRes.LabelValues)
+
+			seriesRes, err := i.MetricsForLabelMatchers(ctx, &client.MetricsForLabelMatchersRequest{
+				StartTimestampMs: 90000,
+				EndTimestampMs:   210000,
+				MatchersSet:      allSeriesMatchers,
+			})
+			require.NoError(t, err)
+			assert.Len(t, seriesRes.Metric, 2)
+		})
+	}
 }
 
 func Test_Ingester_LabelValue_MaxInflightQueryRequest(t *testing.T) {

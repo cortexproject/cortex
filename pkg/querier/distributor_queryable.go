@@ -12,9 +12,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
-
+    "github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/ingester/client"
 	"github.com/cortexproject/cortex/pkg/querier/partialdata"
@@ -106,7 +105,11 @@ func (q *distributorQuerier) Select(ctx context.Context, sortSeries bool, sp *st
 	if sp != nil {
 		minT, maxT = sp.Start, sp.End
 	}
-	minT, ok := q.clampMinTimeWithQueryIngestersWithin(ctx, log, minT, maxT)
+	userID, err := users.TenantID(ctx)
+	if err != nil {
+		return storage.ErrSeriesSet(err)
+	}
+	minT, ok := q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)	
 	if !ok {
 		return storage.EmptySeriesSet()
 	}
@@ -218,12 +221,7 @@ func (q *distributorQuerier) queryWithRetry(ctx context.Context, queryFunc func(
 // clampMinTimeWithQueryIngestersWithin clamps minT to now - query_ingesters_within when configured,
 // matching Select() so metadata queries never scan ingesters for ranges older than query_ingesters_within.
 // Returns the clamped minT and true if the resulting [minT, maxT] range is non-empty.
-func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(ctx context.Context, log log.Logger, minT, maxT int64) (int64, bool) {
-	userID, err := users.TenantID(ctx)
-	if err != nil {
-		return minT, true
-	}
-
+func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(log log.Logger,userID string, minT, maxT int64) (int64, bool) {
 	queryIngestersWithin := q.limits.QueryIngestersWithin(userID)
 	if queryIngestersWithin <= 0 {
 		return minT, true
@@ -245,11 +243,19 @@ func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(ctx context.Co
 	return minT, true
 }
 
+func (q *distributorQuerier) clampMetadataMinTime(ctx context.Context, log log.Logger, minT, maxT int64) (int64, bool) {
+	userID, err := users.TenantID(ctx)
+	if err != nil {
+		return minT, true
+	}
+	return q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)
+}
+
 func (q *distributorQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
 	log, ctx := spanlogger.New(ctx, "distributorQuerier.LabelValues")
 	defer log.Finish()
 
-	minT, ok := q.clampMinTimeWithQueryIngestersWithin(ctx, log, q.mint, q.maxt)
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
 	if !ok {
 		return nil, nil, nil
 	}
@@ -278,7 +284,7 @@ func (q *distributorQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 	log, ctx := spanlogger.New(ctx, "distributorQuerier.LabelNames")
 	defer log.Finish()
 
-	minT, ok := q.clampMinTimeWithQueryIngestersWithin(ctx, log, q.mint, q.maxt)
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
 	if !ok {
 		return nil, nil, nil
 	}
@@ -334,7 +340,7 @@ func (q *distributorQuerier) labelNamesWithMatchers(ctx context.Context, hints *
 	log, ctx := spanlogger.New(ctx, "distributorQuerier.labelNamesWithMatchers")
 	defer log.Finish()
 
-	minT, ok := q.clampMinTimeWithQueryIngestersWithin(ctx, log, q.mint, q.maxt)
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
 	if !ok {
 		return nil, nil, nil
 	}

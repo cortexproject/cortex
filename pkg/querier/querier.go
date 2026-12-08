@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +18,6 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/storage"
-	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/thanos-io/thanos/pkg/strutil"
 	"golang.org/x/sync/errgroup"
@@ -123,10 +121,6 @@ type Config struct {
 	// allocating one per iterator.
 	PoolIteratorBatchesBuf bool `yaml:"pool_iterator_batches_buf"`
 
-	// LabelsExactTimeRange verifies sample timestamps in [start, end] for /api/v1/labels and
-	// /api/v1/label/{name}/values when start is explicitly specified, instead of relying only
-	// on block and TSDB head index time-range overlap.
-	LabelsExactTimeRange bool `yaml:"labels_exact_time_range"`
 }
 
 var (
@@ -180,7 +174,6 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&cfg.TimeoutClassificationEvalThreshold, "querier.timeout-classification-eval-threshold", time.Minute+30*time.Second, "Eval time threshold above which a timeout is classified as user error (4XX).")
 	cfg.QueryProtection.RegisterFlagsWithPrefix(f, "querier.")
 	f.BoolVar(&cfg.PoolIteratorBatchesBuf, "querier.pool-iterator-batches-buf", false, "Pool the merge iterator scratch buffer (batchesBuf) via sync.Pool instead of allocating one per iterator.")
-	f.BoolVar(&cfg.LabelsExactTimeRange, "querier.labels-exact-time-range", false, "[Experimental] If true, /api/v1/labels and /api/v1/label/{name}/values verify that matching series have at least one sample within [start, end] when start is specified, instead of relying only on block and TSDB head index time-range overlap.")
 }
 
 // Validate the config
@@ -404,7 +397,6 @@ func NewQueryable(distributor QueryableWithFilter, stores []QueryableWithFilter,
 			maxQueryIntoFuture:      cfg.MaxQueryIntoFuture,
 			ignoreMaxQueryLength:    cfg.IgnoreMaxQueryLength,
 			honorProjectionHints:    cfg.HonorProjectionHints,
-			labelsExactTimeRange:    cfg.LabelsExactTimeRange,
 			distributor:             distributor,
 			stores:                  stores,
 			limiterHolder:           &limiterHolder{},
@@ -423,7 +415,6 @@ type querier struct {
 	limits                  *validation.Overrides
 	maxQueryIntoFuture      time.Duration
 	honorProjectionHints    bool
-	labelsExactTimeRange    bool
 	distributor             QueryableWithFilter
 	stores                  []QueryableWithFilter
 	limiterHolder           *limiterHolder
@@ -518,6 +509,7 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 	// Validate query time range. Even if the time range has already been validated when we created
 	// the querier, we need to check it again here because the time range specified in hints may be
 	// different.
+	origStart := sp.Start
 	startMs, endMs, err := validateQueryTimeRange(ctx, userID, sp.Start, sp.End, q.limits, q.maxQueryIntoFuture)
 	if err == errEmptyTimeRange {
 		return storage.NoopSeriesSet()
@@ -531,9 +523,10 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 	sp.End = endMs
 	getSeries := sp.Func == "series"
 
-	// For series queries without specifying the start time, we prefer to
-	// only query ingesters and not to query maxQueryLength to avoid OOM kill.
-	if getSeries && startMs == 0 {
+	// For series queries without specifying the start time (negative MinTime clamped to 0),
+	// we prefer to only query ingesters and not to query maxQueryLength to avoid OOM kill.
+	// Explicit start=0 with a bounded end still queries stores normally.
+	if getSeries && origStart < 0 && startMs == 0 {
 		return metadataQuerier.Select(ctx, true, sp, matchers...)
 	}
 
@@ -566,17 +559,21 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 			sp.ProjectionInclude = false
 		}
 	}
+	return selectFromQueries(ctx, queriers, sortSeries, sp, matchers...)
 
+}
+
+func selectFromQueries(ctx context.Context, queriers []storage.Querier, sortSeries bool, sp *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	if len(queriers) == 1 {
 		return queriers[0].Select(ctx, sortSeries, sp, matchers...)
 	}
 
 	sets := make(chan storage.SeriesSet, len(queriers))
-	for _, querier := range queriers {
-		go func(querier storage.Querier) {
+	for _, qr := range queriers {
+		go func(qr storage.Querier) {
 			// We should always select sorted here as we will need to merge the series
-			sets <- querier.Select(ctx, true, sp, matchers...)
-		}(querier)
+			sets <- qr.Select(ctx, true, sp, matchers...)
+		}(qr)
 	}
 
 	var result []storage.SeriesSet
@@ -598,9 +595,6 @@ func (q querier) LabelValues(ctx context.Context, name string, hints *storage.La
 		func(ctx context.Context, metadataQuerier storage.Querier) ([]string, annotations.Annotations, error) {
 			return metadataQuerier.LabelValues(ctx, name, hints, matchers...)
 		},
-		func(ctx context.Context, mint, maxt int64) ([]string, annotations.Annotations, error) {
-			return q.exactLabelValues(ctx, mint, maxt, name, hints, matchers...)
-		},
 		func(ctx context.Context, qr storage.Querier) ([]string, annotations.Annotations, error) {
 			return qr.LabelValues(ctx, name, hints, matchers...)
 		},
@@ -612,9 +606,6 @@ func (q querier) LabelNames(ctx context.Context, hints *storage.LabelHints, matc
 		func(ctx context.Context, metadataQuerier storage.Querier) ([]string, annotations.Annotations, error) {
 			return metadataQuerier.LabelNames(ctx, hints, matchers...)
 		},
-		func(ctx context.Context, mint, maxt int64) ([]string, annotations.Annotations, error) {
-			return q.exactLabelNames(ctx, mint, maxt, hints, matchers...)
-		},
 		func(ctx context.Context, qr storage.Querier) ([]string, annotations.Annotations, error) {
 			return qr.LabelNames(ctx, hints, matchers...)
 		},
@@ -625,7 +616,6 @@ func (q querier) queryMetadataLabels(
 	ctx context.Context,
 	hints *storage.LabelHints,
 	ingesterOnlyFn func(context.Context, storage.Querier) ([]string, annotations.Annotations, error),
-	exactFn func(context.Context, int64, int64) ([]string, annotations.Annotations, error),
 	querierFn func(context.Context, storage.Querier) ([]string, annotations.Annotations, error),
 ) ([]string, annotations.Annotations, error) {
 	// Check resource utilization before processing the query.
@@ -657,13 +647,6 @@ func (q querier) queryMetadataLabels(
 	if maxQueryLength := q.limits.MaxQueryLength(userID); maxQueryLength > 0 && endTime.Sub(startTime) > maxQueryLength {
 		limitErr := validation.LimitError(fmt.Sprintf(validation.ErrQueryTooLong, endTime.Sub(startTime), maxQueryLength))
 		return nil, nil, limitErr
-	}
-
-	if q.labelsExactTimeRange && q.mint >= 0 {
-		if mint > maxt {
-			return nil, nil, nil
-		}
-		return exactFn(ctx, mint, maxt)
 	}
 
 	if len(queriers) == 1 {
@@ -705,82 +688,6 @@ func (q querier) queryMetadataLabels(
 	}
 
 	return strutil.MergeSlices(limit, sets...), warnings, nil
-}
-
-// exactLabelValues selects matching series with chunks in [mint, maxt] and returns
-// sorted unique values of labelName only from series with at least one sample in range.
-func (q querier) exactLabelValues(ctx context.Context, mint, maxt int64, labelName string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
-	selectMatchers := make([]*labels.Matcher, 0, len(matchers)+1)
-	selectMatchers = append(selectMatchers, matchers...)
-	if labelName != "" {
-		nonEmptyMatcher, err := labels.NewMatcher(labels.MatchNotEqual, labelName, "")
-		if err != nil {
-			return nil, nil, err
-		}
-		selectMatchers = append(selectMatchers, nonEmptyMatcher)
-	}
-
-	valsSet := make(map[string]struct{})
-	warnings, err := q.forEachSeriesWithSampleInRange(ctx, mint, maxt, selectMatchers, func(s storage.Series) {
-		if v := s.Labels().Get(labelName); v != "" {
-			valsSet[v] = struct{}{}
-		}
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return sortedSetWithLimit(valsSet, hints), warnings, nil
-}
-
-// exactLabelNames selects matching series with chunks in [mint, maxt] and returns
-// sorted unique label names only from series with at least one sample in range.
-func (q querier) exactLabelNames(ctx context.Context, mint, maxt int64, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
-	namesSet := make(map[string]struct{})
-	warnings, err := q.forEachSeriesWithSampleInRange(ctx, mint, maxt, matchers, func(s storage.Series) {
-		s.Labels().Range(func(l labels.Label) {
-			namesSet[l.Name] = struct{}{}
-		})
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	return sortedSetWithLimit(namesSet, hints), warnings, nil
-}
-
-func (q querier) forEachSeriesWithSampleInRange(ctx context.Context, mint, maxt int64, matchers []*labels.Matcher, visit func(storage.Series)) (annotations.Annotations, error) {
-	ss := q.Select(ctx, false, &storage.SelectHints{Start: mint, End: maxt}, matchers...)
-	var it chunkenc.Iterator
-	for ss.Next() {
-		s := ss.At()
-		it = s.Iterator(it)
-		if it.Seek(mint) == chunkenc.ValNone {
-			if err := it.Err(); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if it.AtT() <= maxt {
-			visit(s)
-		}
-	}
-	if err := ss.Err(); err != nil {
-		return nil, err
-	}
-	return ss.Warnings(), nil
-}
-
-func sortedSetWithLimit(set map[string]struct{}, hints *storage.LabelHints) []string {
-	res := make([]string, 0, len(set))
-	for v := range set {
-		res = append(res, v)
-	}
-	sort.Strings(res)
-	if hints != nil && hints.Limit > 0 && len(res) > hints.Limit {
-		res = res[:hints.Limit]
-	}
-	return res
 }
 
 func (q querier) checkResourceUtilization() error {

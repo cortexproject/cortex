@@ -378,12 +378,6 @@ querier:
   # CLI flag: -querier.pool-iterator-batches-buf
   [pool_iterator_batches_buf: <boolean> | default = false]
 
-  # [Experimental] If true, /api/v1/labels and /api/v1/label/{name}/values
-  # verify that matching series have at least one sample within [start, end]
-  # when start is specified, instead of relying only on block and TSDB head
-  # index time-range overlap.
-  # CLI flag: -querier.labels-exact-time-range
-  [labels_exact_time_range: <boolean> | default = false]
 ```
 
 ### `blocks_storage_config`

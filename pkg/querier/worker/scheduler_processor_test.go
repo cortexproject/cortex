@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +13,16 @@ import (
 	"github.com/weaveworks/common/httpgrpc"
 	"go.uber.org/atomic"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/cortexproject/cortex/pkg/frontend/v2/frontendv2pb"
 	"github.com/cortexproject/cortex/pkg/querier/stats"
 	"github.com/cortexproject/cortex/pkg/scheduler/schedulerpb"
+	"github.com/cortexproject/cortex/pkg/util/concurrency"
+	"github.com/cortexproject/cortex/pkg/util/test"
 )
 
 // mock querier request handler
@@ -172,4 +178,138 @@ func Test_ToShowNotPanic_RelatedIssue6599(t *testing.T) {
 	}()
 
 	sp.processQueriesOnSingleStream(ctx, nil, lis.Addr().String())
+}
+
+// logLines returns the log lines at the given level containing msg.
+func logLines(logs, lvl, msg string) []string {
+	var lines []string
+	for line := range strings.SplitSeq(logs, "\n") {
+		if strings.Contains(line, "level="+lvl) && strings.Contains(line, msg) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// blockingRequestHandler returns a handler that runs until the query context is cancelled.
+func blockingRequestHandler() *mockRequestHandler {
+	handler := &mockRequestHandler{}
+	handler.On("Handle", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		<-args.Get(0).(context.Context).Done()
+	}).Return(&httpgrpc.HTTPResponse{}, nil)
+	return handler
+}
+
+// cancelingSchedulerServer closes every stream with codes.Canceled. With dispatchRequest it imitates
+// the query-scheduler cancelling an in-flight query: it dispatches one request, then closes the
+// stream by returning the request's context error. Without it, the stream is closed before any
+// request, as a proxy resetting the stream would.
+type cancelingSchedulerServer struct {
+	schedulerpb.UnimplementedSchedulerForQuerierServer
+	dispatchRequest bool
+	loops           atomic.Int32
+}
+
+func (s *cancelingSchedulerServer) QuerierLoop(srv schedulerpb.SchedulerForQuerier_QuerierLoopServer) error {
+	if _, err := srv.Recv(); err != nil {
+		return err
+	}
+	s.loops.Inc()
+
+	if s.dispatchRequest {
+		if err := srv.Send(&schedulerpb.SchedulerToQuerier{QueryID: 1, UserID: "user-1", HttpRequest: &httpgrpc.HTTPRequest{}}); err != nil {
+			return err
+		}
+	}
+	return context.Canceled
+}
+
+func TestSchedulerProcessor_CanceledStream(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		dispatchRequest bool
+		minLoops        int32
+		expectedLevel   string
+	}{
+		// Every stream delivered a request before it was closed, so the backoff must start over
+		// each time and a reconnect waits at most 2*MinBackoff. Without the reset, the 7th stream
+		// could not be opened before 50+100+200+400+800+800ms = 2.35s.
+		"closed by the scheduler to cancel a query": {dispatchRequest: true, minLoops: 7, expectedLevel: "debug"},
+		"closed before any request":                 {dispatchRequest: false, minLoops: 2, expectedLevel: "error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server := &cancelingSchedulerServer{dispatchRequest: tc.dispatchRequest}
+			grpcServer := grpc.NewServer()
+			schedulerpb.RegisterSchedulerForQuerierServer(grpcServer, server)
+
+			lis, err := net.Listen("tcp", "localhost:0")
+			require.NoError(t, err)
+			go func() { _ = grpcServer.Serve(lis) }()
+			t.Cleanup(grpcServer.Stop)
+
+			conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			logs := &concurrency.SyncBuffer{}
+			sp, _ := newSchedulerProcessor(Config{}, blockingRequestHandler(), log.NewLogfmtLogger(logs), nil, "")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				sp.processQueriesOnSingleStream(ctx, conn, lis.Addr().String())
+			}()
+
+			test.Poll(t, 2*time.Second, true, func() any {
+				return server.loops.Load() >= tc.minLoops
+			})
+			cancel()
+			<-done
+
+			debugLines := logLines(logs.String(), "debug", `msg="stream to scheduler canceled"`)
+			errorLines := logLines(logs.String(), "error", `msg="error processing requests from scheduler"`)
+			if tc.expectedLevel == "debug" {
+				require.NotEmpty(t, debugLines)
+				require.Empty(t, errorLines)
+			} else {
+				require.NotEmpty(t, errorLines)
+			}
+		})
+	}
+}
+
+func TestSchedulerProcessor_QuerierLoopReportsReceivedRequest(t *testing.T) {
+	t.Parallel()
+
+	canceled := status.Error(codes.Canceled, context.Canceled.Error())
+
+	for name, tc := range map[string]struct {
+		receiveRequest bool
+	}{
+		"stream closed after a request was received": {receiveRequest: true},
+		"stream closed before any request":           {receiveRequest: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			streamCtx := t.Context()
+			c := &mockQuerierLoopClient{ctx: streamCtx}
+			c.On("Context").Return(streamCtx)
+			if tc.receiveRequest {
+				c.On("Recv").Return(&schedulerpb.SchedulerToQuerier{QueryID: 1, UserID: "user-1", HttpRequest: &httpgrpc.HTTPRequest{}}, nil).Once()
+			}
+			c.On("Recv").Return((*schedulerpb.SchedulerToQuerier)(nil), canceled)
+
+			sp, _ := newSchedulerProcessor(Config{}, blockingRequestHandler(), log.NewNopLogger(), nil, "")
+			receivedRequest, err := sp.querierLoop(c, "test:12345")
+
+			require.Equal(t, codes.Canceled, status.Code(err))
+			require.Equal(t, tc.receiveRequest, receivedRequest)
+		})
+	}
 }

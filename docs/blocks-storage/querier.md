@@ -377,7 +377,6 @@ querier:
   # allocating one per iterator.
   # CLI flag: -querier.pool-iterator-batches-buf
   [pool_iterator_batches_buf: <boolean> | default = false]
-
 ```
 
 ### `blocks_storage_config`

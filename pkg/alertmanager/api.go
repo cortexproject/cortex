@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/alertmanager/template"
 	amtracing "github.com/prometheus/alertmanager/tracing"
 	commoncfg "github.com/prometheus/common/config"
+	"github.com/weaveworks/common/user"
 	"gopkg.in/yaml.v2"
 
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertspb"
@@ -181,6 +182,14 @@ func (am *MultitenantAlertmanager) SetUserConfig(w http.ResponseWriter, r *http.
 		level.Warn(logger).Log("msg", errValidatingConfig, "err", err.Error())
 		http.Error(w, fmt.Sprintf("%s: %s", errValidatingConfig, err.Error()), http.StatusBadRequest)
 		return
+	}
+
+	if am.limits != nil && am.limits.AlertmanagerReceiversTenantHeaderEnabled(userID) {
+		if err := validateTenantHeaderNotSet(cfgDesc.RawConfig, user.OrgIDHeaderName); err != nil {
+			level.Warn(logger).Log("msg", errValidatingConfig, "err", err.Error())
+			http.Error(w, fmt.Sprintf("%s: %s", errValidatingConfig, err.Error()), http.StatusBadRequest)
+			return
+		}
 	}
 
 	err = am.store.SetAlertConfig(r.Context(), cfgDesc)
@@ -462,6 +471,62 @@ func validateAlertmanagerConfig(cfg any) error {
 	}
 
 	return nil
+}
+
+// validateTenantHeaderNotSet returns an error if any HTTP config in the tenant's Alertmanager
+// config sets the given header in its http_headers (X-Scope-OrgID, when
+// -alertmanager.receivers-tenant-header-enabled is true for the tenant). Cortex sets that header
+// itself on webhooks, so a tenant must not be able to send it, from a webhook or any other
+// integration. An empty header allows everything.
+func validateTenantHeaderNotSet(rawConfig, header string) error {
+	if header == "" {
+		return nil
+	}
+	amCfg, err := config.Load(rawConfig)
+	if err != nil {
+		return err
+	}
+	if httpConfigSetsHeader(reflect.ValueOf(amCfg), http.CanonicalHeaderKey(header)) {
+		return fmt.Errorf("setting the %s header in http_headers is not allowed", header)
+	}
+	return nil
+}
+
+// httpConfigSetsHeader reports whether any commoncfg.HTTPClientConfig reachable from v sets the
+// canonical header name in its http_headers.
+func httpConfigSetsHeader(v reflect.Value, header string) bool {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && httpConfigSetsHeader(v.Elem(), header)
+	case reflect.Struct:
+		if v.Type() == reflect.TypeFor[commoncfg.HTTPClientConfig]() && v.CanInterface() {
+			if headers := v.Interface().(commoncfg.HTTPClientConfig).HTTPHeaders; headers != nil {
+				for name := range headers.Headers {
+					if http.CanonicalHeaderKey(name) == header {
+						return true
+					}
+				}
+			}
+		}
+		for _, f := range v.Fields() {
+			if f.CanInterface() && httpConfigSetsHeader(f, header) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if httpConfigSetsHeader(v.Index(i), header) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if httpConfigSetsHeader(v.MapIndex(key), header) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // validateReceiverHTTPConfig validates the HTTP config and returns an error if it contains

@@ -2487,6 +2487,7 @@ type mockAlertManagerLimits struct {
 	maxAlertsSizeBytes             int
 	maxSilencesCount               int
 	maxSilencesSizeBytes           int
+	tenantHeaderEnabled            bool
 }
 
 func (m *mockAlertManagerLimits) AlertmanagerMaxConfigSize(tenant string) int {
@@ -2507,6 +2508,10 @@ func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockCIDRNetworks(user str
 
 func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockPrivateAddresses(user string) bool {
 	panic("implement me")
+}
+
+func (m *mockAlertManagerLimits) AlertmanagerReceiversTenantHeaderEnabled(user string) bool {
+	return m.tenantHeaderEnabled
 }
 
 func (m *mockAlertManagerLimits) NotificationRateLimit(_ string, integration string) rate.Limit {

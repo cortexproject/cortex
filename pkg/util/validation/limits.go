@@ -254,6 +254,7 @@ type Limits struct {
 	// Alertmanager.
 	AlertmanagerReceiversBlockCIDRNetworks     flagext.CIDRSliceCSV `yaml:"alertmanager_receivers_firewall_block_cidr_networks" json:"alertmanager_receivers_firewall_block_cidr_networks"`
 	AlertmanagerReceiversBlockPrivateAddresses bool                 `yaml:"alertmanager_receivers_firewall_block_private_addresses" json:"alertmanager_receivers_firewall_block_private_addresses"`
+	AlertmanagerReceiversTenantHeaderEnabled   bool                 `yaml:"alertmanager_receivers_tenant_header_enabled" json:"alertmanager_receivers_tenant_header_enabled"`
 
 	NotificationRateLimit               float64                  `yaml:"alertmanager_notification_rate_limit" json:"alertmanager_notification_rate_limit"`
 	NotificationRateLimitPerIntegration NotificationRateLimitMap `yaml:"alertmanager_notification_rate_limit_per_integration" json:"alertmanager_notification_rate_limit_per_integration"`
@@ -385,6 +386,7 @@ func (l *Limits) RegisterFlags(f *flag.FlagSet) {
 	// Alertmanager.
 	f.Var(&l.AlertmanagerReceiversBlockCIDRNetworks, "alertmanager.receivers-firewall-block-cidr-networks", "Comma-separated list of network CIDRs to block in Alertmanager receiver integrations.")
 	f.BoolVar(&l.AlertmanagerReceiversBlockPrivateAddresses, "alertmanager.receivers-firewall-block-private-addresses", false, "True to block private and local addresses in Alertmanager receiver integrations. It blocks private addresses defined by  RFC 1918 (IPv4 addresses) and RFC 4193 (IPv6 addresses), as well as loopback, local unicast and local multicast addresses.")
+	f.BoolVar(&l.AlertmanagerReceiversTenantHeaderEnabled, "alertmanager.receivers-tenant-header-enabled", false, "True to make every webhook the tenant's Alertmanager sends carry the X-Scope-OrgID header set to the tenant ID, replacing any value from the tenant's config, and to refuse a tenant config that sets X-Scope-OrgID in http_headers, on upload and when it is loaded. Other integrations are unchanged. Lets a webhook receiver trust which tenant sent a notification.")
 
 	f.Float64Var(&l.NotificationRateLimit, "alertmanager.notification-rate-limit", 0, "Per-user rate limit for sending notifications from Alertmanager in notifications/sec. 0 = rate limit disabled. Negative value = no notifications are allowed.")
 
@@ -1140,6 +1142,12 @@ func (o *Overrides) AlertmanagerReceiversBlockCIDRNetworks(user string) []flagex
 // in the Alertmanager receivers for the given user.
 func (o *Overrides) AlertmanagerReceiversBlockPrivateAddresses(user string) bool {
 	return o.GetOverridesForUser(user).AlertmanagerReceiversBlockPrivateAddresses
+}
+
+// AlertmanagerReceiversTenantHeaderEnabled returns true if the given user's webhooks carry the
+// X-Scope-OrgID header set to the user ID.
+func (o *Overrides) AlertmanagerReceiversTenantHeaderEnabled(user string) bool {
+	return o.GetOverridesForUser(user).AlertmanagerReceiversTenantHeaderEnabled
 }
 
 // MaxExemplars gets the maximum number of exemplars that will be stored per user. 0 or less means disabled.

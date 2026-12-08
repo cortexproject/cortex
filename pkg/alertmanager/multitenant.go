@@ -200,6 +200,10 @@ type Limits interface {
 	// in the Alertmanager receivers for the given user.
 	AlertmanagerReceiversBlockPrivateAddresses(user string) bool
 
+	// AlertmanagerReceiversTenantHeaderEnabled returns true if the user's webhooks carry the
+	// X-Scope-OrgID header set to the user ID, and the user's config may not set that header.
+	AlertmanagerReceiversTenantHeaderEnabled(user string) bool
+
 	// NotificationRateLimit methods return limit used by rate-limiter for given integration.
 	// If set to 0, no notifications are allowed.
 	// rate.Inf = all notifications are allowed.
@@ -868,6 +872,15 @@ func (am *MultitenantAlertmanager) setConfig(cfg alertspb.AlertConfigDesc) error
 	// 3) finally, the cortex AM instance is restarted and the running version is no longer present
 	if userAmConfig == nil {
 		return fmt.Errorf("no usable Alertmanager configuration for %v", cfg.User)
+	}
+
+	// With -alertmanager.receivers-tenant-header-enabled on for the tenant, a config that sets
+	// X-Scope-OrgID in any http_headers is refused here too, whenever it was stored. Like an
+	// invalid config, it isn't applied, and a working config already running is kept.
+	if am.limits != nil && am.limits.AlertmanagerReceiversTenantHeaderEnabled(cfg.User) {
+		if err := validateTenantHeaderNotSet(rawCfg, user.OrgIDHeaderName); err != nil {
+			return fmt.Errorf("invalid Cortex configuration for %v: %v", cfg.User, err)
+		}
 	}
 
 	// Transform webhook configs URLs to the per tenant monitor

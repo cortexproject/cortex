@@ -54,6 +54,7 @@ import (
 	commoncfg "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/route"
+	"github.com/weaveworks/common/user"
 	"golang.org/x/time/rate"
 
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertstore"
@@ -365,7 +366,7 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	// Create a firewall binded to the per-tenant config.
 	firewallDialer := util_net.NewFirewallDialer(newFirewallDialerConfigProvider(userID, am.cfg.Limits))
 
-	integrationsMap, err := buildIntegrationsMap(conf.Receivers, tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
+	integrationsMap, err := buildIntegrationsMap(withTenantHeader(conf.Receivers, tenantHeader(am.cfg.Limits, userID), userID), tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
 		if am.cfg.Limits != nil {
 			rl := &tenantRateLimits{
 				tenant:      userID,
@@ -513,6 +514,59 @@ func buildIntegrationsMap(nc []config.Receiver, tmpl *template.Template, firewal
 		integrationsMap[rcv.Name] = integrations
 	}
 	return integrationsMap, nil
+}
+
+// tenantHeader returns X-Scope-OrgID if the tenant's webhooks carry it
+// (-alertmanager.receivers-tenant-header-enabled), or "" if not.
+func tenantHeader(limits Limits, userID string) string {
+	if limits != nil && limits.AlertmanagerReceiversTenantHeaderEnabled(userID) {
+		return user.OrgIDHeaderName
+	}
+	return ""
+}
+
+// withTenantHeader returns receivers in which every webhook carries the given header set to
+// userID, replacing any value of that header from the tenant's config, so a receiver can
+// trust which tenant sent a webhook. The tenant's config is left as it is (each webhook and
+// its HTTP config are copied). Other integrations are unchanged. An empty header is a no-op.
+func withTenantHeader(receivers []config.Receiver, header, userID string) []config.Receiver {
+	if header == "" {
+		return receivers
+	}
+	out := make([]config.Receiver, len(receivers))
+	for i, rcv := range receivers {
+		out[i] = rcv
+		if len(rcv.WebhookConfigs) == 0 {
+			continue
+		}
+		out[i].WebhookConfigs = make([]*webhook.WebhookConfig, len(rcv.WebhookConfigs))
+		for j, wh := range rcv.WebhookConfigs {
+			whCopy := *wh
+			whCopy.HTTPConfig = withHeader(wh.HTTPConfig, header, userID)
+			out[i].WebhookConfigs[j] = &whCopy
+		}
+	}
+	return out
+}
+
+// withHeader returns a copy of cfg (the default HTTP config if nil) in which the header is
+// set to value, replacing any value of it (header names compared canonically).
+func withHeader(cfg *commoncfg.HTTPClientConfig, header, value string) *commoncfg.HTTPClientConfig {
+	httpCfg := commoncfg.DefaultHTTPClientConfig
+	if cfg != nil {
+		httpCfg = *cfg
+	}
+	headers := map[string]commoncfg.Header{}
+	if httpCfg.HTTPHeaders != nil {
+		for name, h := range httpCfg.HTTPHeaders.Headers {
+			if http.CanonicalHeaderKey(name) != http.CanonicalHeaderKey(header) {
+				headers[name] = h
+			}
+		}
+	}
+	headers[header] = commoncfg.Header{Values: []string{value}}
+	httpCfg.HTTPHeaders = &commoncfg.Headers{Headers: headers}
+	return &httpCfg
 }
 
 // buildReceiverIntegrations builds a list of integration notifiers off of a

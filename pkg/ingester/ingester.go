@@ -76,6 +76,9 @@ import (
 const (
 	// RingKey is the key under which we store the ingesters ring in the KVStore.
 	RingKey = "ring"
+
+	// PartitionRingKey is the key under which we store the partition ring in the KVStore.
+	PartitionRingKey = "partitionRing"
 )
 
 const (
@@ -114,14 +117,39 @@ var (
 	errLabelsOutOfOrder = errors.New("labels out of order")
 	errTsdbShipping     = errors.New("tsdb is in state activeShipping")
 
+	errPartitionRingNeedsTokensFile = errors.New("the partition ring requires -ingester.tokens-file-path unless -ingester.partition-ring.partition-from-instance-id is set: the file is the only record of which partition an instance owns once the ring forgets it")
+
+	errPartitionRingNeedsKeepOnShutdown = errors.New("the partition ring requires -ingester.unregister-on-shutdown=false: a member removed on a clean stop takes its zone out of its partition, so restarting a whole zone leaves no partition taking writes")
+
+	errPartitionRingWithRingOwnership = errors.New("the partition ring does not support -ingester.use-ring-ownership-for-limits: the ownership shares are computed from the ingester ring, which an ingester on the partition ring does not join")
+
+	errPartitionRingTokensAreFixed = errors.New("token renewal does not apply to the partition ring: the tokens belong to the partition, and a partition's tokens are fixed by its index")
+
 	tsChunksPool zeropool.Pool[[]client.TimeSeriesChunk]
 
 	distributorWorkerOrgIDRe = regexp.MustCompile(`^ingester-.+-stream-push-worker-\d+$`)
 )
 
+// PartitionRingConfig configures whether this process uses the partition ring
+// in place of the ingester ring.
+type PartitionRingConfig struct {
+	Enabled                 bool `yaml:"enabled"`
+	PartitionFromInstanceID bool `yaml:"partition_from_instance_id"`
+}
+
+// RegisterFlags adds the flags required to config this to the given FlagSet
+func (cfg *PartitionRingConfig) RegisterFlags(f *flag.FlagSet) {
+	f.BoolVar(&cfg.Enabled, "ingester.partition-ring.enabled", false, "Experimental: Make the distributor, querier and ingester use the partition ring, where tokens belong to partitions of one ingester per zone, instead of the ingester ring. The ingesters must run in exactly as many zones as the replication factor, and an ingester in an extra zone refuses to start. The partition ring's DynamoDB items never expire, whatever -dynamodb.ttl-time the ingester ring is given, so an ingester stopped without being forgotten stays in the partition ring.")
+	f.BoolVar(&cfg.PartitionFromInstanceID, "ingester.partition-ring.partition-from-instance-id", false, "Experimental: With -ingester.partition-ring.enabled, each ingester owns the partition numbered by the ordinal at the end of its instance ID, so ingester-zone-a-5 owns p-5, instead of the lowest free slot in its zone. Instance IDs must end in -<N>, with N from 0 to 9999 and no leading zeros, numbered the same way in every zone, as one StatefulSet per zone numbers its pods. An ingester refuses to start when the partition ring or its tokens file places it in another partition.")
+}
+
 // Config for an Ingester.
 type Config struct {
 	LifecyclerConfig ring.LifecyclerConfig `yaml:"lifecycler"`
+
+	// Read by every target that reads the ingester ring, so one setting moves
+	// the write path, the read path and the registration together.
+	PartitionRing PartitionRingConfig `yaml:"partition_ring"`
 
 	// Config for metadata purging.
 	MetadataRetainPeriod time.Duration `yaml:"metadata_retain_period"`
@@ -197,6 +225,7 @@ type Config struct {
 // RegisterFlags adds the flags required to config this to the given FlagSet
 func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	cfg.LifecyclerConfig.RegisterFlags(f)
+	cfg.PartitionRing.RegisterFlags(f)
 
 	f.DurationVar(&cfg.MetadataRetainPeriod, "ingester.metadata-retain-period", 10*time.Minute, "Period at which metadata we have not seen will remain in memory before being deleted.")
 
@@ -927,12 +956,41 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		}, i.getOldestUnshippedBlockMetric)
 	}
 
+	ringRegisterer := prometheus.WrapRegistererWithPrefix("cortex_", registerer)
 	ownershipDelegate := &ringOwnershipDelegate{enabled: cfg.UseRingOwnershipForLimits}
-	lifecycler, err := ring.NewLifecyclerWithDelegate(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, prometheus.WrapRegistererWithPrefix("cortex_", registerer), ownershipDelegate)
+	var lifecycler *ring.Lifecycler
+	if cfg.PartitionRing.Enabled {
+		// Checked here rather than in Config.Validate, which runs for every
+		// target, so a distributor doesn't have to set an ingester path.
+		if cfg.LifecyclerConfig.TokensFilePath == "" {
+			// The instance ID names the partition, so the file is not needed to
+			// find it.
+			if !cfg.PartitionRing.PartitionFromInstanceID {
+				return nil, errPartitionRingNeedsTokensFile
+			}
+			level.Warn(logger).Log("msg", "-ingester.tokens-file-path is not set: an ingester whose partition ring entry is lost comes back ACTIVE even if it was READONLY, and starts without checking which partition's series its disk holds")
+		}
+		// The shutdown endpoint still unregisters, because it overrides this.
+		if cfg.LifecyclerConfig.UnregisterOnShutdown {
+			return nil, errPartitionRingNeedsKeepOnShutdown
+		}
+		if cfg.UseRingOwnershipForLimits {
+			return nil, errPartitionRingWithRingOwnership
+		}
+
+		// Passed on the lifecycler's own config, so the setting reaches it
+		// without every caller of NewPartitionLifecycler having to carry it too.
+		lifecyclerCfg := cfg.LifecyclerConfig
+		lifecyclerCfg.PartitionFromInstanceID = cfg.PartitionRing.PartitionFromInstanceID
+
+		i.lifecycler, err = ring.NewPartitionLifecycler(lifecyclerCfg, i, "ingester", PartitionRingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, ringRegisterer)
+	} else {
+		lifecycler, err = ring.NewLifecyclerWithDelegate(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, ringRegisterer, ownershipDelegate)
+		i.lifecycler = lifecycler
+	}
 	if err != nil {
 		return nil, err
 	}
-	i.lifecycler = lifecycler
 	i.subservicesWatcher = services.NewFailureWatcher()
 	i.subservicesWatcher.WatchService(i.lifecycler)
 
@@ -946,6 +1004,7 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		cfg.LifecyclerConfig.RingConfig.ZoneAwarenessEnabled,
 		cfg.AdminLimitMessage,
 	)
+	i.limiter.partitionRingEnabled = cfg.PartitionRing.Enabled
 
 	if cfg.UseRingOwnershipForLimits {
 		newRing := func() (*ring.Ring, error) {
@@ -1358,7 +1417,13 @@ func (i *Ingester) updateLabelSetMetrics() {
 	i.validateMetrics.UpdateLabelSet(activeUserSet, i.logger)
 }
 
+// RenewTokenHandler renews 10% of this ingester's tokens. With the partition
+// ring it renews nothing and answers 400.
 func (i *Ingester) RenewTokenHandler(w http.ResponseWriter, r *http.Request) {
+	if i.cfg.PartitionRing.Enabled {
+		http.Error(w, errPartitionRingTokensAreFixed.Error(), http.StatusBadRequest)
+		return
+	}
 	i.lifecycler.RenewTokens(0.1, r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }

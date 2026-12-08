@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,6 +68,14 @@ type PartitionLifecycler struct {
 	// requiredZones is how many zones a partition needs covered to take writes.
 	requiredZones int
 
+	// instancePartitionID is the partition the instance ID names, and is empty
+	// unless LifecyclerConfig.PartitionFromInstanceID is set.
+	instancePartitionID string
+
+	// tokenFileErr is why the token file could not be read, and is nil when there
+	// is no path, no file, or it was read. It is set before the ring write.
+	tokenFileErr error
+
 	// Whether to flush if transfer fails on shutdown.
 	flushOnShutdown      *atomic.Bool
 	unregisterOnShutdown *atomic.Bool
@@ -117,6 +127,20 @@ func NewPartitionLifecycler(
 	if err := validatePartitionLifecyclerConfig(cfg); err != nil {
 		return nil, err
 	}
+	if !cfg.RingConfig.ZoneAwarenessEnabled {
+		level.Warn(logger).Log("msg", fmt.Sprintf("zone awareness is disabled: queries fail once %d or more ingesters are unhealthy, so they don't survive a zone outage", cfg.RingConfig.ReplicationFactor/2+1),
+			"ring", ringName)
+	}
+
+	// Parsed once here, so an instance whose ID names no partition fails to start.
+	instancePartitionID := ""
+	if cfg.PartitionFromInstanceID {
+		id, err := partitionIDFromInstanceID(cfg.ID)
+		if err != nil {
+			return nil, fmt.Errorf("%s takes each instance's partition from its instance ID: %w", partitionFromInstanceIDFlag, err)
+		}
+		instancePartitionID = id
+	}
 
 	addr, err := GetInstanceAddr(cfg.Addr, cfg.InfNames, logger)
 	if err != nil {
@@ -149,6 +173,7 @@ func NewPartitionLifecycler(
 		RingKey:              ringKey,
 		Zone:                 cfg.Zone,
 		requiredZones:        cfg.RingConfig.ReplicationFactor,
+		instancePartitionID:  instancePartitionID,
 		autoJoinOnStartup:    autoJoinOnStartup,
 		heartbeatJitter:      partitionHeartbeatJitter,
 		flushOnShutdown:      atomic.NewBool(flushOnShutdown),
@@ -175,8 +200,6 @@ func validatePartitionLifecyclerConfig(cfg LifecyclerConfig) error {
 		return errors.New("the partition ring lifecycler requires an instance ID")
 	case cfg.Zone == "":
 		return errors.New("the partition ring lifecycler requires an availability zone")
-	case !cfg.RingConfig.ZoneAwarenessEnabled:
-		return errors.New("the partition ring lifecycler requires zone awareness to be enabled")
 	case cfg.RingConfig.ReplicationFactor < 1:
 		return fmt.Errorf("the partition ring lifecycler requires a replication factor of at least 1, got %d", cfg.RingConfig.ReplicationFactor)
 	case usesMemberlistKVStore(cfg.RingConfig.KVStore):
@@ -196,6 +219,22 @@ func usesMemberlistKVStore(cfg kv.Config) bool {
 		return cfg.Multi.Primary == memberlistKVStoreName || cfg.Multi.Secondary == memberlistKVStoreName
 	}
 	return false
+}
+
+// partitionIDFromInstanceID returns the partition numbered by the ordinal at the
+// end of the instance ID, so ingester-zone-a-5 owns p-5. The ordinal is the text
+// after the last "-", and only the form FormatPartitionID produces is accepted.
+func partitionIDFromInstanceID(instanceID string) (string, error) {
+	_, ordinal, found := strings.CutLast(instanceID, "-")
+	if !found {
+		return "", fmt.Errorf("instance ID %q does not end in a %q followed by an ordinal", instanceID, "-")
+	}
+
+	id := partitionIDPrefix + ordinal
+	if _, err := ParsePartitionID(id); err != nil {
+		return "", fmt.Errorf("instance ID %q does not end in an ordinal from 0 to %d, written without padding or a sign: %w", instanceID, maxPartitionIndex, err)
+	}
+	return id, nil
 }
 
 // starting registers this instance in the ring before the service reports
@@ -344,10 +383,13 @@ heartbeatLoop:
 	}
 
 	if i.ShouldUnregisterOnShutdown() {
-		if err := i.unregister(context.Background()); err != nil {
+		removed, err := i.unregister(context.Background())
+		if err != nil {
 			return fmt.Errorf("failed to unregister from the KV store, ring %s: %w", i.RingName, err)
 		}
-		level.Info(i.logger).Log("msg", "instance removed from the partition ring", "ring", i.RingName)
+		if removed {
+			level.Info(i.logger).Log("msg", "instance removed from the partition ring", "ring", i.RingName)
+		}
 	}
 
 	return nil
@@ -359,6 +401,9 @@ func (i *PartitionLifecycler) initRing(ctx context.Context) error {
 	if i.cfg.TokensFilePath == "" {
 		level.Info(i.logger).Log("msg", "not loading the partition from file, tokens file path is empty", "ring", i.RingName)
 	} else if _, err := i.loadTokenFile(); err != nil && !os.IsNotExist(err) {
+		// Kept for the resolution, which refuses an instance whose ID names its
+		// partition only when the ring holds no live member for it.
+		i.tokenFileErr = err
 		level.Error(i.logger).Log("msg", "error loading the partition and previous state from file", "path", i.cfg.TokensFilePath, "err", err)
 	}
 
@@ -453,7 +498,12 @@ func savedStateApplies(desc *PartitionRingDesc, partitionID, instanceID string) 
 // joinRing writes this instance's membership into desc and returns the
 // partition it owns with its member state. It resolves the partition from the
 // ring's own record of this instance, then the token file, then a fresh claim.
+// An instance whose ID names its partition resolves it from that ID instead.
 func (i *PartitionLifecycler) joinRing(desc *PartitionRingDesc, now time.Time) (partitionMembership, error) {
+	if i.instancePartitionID != "" {
+		return i.joinPartitionFromInstanceID(desc, now)
+	}
+
 	// The ring already knows where this instance belongs.
 	id, err := desc.PartitionForMember(i.ID)
 	switch {
@@ -495,6 +545,11 @@ func (i *PartitionLifecycler) joinRing(desc *PartitionRingDesc, now time.Time) (
 		return partitionMembership{}, err
 	}
 
+	// Both steps below add a new member.
+	if err := i.checkZoneFits(desc); err != nil {
+		return partitionMembership{}, err
+	}
+
 	if fromFile := i.partitionIDFromFile(); fromFile != "" {
 		savedState := savedStateApplies(desc, fromFile, i.ID)
 		joined, err := i.joinPartitionFromFile(desc, fromFile, now)
@@ -514,6 +569,123 @@ func (i *PartitionLifecycler) joinRing(desc *PartitionRingDesc, now time.Time) (
 	}
 	level.Info(i.logger).Log("msg", "claimed a partition", "ring", i.RingName, "partition", id, "created", created)
 	return partitionMembership{partitionID: id, state: PENDING, savedState: false}, nil
+}
+
+// joinPartitionFromInstanceID writes this instance's membership into the
+// partition its instance ID names, and returns that partition with the state
+// its member holds. That partition is the only one this instance owns in this
+// mode, so a ring entry or token file placing it in another refuses the start.
+// One the ring lacks, or holds DELETED, is recreated at its own index.
+func (i *PartitionLifecycler) joinPartitionFromInstanceID(desc *PartitionRingDesc, now time.Time) (partitionMembership, error) {
+	target := i.instancePartitionID
+
+	// The token file names the partition whose series this instance's disk holds.
+	fromFile := i.partitionIDFromFile()
+	if fromFile != "" && fromFile != target {
+		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, but %s names partition %s, whose series its disk may hold: %s",
+			partitionFromInstanceIDFlag, i.ID, target, i.cfg.TokensFilePath, fromFile, partitionMismatchRefusal)
+	}
+
+	// The ring already holds it where it belongs, so only its address and state
+	// are written through.
+	if stored, live := partitionLiveMember(desc.Partitions[target], i.ID); live {
+		state := restoredMemberState(stored.State, i.getPreviousState(), i.autoJoinOnStartup)
+		if err := desc.AddMember(target, i.member(state), i.requiredZones, now); err != nil {
+			return partitionMembership{}, i.withZoneChangeRemedy(err, target, stored.Zone)
+		}
+
+		level.Info(i.logger).Log("msg", "existing member found in the partition its instance ID names", "ring", i.RingName, "partition", target, "state", state)
+		return partitionMembership{partitionID: target, state: state, savedState: true}, nil
+	}
+
+	// Live in some other partition, so joining the one its ID names would serve
+	// a token range it does not hold.
+	switch other, err := desc.PartitionForMember(i.ID); {
+	case err == nil:
+		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, but the partition ring holds it live in partition %s, whose series its disk may hold: %s",
+			partitionFromInstanceIDFlag, i.ID, target, other, partitionMismatchRefusal)
+	case !errors.Is(err, ErrPartitionMemberNotFound):
+		return partitionMembership{}, err
+	}
+
+	// With no live member in the ring, an unreadable token file leaves nothing to
+	// check the instance ID against. StoreToFile renames a temporary file without
+	// an fsync, so a node crash can leave a short one.
+	if i.tokenFileErr != nil {
+		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, and the partition ring holds no live member for it, but %s cannot be read, so nothing says which partition's series its disk holds: %w; if its disk holds no series, or only %s's, remove %s and start it again",
+			partitionFromInstanceIDFlag, i.ID, target, i.cfg.TokensFilePath, i.tokenFileErr, target, i.cfg.TokensFilePath)
+	}
+
+	if err := i.checkZoneFits(desc); err != nil {
+		return partitionMembership{}, err
+	}
+
+	// Read before anything writes to the partition, because recreating it and
+	// adding a member both reconcile its state.
+	savedState := fromFile == target && savedStateApplies(desc, target, i.ID)
+
+	// A deleted partition has given up its tokens, so recreating it is the only
+	// way the instance that owns it comes back to the same token range. Only a
+	// start recreates one, as in the default mode: a heartbeat never does.
+	if desc.Partitions[target].State == PARTITION_DELETED {
+		index, err := ParsePartitionID(target)
+		if err != nil {
+			return partitionMembership{}, err
+		}
+		if _, err := desc.createPartition(index, now); err != nil {
+			return partitionMembership{}, err
+		}
+		level.Warn(i.logger).Log("msg", "the partition this instance's ID names was deleted, recreating it", "ring", i.RingName, "partition", target)
+	}
+
+	if err := i.rejoinPartition(desc, target, now); err != nil {
+		if errors.Is(err, errPartitionZoneHeld) {
+			return partitionMembership{}, fmt.Errorf("%w; %s assigns instance %s partition %s, so it cannot start while another instance holds its zone there",
+				err, partitionFromInstanceIDFlag, i.ID, target)
+		}
+		return partitionMembership{}, err
+	}
+
+	level.Info(i.logger).Log("msg", "joined the partition its instance ID names", "ring", i.RingName, "partition", target)
+	return partitionMembership{partitionID: target, state: PENDING, savedState: savedState}, nil
+}
+
+// partitionFromInstanceIDFlag turns on taking the partition from the instance
+// ID. Every refusal the mode adds names it.
+const partitionFromInstanceIDFlag = "-ingester.partition-ring.partition-from-instance-id"
+
+// partitionMismatchRefusal ends the refusals of an instance the ring or its
+// token file places in another partition. It names no fix, because the safe one
+// depends on how the process restarts and on what its disk holds.
+const partitionMismatchRefusal = "it cannot start while the partition ring or its token file places it in another partition"
+
+// checkZoneFits refuses to add this instance's zone to a ring that already has
+// live members in as many zones as a partition takes, because an extra zone's
+// instances would each sit alone in a partition that never takes writes.
+func (i *PartitionLifecycler) checkZoneFits(desc *PartitionRingDesc) error {
+	zones := partitionRingLiveZones(desc)
+	if _, ok := zones[i.Zone]; ok || len(zones) < i.requiredZones {
+		return nil
+	}
+	return fmt.Errorf("instance %s cannot register in zone %s: the partition ring needs exactly %d zones, one per replica, and already has live members in zones %s",
+		i.ID, i.Zone, i.requiredZones, strings.Join(slices.Sorted(maps.Keys(zones)), ", "))
+}
+
+// partitionRingLiveZones returns the zones holding a live member. Tombstones and
+// members of DELETED partitions don't count.
+func partitionRingLiveZones(desc *PartitionRingDesc) map[string]struct{} {
+	zones := map[string]struct{}{}
+	for _, p := range desc.Partitions {
+		if p.State == PARTITION_DELETED {
+			continue
+		}
+		for _, inst := range p.Instances {
+			if inst.State != LEFT {
+				zones[inst.Zone] = struct{}{}
+			}
+		}
+	}
+	return zones
 }
 
 // withZoneChangeRemedy adds a remedy to err for an instance that came back in a
@@ -614,7 +786,8 @@ func (i *PartitionLifecycler) heartbeat(ctx context.Context) {
 // updateRing records that this instance is alive, and refreshes its address if
 // the one the ring advertises is stale, both in the partition this instance
 // owns and nowhere else. Stray partitions are returned rather than written
-// here, because one compare-and-swap writes at most one partition. With
+// here, because one compare-and-swap writes at most one partition. Each call's
+// outcome goes to the heartbeat failure counter and the last-success gauge. With
 // rejoinIfMissing false a membership that is gone is left alone, which a
 // shutdown needs: registering again would leave a partition whose only member
 // never heartbeats again.
@@ -622,14 +795,22 @@ func (i *PartitionLifecycler) updateRing(ctx context.Context, rejoinIfMissing bo
 	partitionID := i.getPartitionID()
 	if partitionID == "" {
 		// Defensive: both callers run only after initRing recorded a partition.
+		i.metrics.heartbeatFailures.Inc()
 		return nil, errors.New("instance owns no partition to update")
 	}
 
 	var (
 		desc  *PartitionRingDesc
 		stray []string
+
+		// confirmed records whether the swap left this instance's entry current in
+		// the ring. Writing nothing because the entry is already current counts too.
+		confirmed bool
 	)
 	err := i.KVStore.CAS(ctx, i.RingKey, func(in any) (any, bool, error) {
+		// Reset per call: the store retries the callback on a conflict, and only
+		// the last one decides what is written.
+		confirmed = false
 		desc = partitionRingDescFrom(in)
 		stored := desc.Clone().(*PartitionRingDesc)
 		now := time.Now()
@@ -677,12 +858,18 @@ func (i *PartitionLifecycler) updateRing(ctx context.Context, rejoinIfMissing bo
 		if desc.Equal(stored) {
 			// A stored timestamp at or past the clock leaves a heartbeat nothing to
 			// write, and nothing to retry, as in casMemberState.
+			confirmed = true
 			return nil, false, nil
 		}
+		confirmed = true
 		return desc, true, nil
 	})
 	if err != nil {
+		i.metrics.heartbeatFailures.Inc()
 		return nil, err
+	}
+	if confirmed {
+		i.metrics.lastSuccessfulHeartbeat.SetToCurrentTime()
 	}
 
 	i.updateCounters(desc)
@@ -804,24 +991,31 @@ func (i *PartitionLifecycler) rejoinRing(desc *PartitionRingDesc, partitionID st
 
 // unregister removes this instance's member from its partition, and never the
 // partition itself: one this empties stays NON_READY with the tokens of its own
-// index until something deletes it with DeletePartition.
-func (i *PartitionLifecycler) unregister(ctx context.Context) error {
+// index until something deletes it with DeletePartition. It reports whether it
+// removed anything.
+func (i *PartitionLifecycler) unregister(ctx context.Context) (bool, error) {
 	partitionID := i.getPartitionID()
 	if partitionID == "" {
 		// Defensive: only stopping() unregisters, after initRing recorded one.
 		level.Info(i.logger).Log("msg", "instance owns no partition, nothing to unregister", "ring", i.RingName)
-		return nil
+		return false, nil
 	}
 
 	level.Debug(i.logger).Log("msg", "unregistering instance from the partition ring", "ring", i.RingName, "partition", partitionID)
 
-	return i.KVStore.CAS(ctx, i.RingKey, func(in any) (any, bool, error) {
+	removed := false
+	err := i.KVStore.CAS(ctx, i.RingKey, func(in any) (any, bool, error) {
+		// Reset per attempt, so an attempt that reached the removal and then lost
+		// the swap does not report a removal this one did not make.
+		removed = false
+
 		// An absent ring key reads as an empty ring, like a removal that already
 		// happened.
 		desc := partitionRingDescFrom(in)
 
+		// Something else removed it first, by a forget or by deleting its partition,
+		// so there is nothing to write.
 		if _, live := partitionLiveMember(desc.Partitions[partitionID], i.ID); !live {
-			// Something else removed it first, so there is nothing to write.
 			level.Info(i.logger).Log("msg", "instance is already not a live member of its partition, nothing to unregister", "ring", i.RingName, "partition", partitionID)
 			return nil, false, nil
 		}
@@ -829,8 +1023,10 @@ func (i *PartitionLifecycler) unregister(ctx context.Context) error {
 		if err := desc.RemoveMember(partitionID, i.ID, i.requiredZones, time.Now()); err != nil {
 			return nil, false, err
 		}
+		removed = true
 		return desc, true, nil
 	})
+	return removed, err
 }
 
 // ChangeState of the member, for use off of the loop() goroutine.
@@ -1341,16 +1537,28 @@ func partitionZoneHolder(p PartitionDesc, instanceID, zone string) (string, bool
 // partitionLifecyclerMetrics are one PartitionLifecycler's metrics. The names are
 // distinct from LifecyclerMetrics', so both sets fit in one registry.
 type partitionLifecyclerMetrics struct {
-	heartbeats       prometheus.Counter
-	shutdownDuration *prometheus.HistogramVec
-	partitionState   *prometheus.GaugeVec
+	heartbeats              prometheus.Counter
+	heartbeatFailures       prometheus.Counter
+	lastSuccessfulHeartbeat prometheus.Gauge
+	shutdownDuration        *prometheus.HistogramVec
+	partitionState          *prometheus.GaugeVec
 }
 
 func newPartitionLifecyclerMetrics(ringName string, reg prometheus.Registerer) *partitionLifecyclerMetrics {
 	return &partitionLifecyclerMetrics{
 		heartbeats: promauto.With(reg).NewCounter(prometheus.CounterOpts{
 			Name:        "member_partition_ring_heartbeats_total",
-			Help:        "The total number of heartbeats sent to the partition ring.",
+			Help:        "The total number of heartbeats attempted against the partition ring, successful or not.",
+			ConstLabels: prometheus.Labels{"name": ringName},
+		}),
+		heartbeatFailures: promauto.With(reg).NewCounter(prometheus.CounterOpts{
+			Name:        "member_partition_ring_heartbeat_failures_total",
+			Help:        "The total number of heartbeats that failed to reach the partition ring's KV store.",
+			ConstLabels: prometheus.Labels{"name": ringName},
+		}),
+		lastSuccessfulHeartbeat: promauto.With(reg).NewGauge(prometheus.GaugeOpts{
+			Name:        "member_partition_ring_last_successful_heartbeat_timestamp_seconds",
+			Help:        "Unix timestamp of the last heartbeat that left this instance's entry current in the partition ring.",
 			ConstLabels: prometheus.Labels{"name": ringName},
 		}),
 		shutdownDuration: promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{

@@ -91,6 +91,9 @@ type LifecyclerConfig struct {
 
 	// Injected internally
 	ListenPort int `yaml:"-"`
+
+	// Read only by PartitionLifecycler.
+	PartitionFromInstanceID bool `yaml:"-"`
 }
 
 // RegisterFlags adds the flags required to config this to the given FlagSet

@@ -19,6 +19,11 @@ var (
 	// ErrPartitionMemberNotFound is returned when an instance is not a member of
 	// the given partition.
 	ErrPartitionMemberNotFound = errors.New("instance not found in the partition")
+
+	// ErrPartitionHasMembers is returned when a partition cannot be deleted
+	// because it still has a live member. A caller tells it apart from
+	// ErrPartitionNotFound to report a refusal rather than a missing partition.
+	ErrPartitionHasMembers = errors.New("partition still has a live member")
 )
 
 // PartitionMember is the part of a partition's membership an instance supplies.
@@ -136,7 +141,7 @@ func (d *PartitionRingDesc) ClaimPartition(m PartitionMember, requiredZones int,
 		if partitionHasReadOnlyMember(p) {
 			continue
 		}
-		if d.partitionTakesMember(p, m, requiredZones) == nil {
+		if d.validateMemberInPartition(p, m, requiredZones) == nil {
 			d.putMember(id, p, m, requiredZones, now)
 			return id, false, nil
 		}
@@ -148,7 +153,7 @@ func (d *PartitionRingDesc) ClaimPartition(m PartitionMember, requiredZones int,
 	}
 
 	// Creating is only worth trying if the member could join the new partition.
-	if err := d.partitionTakesMember(PartitionDesc{State: PARTITION_NON_READY}, m, requiredZones); err != nil {
+	if err := d.validateMemberInPartition(PartitionDesc{State: PARTITION_NON_READY}, m, requiredZones); err != nil {
 		return "", false, err
 	}
 
@@ -178,7 +183,7 @@ func (d *PartitionRingDesc) AddMember(partitionID string, m PartitionMember, req
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrPartitionNotFound, partitionID)
 	}
-	if err := d.partitionTakesMember(p, m, requiredZones); err != nil {
+	if err := d.validateMemberInPartition(p, m, requiredZones); err != nil {
 		return fmt.Errorf("partition %s does not take member %s: %w", partitionID, m.ID, err)
 	}
 
@@ -293,7 +298,7 @@ func (d *PartitionRingDesc) DeletePartition(partitionID string, now time.Time) e
 		return nil
 	}
 	if live := partitionLiveMembers(p); live > 0 {
-		return fmt.Errorf("partition %s still has %d member(s)", partitionID, live)
+		return fmt.Errorf("%w: partition %s still has %d member(s)", ErrPartitionHasMembers, partitionID, live)
 	}
 
 	p.Tokens = nil
@@ -338,9 +343,10 @@ func (d *PartitionRingDesc) createPartition(index int, now time.Time) (string, e
 	return id, nil
 }
 
-// partitionTakesMember reports why the member cannot join the partition, or nil
-// if it can. A partition holds at most requiredZones live members, one per zone.
-func (d *PartitionRingDesc) partitionTakesMember(p PartitionDesc, m PartitionMember, requiredZones int) error {
+// validateMemberInPartition reports why the member cannot join the partition,
+// or nil if it can. A partition holds at most requiredZones live members, one
+// per zone.
+func (d *PartitionRingDesc) validateMemberInPartition(p PartitionDesc, m PartitionMember, requiredZones int) error {
 	if p.State == PARTITION_DELETED {
 		return fmt.Errorf("partition is %s", p.State)
 	}

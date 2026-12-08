@@ -47,6 +47,10 @@ type Limiter struct {
 	// When set, global limits are converted to local ones using this
 	// ingester's actual share of the tenant's hash space.
 	ownership *tenantOwnership
+
+	// partitionRingEnabled changes how a tenant's shard size maps onto a number
+	// of ingesters. Set by the ingester, which knows which ring it registers in.
+	partitionRingEnabled bool
 }
 
 // NewLimiter makes a new in-memory series limiter
@@ -338,7 +342,7 @@ func (l *Limiter) convertGlobalToLocalLimit(userID string, globalLimit int) int 
 	// be written to more ingesters than it.
 	if shardSize := l.getShardSize(userID); shardSize > 0 {
 		// We use Min() to protect from the case the expected shard size is > available ingesters.
-		numIngesters = min(numIngesters, util.ShuffleShardExpectedInstances(shardSize, l.getNumZones()))
+		numIngesters = min(numIngesters, l.expectedShardInstances(shardSize))
 	}
 
 	return int((float64(globalLimit) / float64(numIngesters)) * float64(l.replicationFactor))
@@ -365,6 +369,18 @@ func (l *Limiter) getShardSize(userID string) int {
 	}
 
 	return l.limits.IngestionTenantShardSize(userID)
+}
+
+// expectedShardInstances returns how many ingesters a tenant's shard of the
+// given size spreads over. The instance ring shards per zone, so a shard holds
+// that many instances in each zone. A partition instead holds at most
+// ReplicationFactor instances, one per zone, so a shard of partitions holds that
+// many instances per partition.
+func (l *Limiter) expectedShardInstances(shardSize int) int {
+	if l.partitionRingEnabled {
+		return util.ShuffleShardExpectedInstances(shardSize, l.replicationFactor)
+	}
+	return util.ShuffleShardExpectedInstances(shardSize, l.getNumZones())
 }
 
 func (l *Limiter) getNumZones() int {

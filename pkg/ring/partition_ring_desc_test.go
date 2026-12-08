@@ -1478,7 +1478,7 @@ func TestClaimPartition_SkipsReadOnlyPartition(t *testing.T) {
 			claimer.State = state
 
 			// The partition would take the claimer, so the skip sends it to p-1.
-			require.NoError(t, d.partitionTakesMember(d.Partitions["p-0"], claimer, partitionTestZones))
+			require.NoError(t, d.validateMemberInPartition(d.Partitions["p-0"], claimer, partitionTestZones))
 
 			id, created, err := d.ClaimPartition(claimer, partitionTestZones, partitionTestBase.Add(time.Hour))
 			require.NoError(t, err)

@@ -4191,6 +4191,27 @@ lifecycler:
   # CLI flag: -ingester.readiness-check-ring-health
   [readiness_check_ring_health: <boolean> | default = true]
 
+partition_ring:
+  # Experimental: Make the distributor, querier and ingester use the partition
+  # ring, where tokens belong to partitions of one ingester per zone, instead of
+  # the ingester ring. The ingesters must run in exactly as many zones as the
+  # replication factor, and an ingester in an extra zone refuses to start. The
+  # partition ring's DynamoDB items never expire, whatever -dynamodb.ttl-time
+  # the ingester ring is given, so an ingester stopped without being forgotten
+  # stays in the partition ring.
+  # CLI flag: -ingester.partition-ring.enabled
+  [enabled: <boolean> | default = false]
+
+  # Experimental: With -ingester.partition-ring.enabled, each ingester owns the
+  # partition numbered by the ordinal at the end of its instance ID, so
+  # ingester-zone-a-5 owns p-5, instead of the lowest free slot in its zone.
+  # Instance IDs must end in -<N>, with N from 0 to 9999 and no leading zeros,
+  # numbered the same way in every zone, as one StatefulSet per zone numbers its
+  # pods. An ingester refuses to start when the partition ring or its tokens
+  # file places it in another partition.
+  # CLI flag: -ingester.partition-ring.partition-from-instance-id
+  [partition_from_instance_id: <boolean> | default = false]
+
 # Period at which metadata we have not seen will remain in memory before being
 # deleted.
 # CLI flag: -ingester.metadata-retain-period

@@ -263,6 +263,25 @@ func TestPartitionRing_Get_WriteNoActivePartition(t *testing.T) {
 
 	_, err := r.Get(50, Write, nil, nil, nil)
 	require.ErrorIs(t, err, ErrNoActivePartitions)
+	assert.Equal(t, ErrNoActivePartitions.Error(), err.Error())
+}
+
+// With ingesters in fewer zones than the replication factor, the write error says
+// how many zones are registered and how many a partition needs.
+func TestPartitionRing_Get_WriteNoActivePartitionTooFewZones(t *testing.T) {
+	r := partitionRingMakeRing(t, Config{ReplicationFactor: 3}, partitionRingSpec{
+		id:     "p1",
+		state:  PARTITION_NON_READY,
+		tokens: []uint32{100},
+		members: []partitionRingMember{
+			partitionRingActiveMember("p1-a", "zone-a"),
+			partitionRingActiveMember("p1-b", "zone-b"),
+		},
+	})
+
+	_, err := r.Get(50, Write, nil, nil, nil)
+	require.ErrorIs(t, err, ErrNoActivePartitions)
+	assert.Equal(t, "no ACTIVE partition in the partition ring: ingesters are registered in 2 of the 3 zones a partition needs", err.Error())
 }
 
 func TestPartitionRing_Get_ReadServedFromPartition(t *testing.T) {

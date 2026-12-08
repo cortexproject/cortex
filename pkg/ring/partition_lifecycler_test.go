@@ -2,6 +2,7 @@ package ring
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/cortexproject/cortex/pkg/ring/kv"
 	"github.com/cortexproject/cortex/pkg/ring/kv/consul"
@@ -529,6 +531,120 @@ func TestPartitionLifecycler_ConcurrentStartFillsEachZoneSlotOnce(t *testing.T) 
 			assert.Len(t, desc.Partitions, groups)
 		})
 	}
+}
+
+// TestPartitionLifecycler_RefusesAZoneBeyondTheReplicationFactor checks an instance in
+// one zone too many refuses to start and writes nothing.
+func TestPartitionLifecycler_RefusesAZoneBeyondTheReplicationFactor(t *testing.T) {
+	const perZone = 2
+
+	store := partitionLifecyclerGuard(t, partitionLifecyclerStore(t))
+
+	// One zone's instances at a time, as a zone by zone rollout starts them.
+	for _, zone := range partitionLifecyclerZones {
+		for n := range perZone {
+			cfg := partitionLifecyclerTestConfig(store, fmt.Sprintf("ingester-%s-%d", zone, n), zone)
+			startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
+		}
+	}
+
+	const extraZone = "zone-d"
+	extra := newTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-zone-d-0", extraZone), joinOnStartup)
+	err := services.StartAndAwaitRunning(context.Background(), extra)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), extraZone)
+	for _, zone := range partitionLifecyclerZones {
+		assert.Contains(t, err.Error(), zone)
+	}
+
+	desc := readPartitionRing(t, store)
+	assert.Equal(t, "missing", partitionMemberState(desc, extra.ID))
+	require.Len(t, desc.Partitions, perZone)
+	for id := range desc.Partitions {
+		awaitPartitionState(t, store, id, PARTITION_ACTIVE)
+	}
+}
+
+// TestPartitionLifecycler_RefusesAnExtraZoneNamedInItsTokenFile checks the zone limit
+// holds for an instance whose token file names a lost partition.
+func TestPartitionLifecycler_RefusesAnExtraZoneNamedInItsTokenFile(t *testing.T) {
+	const lostIndex = 5
+
+	store := partitionLifecyclerStore(t)
+	for _, zone := range partitionLifecyclerZones {
+		startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+zone, zone), joinOnStartup, ACTIVE)
+	}
+
+	cfg := partitionLifecyclerTestConfig(store, "ingester-zone-d", "zone-d")
+	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
+	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(lostIndex)}.StoreToFile(cfg.TokensFilePath))
+
+	l := newTestPartitionLifecycler(t, cfg, joinOnStartup)
+	require.Error(t, services.StartAndAwaitRunning(context.Background(), l))
+
+	_, recreated := readPartitionRing(t, store).Partitions[FormatPartitionID(lostIndex)]
+	assert.False(t, recreated)
+}
+
+// TestPartitionLifecycler_AStaleMemberStillHoldsItsZone checks a zone whose members
+// stopped heartbeating still counts towards the zone limit.
+func TestPartitionLifecycler_AStaleMemberStillHoldsItsZone(t *testing.T) {
+	store := partitionLifecyclerStore(t)
+
+	members := map[string]InstanceDesc{}
+	for _, zone := range partitionLifecyclerZones {
+		m := seededMember("ingester-"+zone, zone, ACTIVE)
+		m.Timestamp = time.Now().Add(-time.Hour).Unix()
+		members["ingester-"+zone] = m
+	}
+	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
+		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_ACTIVE, members)
+	})
+
+	l := newTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-zone-d", "zone-d"), joinOnStartup)
+	require.Error(t, services.StartAndAwaitRunning(context.Background(), l))
+}
+
+// TestPartitionLifecycler_ADeletedPartitionHoldsNoZone checks a zone whose only live
+// member is in a DELETED partition isn't counted.
+func TestPartitionLifecycler_ADeletedPartitionHoldsNoZone(t *testing.T) {
+	store := partitionLifecyclerStore(t)
+
+	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
+		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
+			"ingester-a": seededMember("ingester-a", partitionLifecyclerZones[0], ACTIVE),
+			"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
+		})
+		// A merge can leave a live member in a DELETED partition.
+		desc.Partitions[FormatPartitionID(1)] = seededPartition(t, 1, PARTITION_DELETED, map[string]InstanceDesc{
+			"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+		})
+	})
+
+	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-d", "zone-d"), joinOnStartup, ACTIVE)
+	assert.Equal(t, FormatPartitionID(0), l.PartitionID())
+}
+
+// TestPartitionLifecycler_AZoneCanReplaceOneWhoseMembersLeft checks a new zone can join
+// once every member of the zone it replaces has left the ring.
+func TestPartitionLifecycler_AZoneCanReplaceOneWhoseMembersLeft(t *testing.T) {
+	store := partitionLifecyclerStore(t)
+
+	var replaced *PartitionLifecycler
+	for _, zone := range partitionLifecyclerZones {
+		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+		cfg.UnregisterOnShutdown = true
+		replaced = startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
+	}
+	partition := replaced.PartitionID()
+
+	// Leaving writes a tombstone, which doesn't hold the zone.
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), replaced))
+
+	const newZone = "zone-d"
+	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+newZone, newZone), joinOnStartup, ACTIVE)
+	assert.Equal(t, partition, l.PartitionID())
+	awaitPartitionState(t, store, partition, PARTITION_ACTIVE)
 }
 
 func TestPartitionLifecycler_JoinPromotesTheMemberWhenAutoJoinIsOff(t *testing.T) {
@@ -2186,7 +2302,7 @@ func TestPartitionLifecycler_CheckReady(t *testing.T) {
 	assert.Contains(t, err.Error(), PENDING.String())
 
 	// The min ready duration gates an instance that has passed its checks.
-	waitCfg := partitionLifecyclerTestConfig(store, "ingester-wait", "zone-d")
+	waitCfg := partitionLifecyclerTestConfig(partitionLifecyclerStore(t), "ingester-wait", partitionLifecyclerZones[0])
 	waitCfg.ReadinessCheckRingHealth = false
 	waitCfg.MinReadyDuration = time.Hour
 	wait := startTestPartitionLifecycler(t, waitCfg, joinOnStartup, ACTIVE)
@@ -2279,10 +2395,6 @@ func TestNewPartitionLifecycler_RejectsAConfigItCannotPlaceAMemberWith(t *testin
 			mutate: func(cfg *LifecyclerConfig) { cfg.Zone = "" },
 			expect: "availability zone",
 		},
-		"zone awareness disabled": {
-			mutate: func(cfg *LifecyclerConfig) { cfg.RingConfig.ZoneAwarenessEnabled = false },
-			expect: "zone awareness",
-		},
 		"no replication": {
 			mutate: func(cfg *LifecyclerConfig) { cfg.RingConfig.ReplicationFactor = 0 },
 			expect: "replication factor",
@@ -2307,6 +2419,31 @@ func TestNewPartitionLifecycler_RejectsAConfigItCannotPlaceAMemberWith(t *testin
 		require.NoError(t, err)
 		assert.NotNil(t, l)
 	})
+}
+
+// Zone awareness off is allowed, with a warning saying how many unhealthy ingesters fail
+// queries. With it on there is no warning.
+func TestNewPartitionLifecycler_WarnsWithoutZoneAwareness(t *testing.T) {
+	const warning = "zone awareness is disabled: queries fail once 2 or more ingesters are unhealthy, so they don't survive a zone outage"
+	store := partitionLifecyclerStore(t)
+
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("zone awareness %t", enabled), func(t *testing.T) {
+			logs := &concurrency.SyncBuffer{}
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg.RingConfig.ZoneAwarenessEnabled = enabled
+
+			l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false,
+				log.NewSyncLogger(log.NewLogfmtLogger(logs)), nil)
+			require.NoError(t, err)
+			assert.NotNil(t, l)
+			if enabled {
+				assert.NotContains(t, logs.String(), "zone awareness is disabled")
+			} else {
+				assert.Contains(t, logs.String(), warning)
+			}
+		})
+	}
 }
 
 func TestPartitionLifecycler_RegistersMetricsAlongsideAnInstanceLifecycler(t *testing.T) {
@@ -2340,7 +2477,99 @@ func TestPartitionLifecycler_RegistersMetricsAlongsideAnInstanceLifecycler(t *te
 	}
 	assert.Contains(t, names, "member_consul_heartbeats_total")
 	assert.Contains(t, names, "member_partition_ring_heartbeats_total")
+	assert.Contains(t, names, "member_partition_ring_heartbeat_failures_total")
+	assert.Contains(t, names, "member_partition_ring_last_successful_heartbeat_timestamp_seconds")
 	assert.Contains(t, names, "member_partition_ring_partition_state")
+}
+
+// errPartitionHeartbeatStoreDown is what a store that cannot be reached returns.
+var errPartitionHeartbeatStoreDown = errors.New("the KV store is unreachable")
+
+// partitionHeartbeatStore is a store whose compare-and-swaps can be made to
+// fail, which is how a heartbeat that cannot reach the KV store behaves.
+type partitionHeartbeatStore struct {
+	kv.Client
+
+	failing atomic.Bool
+}
+
+func (s *partitionHeartbeatStore) CAS(ctx context.Context, key string, f func(in any) (any, bool, error)) error {
+	if s.failing.Load() {
+		return errPartitionHeartbeatStoreDown
+	}
+	return s.Client.CAS(ctx, key, f)
+}
+
+// The heartbeat metrics separate a member whose heartbeat reaches the KV store
+// from a live one whose heartbeat does not: the attempt counter moves either
+// way, and only a heartbeat that leaves the entry current stamps the timestamp.
+func TestPartitionLifecycler_HeartbeatMetricsFollowTheKVStore(t *testing.T) {
+	store := &partitionHeartbeatStore{Client: partitionLifecyclerStore(t)}
+	reg := prometheus.NewPedanticRegistry()
+
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	// The first heartbeat waits at least half a period, so a period this long
+	// keeps the lifecycler's own loop out of the counts below.
+	cfg.HeartbeatPeriod = time.Hour
+
+	l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), reg)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), l) })
+
+	// Registering is not a heartbeat, so there is no successful heartbeat yet.
+	require.Zero(t, promtestutil.ToFloat64(l.metrics.heartbeats))
+	require.Zero(t, promtestutil.ToFloat64(l.metrics.lastSuccessfulHeartbeat))
+
+	before := float64(time.Now().Unix())
+	l.heartbeat(context.Background())
+
+	assert.Equal(t, float64(1), promtestutil.ToFloat64(l.metrics.heartbeats))
+	assert.Zero(t, promtestutil.ToFloat64(l.metrics.heartbeatFailures))
+	stamped := promtestutil.ToFloat64(l.metrics.lastSuccessfulHeartbeat)
+	assert.GreaterOrEqual(t, stamped, before)
+
+	store.failing.Store(true)
+	// Put the store back before the lifecycler shuts down, so the shutdown is not
+	// fighting a dead store as well.
+	defer store.failing.Store(false)
+
+	l.heartbeat(context.Background())
+
+	assert.Equal(t, float64(2), promtestutil.ToFloat64(l.metrics.heartbeats))
+	assert.Equal(t, float64(1), promtestutil.ToFloat64(l.metrics.heartbeatFailures))
+	assert.Equal(t, stamped, promtestutil.ToFloat64(l.metrics.lastSuccessfulHeartbeat))
+}
+
+// A shutdown heartbeat that finds its membership already gone writes nothing and
+// leaves no entry behind, so it stamps no success even though the store answered.
+func TestPartitionLifecycler_AHeartbeatThatLeavesNoEntryStampsNoSuccess(t *testing.T) {
+	store := partitionLifecyclerStore(t)
+	reg := prometheus.NewPedanticRegistry()
+
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	// No heartbeat may run between the forget and the call below.
+	cfg.HeartbeatPeriod = time.Hour
+
+	l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), reg)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), l) })
+	awaitPartitionMemberState(t, store, l.ID, ACTIVE)
+
+	// An operator forgets the member while the instance is still running.
+	partition := l.PartitionID()
+	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
+		require.NoError(t, desc.RemoveMember(partition, l.ID, partitionLifecyclerRF, time.Now()))
+	})
+
+	// False is what the shutdown heartbeat passes: a membership that is gone is
+	// left gone.
+	_, err = l.updateRing(context.Background(), false)
+	require.NoError(t, err)
+
+	assert.Zero(t, promtestutil.ToFloat64(l.metrics.lastSuccessfulHeartbeat))
+	assert.Zero(t, promtestutil.ToFloat64(l.metrics.heartbeatFailures))
 }
 
 func TestPartitionLifecycler_ThePartitionStateGaugeFollowsItsPartition(t *testing.T) {
@@ -2913,8 +3142,105 @@ func TestPartitionLifecycler_AForgottenMemberStopsCleanlyAndWritesNothing(t *tes
 			assert.Contains(t, refused[0], "level info")
 			assert.Empty(t, logger.matching("level error"))
 
-			// The tombstone is left exactly as the forget wrote it.
+			// Nothing was left to remove, so the shutdown says so rather than announcing a removal.
+			assert.Empty(t, logger.matching("instance removed from the partition ring"))
+			assert.Len(t, logger.matching("nothing to unregister"), 1)
+
+			// The tombstone is left exactly as the forget wrote it, so nothing restamps
+			// it past its reaping window.
 			assert.Equal(t, forgotten, readPartitionRing(t, store).Partitions[partition].Instances[l.ID])
+		})
+	}
+}
+
+// A shutdown that does remove the member still announces it.
+func TestPartitionLifecycler_AStopThatRemovesTheMemberAnnouncesIt(t *testing.T) {
+	store := partitionLifecyclerGuardedStore(t)
+	logger := &partitionRecordingLogger{}
+
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg.UnregisterOnShutdown = true
+
+	l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, logger, nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+	awaitPartitionMemberState(t, store, l.ID, ACTIVE)
+	partition := l.PartitionID()
+
+	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), l))
+
+	assert.Len(t, logger.matching("instance removed from the partition ring"), 1)
+	assert.Equal(t, LEFT, readPartitionRing(t, store).Partitions[partition].Instances[l.ID].State)
+}
+
+// forgetBeforeTheWrite lands an operator forget inside one armed compare-and-swap,
+// between the callback's read of the ring and the swap that retries for real.
+type forgetBeforeTheWrite struct {
+	kv.Client
+	t *testing.T
+
+	mtx        sync.Mutex
+	skip       int
+	armed      bool
+	instanceID string
+	partition  string
+}
+
+func (s *forgetBeforeTheWrite) CAS(ctx context.Context, key string, f func(in any) (any, bool, error)) error {
+	s.mtx.Lock()
+	fire := false
+	if s.armed {
+		if s.skip > 0 {
+			s.skip--
+		} else {
+			s.armed = false
+			fire = true
+		}
+	}
+	s.mtx.Unlock()
+
+	if fire {
+		in, err := s.Get(ctx, key)
+		require.NoError(s.t, err)
+		_, _, _ = f(in)
+
+		require.NoError(s.t, s.Client.CAS(ctx, key, func(in any) (any, bool, error) {
+			desc := partitionRingDescFrom(in)
+			require.NoError(s.t, desc.RemoveMember(s.partition, s.instanceID, partitionLifecyclerRF, time.Now()))
+			return desc, true, nil
+		}))
+	}
+	return s.Client.CAS(ctx, key, f)
+}
+
+// A forget landing inside the unregister swap leaves the stop nothing to remove or announce.
+func TestPartitionLifecycler_AForgetDuringTheStopSwapAnnouncesNoRemoval(t *testing.T) {
+	for _, backend := range partitionLifecyclerBackends {
+		t.Run(backend.name, func(t *testing.T) {
+			base := backend.store(t)
+			store := &forgetBeforeTheWrite{Client: base, t: t}
+			logger := &partitionRecordingLogger{}
+
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg.UnregisterOnShutdown = true
+			// No heartbeat, so the stop's two swaps are the only ones left to arm.
+			cfg.HeartbeatPeriod = time.Hour
+
+			l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, logger, nil)
+			require.NoError(t, err)
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+			awaitPartitionMemberState(t, base, l.ID, ACTIVE)
+
+			// Skip one: the LEAVING swap goes through and the unregister swap is raced.
+			store.mtx.Lock()
+			store.armed, store.skip = true, 1
+			store.instanceID, store.partition = l.ID, l.PartitionID()
+			store.mtx.Unlock()
+
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), l))
+
+			assert.Len(t, logger.matching("nothing to unregister"), 1)
+			assert.Empty(t, logger.matching("instance removed from the partition ring"))
 		})
 	}
 }

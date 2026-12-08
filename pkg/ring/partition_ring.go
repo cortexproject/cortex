@@ -93,6 +93,10 @@ type PartitionRing struct {
 	// all non-DELETED partitions.
 	instancesByID map[string]InstanceDesc
 
+	// partitionIDByInstance holds, for every instance in instancesByID, the ID of
+	// the partition its entry was taken from.
+	partitionIDByInstance map[string]string
+
 	// instanceIDByAddr maps an instance address to its ID.
 	instanceIDByAddr map[string]string
 
@@ -114,6 +118,9 @@ type PartitionRing struct {
 	// shuffledSubringCache holds the shuffle-sharded subrings per key. Nil on a
 	// subring, which caches nothing.
 	shuffledSubringCache map[partitionSubringCacheKey]*cachedPartitionSubring
+
+	// metrics are the ring's reported gauges. Nil on a subring, which reports none.
+	metrics *partitionRingMetrics
 
 	logger log.Logger
 }
@@ -148,22 +155,25 @@ func NewPartitionRing(cfg Config, name, key string, logger log.Logger, reg prome
 	return NewPartitionRingWithStoreClientAndStrategy(cfg, name, key, store, NewDefaultReplicationStrategy(), reg, logger)
 }
 
-func NewPartitionRingWithStoreClientAndStrategy(cfg Config, name, key string, store kv.Client, strategy ReplicationStrategy, _ prometheus.Registerer, logger log.Logger) (*PartitionRing, error) {
+func NewPartitionRingWithStoreClientAndStrategy(cfg Config, name, key string, store kv.Client, strategy ReplicationStrategy, reg prometheus.Registerer, logger log.Logger) (*PartitionRing, error) {
 	if cfg.ReplicationFactor <= 0 {
 		return nil, fmt.Errorf("ReplicationFactor must be greater than zero: %d", cfg.ReplicationFactor)
 	}
 
 	r := &PartitionRing{
-		key:              key,
-		cfg:              cfg,
-		KVClient:         store,
-		strategy:         strategy,
-		partitionByToken: map[uint32]string{},
-		partitions:       map[string]partition{},
-		instancesByID:    map[string]InstanceDesc{},
-		instanceIDByAddr: map[string]string{},
+		key:                   key,
+		cfg:                   cfg,
+		KVClient:              store,
+		strategy:              strategy,
+		partitionByToken:      map[uint32]string{},
+		partitions:            map[string]partition{},
+		instancesByID:         map[string]InstanceDesc{},
+		partitionIDByInstance: map[string]string{},
+		instanceIDByAddr:      map[string]string{},
 
 		shuffledSubringCache: map[partitionSubringCacheKey]*cachedPartitionSubring{},
+
+		metrics: newPartitionRingMetrics(name, reg),
 
 		logger: logger,
 	}
@@ -184,6 +194,11 @@ func (r *PartitionRing) starting(ctx context.Context) error {
 		r.updateRingState(value.(*PartitionRingDesc))
 	} else {
 		level.Info(r.logger).Log("msg", "partition ring doesn't exist in KV store yet")
+
+		// Report zeros, so an alert on an empty ring has series to evaluate.
+		r.mtx.Lock()
+		r.updateRingMetrics(NewPartitionRingDesc())
+		r.mtx.Unlock()
 	}
 	return nil
 }
@@ -264,10 +279,11 @@ func derivePartitionTokenViews(partitions map[string]partition) ([]uint32, map[u
 }
 
 // derivePartitionInstanceViews returns the instance-level views of the given
-// partitions: one instance per ID, the ID holding each address, and the sorted
-// zones. An ID in two partitions resolves on the greater Timestamp, then the
-// smaller partition ID, and only the winner contributes a zone and an address.
-func derivePartitionInstanceViews(partitions map[string]partition) (map[string]InstanceDesc, map[string]string, []string) {
+// partitions: one instance per ID, the partition each entry came from, the ID
+// holding each address, and the sorted zones. An ID in two partitions resolves
+// on the greater Timestamp, then the smaller partition ID, and only the winner
+// contributes a zone, a partition and an address.
+func derivePartitionInstanceViews(partitions map[string]partition) (map[string]InstanceDesc, map[string]string, map[string]string, []string) {
 	instanceByID := map[string]memberEntry{}
 	for _, p := range partitions {
 		for _, m := range p.members {
@@ -284,10 +300,12 @@ func derivePartitionInstanceViews(partitions map[string]partition) (map[string]I
 	}
 
 	instancesByID := make(map[string]InstanceDesc, len(instanceByID))
+	partitionIDByInstance := make(map[string]string, len(instanceByID))
 	instanceIDByAddr := make(map[string]string, len(instanceByID))
 	zoneSet := map[string]struct{}{}
 	for instanceID, entry := range instanceByID {
 		instancesByID[instanceID] = entry.instance
+		partitionIDByInstance[instanceID] = entry.partitionID
 		zoneSet[entry.instance.Zone] = struct{}{}
 		instanceIDByAddr[entry.instance.Addr] = instanceID
 	}
@@ -298,7 +316,7 @@ func derivePartitionInstanceViews(partitions map[string]partition) (map[string]I
 	}
 	sort.Strings(zones)
 
-	return instancesByID, instanceIDByAddr, zones
+	return instancesByID, partitionIDByInstance, instanceIDByAddr, zones
 }
 
 // partitionSelectionChanged reports whether anything a shuffle-shard selection
@@ -333,7 +351,7 @@ func (r *PartitionRing) updateRingState(desc *PartitionRingDesc) {
 	}
 
 	tokens, partitionByToken := derivePartitionTokenViews(partitions)
-	instancesByID, instanceIDByAddr, zones := derivePartitionInstanceViews(partitions)
+	instancesByID, partitionIDByInstance, instanceIDByAddr, zones := derivePartitionInstanceViews(partitions)
 
 	r.mtx.Lock()
 	defer r.mtx.Unlock()
@@ -353,8 +371,11 @@ func (r *PartitionRing) updateRingState(desc *PartitionRingDesc) {
 	r.partitionByToken = partitionByToken
 	r.partitions = partitions
 	r.instancesByID = instancesByID
+	r.partitionIDByInstance = partitionIDByInstance
 	r.instanceIDByAddr = instanceIDByAddr
 	r.zones = zones
+
+	r.updateRingMetrics(desc)
 }
 
 // isWrite reports whether op is a write operation. Writes are exactly Write and
@@ -392,6 +413,11 @@ func (r *PartitionRing) Get(key uint32, op Operation, bufDescs []InstanceDesc, _
 			}
 		}
 		if !found {
+			// A partition needs a member in every zone before it takes writes, so
+			// with too few zones none ever will.
+			if len(r.zones) < r.cfg.ReplicationFactor {
+				return ReplicationSet{}, fmt.Errorf("%w: ingesters are registered in %d of the %d zones a partition needs", ErrNoActivePartitions, len(r.zones), r.cfg.ReplicationFactor)
+			}
 			return ReplicationSet{}, ErrNoActivePartitions
 		}
 	} else {
@@ -736,7 +762,7 @@ func (r *PartitionRing) shuffleShard(identifier string, numPartitions int, lookb
 	}
 
 	tokens, partitionByToken := derivePartitionTokenViews(shard)
-	instancesByID, instanceIDByAddr, zones := derivePartitionInstanceViews(shard)
+	instancesByID, partitionIDByInstance, instanceIDByAddr, zones := derivePartitionInstanceViews(shard)
 
 	var shuffleShardExpiry time.Time
 	if minLookbackExpiry > 0 {
@@ -751,12 +777,13 @@ func (r *PartitionRing) shuffleShard(identifier string, numPartitions int, lookb
 		KVClient: r.KVClient,
 		strategy: r.strategy,
 
-		tokens:           tokens,
-		partitionByToken: partitionByToken,
-		partitions:       shard,
-		instancesByID:    instancesByID,
-		instanceIDByAddr: instanceIDByAddr,
-		zones:            zones,
+		tokens:                tokens,
+		partitionByToken:      partitionByToken,
+		partitions:            shard,
+		instancesByID:         instancesByID,
+		partitionIDByInstance: partitionIDByInstance,
+		instanceIDByAddr:      instanceIDByAddr,
+		zones:                 zones,
 
 		// For caching to work, remember the generation this was computed from.
 		generation: r.generation,
@@ -810,7 +837,7 @@ func (r *PartitionRing) getCachedShuffledSubring(identifier string, size int, lo
 		selected[id] = r.partitions[id]
 	}
 	subring.partitions = selected
-	subring.instancesByID, subring.instanceIDByAddr, subring.zones = derivePartitionInstanceViews(selected)
+	subring.instancesByID, subring.partitionIDByInstance, subring.instanceIDByAddr, subring.zones = derivePartitionInstanceViews(selected)
 	subring.refreshedAt.Store(r.updates)
 
 	return subring

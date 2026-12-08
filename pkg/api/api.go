@@ -329,15 +329,20 @@ type Ingester interface {
 	Push(context.Context, *cortexpb.WriteRequest) (*cortexpb.WriteResponse, error)
 }
 
-// RegisterIngester registers the ingesters HTTP and GRPC service
-func (a *API) RegisterIngester(i Ingester, pushConfig distributor.Config, overrides *validation.Overrides) {
+// RegisterIngester registers the ingesters HTTP and GRPC service. With the
+// partition ring a partition owns the tokens, so the index page leaves out the
+// token renewal link. The route is still registered, so the ingester's handler
+// can answer that renewal does not apply.
+func (a *API) RegisterIngester(i Ingester, pushConfig distributor.Config, overrides *validation.Overrides, partitionRingEnabled bool) {
 	client.RegisterIngesterServer(a.server.GRPC, i)
 
 	a.indexPage.AddLink(SectionAdminEndpoints, "/ingester/all_user_stats", "Usage Statistics")
 
 	a.indexPage.AddLink(SectionDangerous, "/ingester/flush", "Trigger a Flush of data from Ingester to storage")
 	a.indexPage.AddLink(SectionDangerous, "/ingester/shutdown", "Trigger Ingester Shutdown (Dangerous)")
-	a.indexPage.AddLink(SectionDangerous, "/ingester/renewTokens", "Renew Ingester Tokens (10%)")
+	if !partitionRingEnabled {
+		a.indexPage.AddLink(SectionDangerous, "/ingester/renewTokens", "Renew Ingester Tokens (10%)")
+	}
 	a.indexPage.AddLink(SectionDangerous, "/ingester/mode?mode=READONLY", "Set Ingester to READONLY mode")
 	a.indexPage.AddLink(SectionDangerous, "/ingester/mode?mode=ACTIVE", "Set Ingester to ACTIVE mode")
 	a.RegisterRoute("/ingester/flush", http.HandlerFunc(i.FlushHandler), false, "GET", "POST")
@@ -417,6 +422,20 @@ func (a *API) RegisterRing(r *ring.Ring) {
 
 	// Legacy Route
 	a.RegisterRoute("/ring", r, false, "GET", "POST")
+}
+
+// RegisterPartitionRing registers the partition ring UI page associated with the
+// distributor for writes. A GET renders the ring and a POST goes to writes,
+// which forgets a member or deletes a partition that has no live member, as the
+// instance ring's page does on the same URLs.
+func (a *API) RegisterPartitionRing(r *ring.PartitionRing, writes http.Handler) {
+	a.indexPage.AddLink(SectionAdminEndpoints, "/ingester/ring", "Ingester Ring Status")
+	a.RegisterRoute("/ingester/ring", r, false, "GET")
+	a.RegisterRoute("/ingester/ring", writes, false, "POST")
+
+	// Legacy Route
+	a.RegisterRoute("/ring", r, false, "GET")
+	a.RegisterRoute("/ring", writes, false, "POST")
 }
 
 // RegisterStoreGateway registers the ring UI page associated with the store-gateway.

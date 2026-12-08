@@ -47,32 +47,44 @@ func NewInMemoryClient(codec codec.Codec, logger log.Logger, registerer promethe
 // NewInMemoryClientWithConfig makes an in-memory client with the given config
 // and CAS backoff.
 func NewInMemoryClientWithConfig(cc codec.Codec, cfg Config, backoffConfig backoff.Config, logger log.Logger, registerer prometheus.Registerer) (*Client, io.Closer) {
+	clients, closer := NewInMemoryClientsWithConfig(1, cc, cfg, backoffConfig, logger, registerer)
+	return clients[0], closer
+}
+
+// NewInMemoryClientsWithConfig makes count in-memory clients over one table,
+// sharing one set of metrics. Each keeps its own cache of what it last read, so
+// LastUpdateTime answers from that client's own reads.
+func NewInMemoryClientsWithConfig(count int, cc codec.Codec, cfg Config, backoffConfig backoff.Config, logger log.Logger, registerer prometheus.Registerer) ([]*Client, io.Closer) {
 	table := &inMemoryTable{items: map[dynamodbKey]map[string]types.AttributeValue{}}
 	ddbMetrics := newDynamoDbMetrics(registerer)
 
-	var kv dynamoDbClient = dynamodbInstrumentation{
-		kv: dynamodbKV{
-			ddbClient: table,
-			logger:    logger,
-			tableName: aws.String(cfg.TableName),
-			ttlValue:  cfg.TTL,
-		},
-		ddbMetrics: ddbMetrics,
-	}
-	if cfg.Timeout > 0 {
-		kv = newDynamodbKVWithTimeout(kv, cfg.Timeout)
+	clients := make([]*Client, 0, count)
+	for range count {
+		var kv dynamoDbClient = dynamodbInstrumentation{
+			kv: dynamodbKV{
+				ddbClient: table,
+				logger:    logger,
+				tableName: aws.String(cfg.TableName),
+				ttlValue:  cfg.TTL,
+			},
+			ddbMetrics: ddbMetrics,
+		}
+		if cfg.Timeout > 0 {
+			kv = newDynamodbKVWithTimeout(kv, cfg.Timeout)
+		}
+
+		clients = append(clients, &Client{
+			kv:             kv,
+			codec:          cc,
+			logger:         ddbLog(logger),
+			ddbMetrics:     ddbMetrics,
+			pullerSyncTime: cfg.PullerSyncTime,
+			staleData:      make(map[string]staleData),
+			backoffConfig:  backoffConfig,
+		})
 	}
 
-	client := &Client{
-		kv:             kv,
-		codec:          cc,
-		logger:         ddbLog(logger),
-		ddbMetrics:     ddbMetrics,
-		pullerSyncTime: cfg.PullerSyncTime,
-		staleData:      make(map[string]staleData),
-		backoffConfig:  backoffConfig,
-	}
-	return client, closerFunc(func() error { return nil })
+	return clients, closerFunc(func() error { return nil })
 }
 
 // inMemoryConfig returns the config NewInMemoryClient uses.

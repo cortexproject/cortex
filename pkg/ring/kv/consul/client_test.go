@@ -399,6 +399,30 @@ func TestCASBackoffContextCanceledDuringWait(t *testing.T) {
 	require.Equal(t, int32(1), requests.Load())
 }
 
+func TestCASWithoutErrorBackoff(t *testing.T) {
+	// Any error backoff would make the test exceed its deadline.
+	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "unavailable", http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	c, err := NewClient(Config{Host: server.URL, MaxCasRetries: 3}, codec.String{}, testLogger{}, prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err = c.CAS(WithoutCASErrorBackoff(ctx), "test", func(any) (any, bool, error) {
+		t.Fatal("callback called after failed read")
+		return nil, false, nil
+	})
+	require.EqualError(t, err, "failed to CAS test")
+	require.Equal(t, int32(3), requests.Load())
+}
+
 func TestCASConflictRetriedWithoutBackoff(t *testing.T) {
 	// Any error backoff would make the test exceed its deadline.
 	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})

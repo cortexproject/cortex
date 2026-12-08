@@ -47,6 +47,21 @@ var (
 	}
 )
 
+type noCASErrorBackoffKey struct{}
+
+// WithoutCASErrorBackoff returns a context that makes CAS retry failed reads
+// and writes immediately, without waiting between attempts. It is meant for
+// callers on a request path, such as the HA tracker, where holding the request
+// for the whole backoff during an outage is worse than failing fast.
+func WithoutCASErrorBackoff(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noCASErrorBackoffKey{}, true)
+}
+
+func casErrorBackoffDisabled(ctx context.Context) bool {
+	disabled, _ := ctx.Value(noCASErrorBackoffKey{}).(bool)
+	return disabled
+}
+
 // Config to create a ConsulClient
 type Config struct {
 	Host              string                 `yaml:"host"`
@@ -195,10 +210,13 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 	// Keep error backoff across attempts: a successful read doesn't imply
 	// that writes have recovered. Conflicts and callback retries don't wait.
 	errorBackoff := backoff.New(ctx, casBackoffConfig)
+	skipErrorBackoff := casErrorBackoffDisabled(ctx)
 	retryAfterError := false
 	for i := 0; i < retries; i++ {
 		if retryAfterError {
-			errorBackoff.Wait()
+			if !skipErrorBackoff {
+				errorBackoff.Wait()
+			}
 			retryAfterError = false
 		}
 		if i > 0 && sleepBeforeRetry > 0 {

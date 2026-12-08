@@ -120,7 +120,6 @@ type Config struct {
 	// Pool the merge iterator scratch buffer (batchesBuf) via sync.Pool instead of
 	// allocating one per iterator.
 	PoolIteratorBatchesBuf bool `yaml:"pool_iterator_batches_buf"`
-
 }
 
 var (

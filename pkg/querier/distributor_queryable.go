@@ -12,8 +12,9 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/util/annotations"
-    "github.com/prometheus/prometheus/tsdb/chunkenc"
+
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/ingester/client"
 	"github.com/cortexproject/cortex/pkg/querier/partialdata"
@@ -109,7 +110,7 @@ func (q *distributorQuerier) Select(ctx context.Context, sortSeries bool, sp *st
 	if err != nil {
 		return storage.ErrSeriesSet(err)
 	}
-	minT, ok := q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)	
+	minT, ok := q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)
 	if !ok {
 		return storage.EmptySeriesSet()
 	}
@@ -221,7 +222,7 @@ func (q *distributorQuerier) queryWithRetry(ctx context.Context, queryFunc func(
 // clampMinTimeWithQueryIngestersWithin clamps minT to now - query_ingesters_within when configured,
 // matching Select() so metadata queries never scan ingesters for ranges older than query_ingesters_within.
 // Returns the clamped minT and true if the resulting [minT, maxT] range is non-empty.
-func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(log log.Logger,userID string, minT, maxT int64) (int64, bool) {
+func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(log log.Logger, userID string, minT, maxT int64) (int64, bool) {
 	queryIngestersWithin := q.limits.QueryIngestersWithin(userID)
 	if queryIngestersWithin <= 0 {
 		return minT, true

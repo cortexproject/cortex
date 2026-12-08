@@ -128,6 +128,13 @@ func TestConfig_Validate(t *testing.T) {
 			initLimits: func(_ *validation.Limits) {},
 			expected:   errors.Errorf("compactor block range period cannot be zero").Error(),
 		},
+		"should fail with a negative partial block cleanup delay": {
+			setup: func(cfg *Config) {
+				cfg.PartialBlockCleanupDelay = -time.Hour
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   errInvalidPartialBlockCleanupDelay.Error(),
+		},
 		"should pass with valid shuffle sharding config": {
 			setup: func(cfg *Config) {
 				cfg.ShardingStrategy = util.ShardingStrategyShuffle

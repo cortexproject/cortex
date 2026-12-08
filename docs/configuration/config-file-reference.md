@@ -3125,8 +3125,6 @@ The `compactor_config` configures the compactor for the blocks storage.
 [block_merge_fan_in: <int> | default = 0]
 
 # Minimum age of fresh (non-compacted) blocks before they are being processed.
-# Malformed blocks older than the maximum of consistency-delay and 48h0m0s will
-# be removed.
 # CLI flag: -compactor.consistency-delay
 [consistency_delay: <duration> | default = 0s]
 
@@ -3173,6 +3171,14 @@ The `compactor_config` configures the compactor for the blocks storage.
 # failures.
 # CLI flag: -compactor.deletion-delay
 [deletion_delay: <duration> | default = 12h]
+
+# The blocks cleaner deletes a partial block (a block without meta.json and
+# without a deletion mark) once none of its files have been modified for longer
+# than this delay. Partial blocks are never deleted this way on object storages
+# not reporting the modification time when listing objects (Swift, OCI and OSS).
+# 0 disables it.
+# CLI flag: -compactor.partial-block-cleanup-delay
+[partial_block_cleanup_delay: <duration> | default = 48h]
 
 # For tenants marked for deletion, this is time between deleting of last block,
 # and doing final cleanup (marker files, debug files) of the tenant.

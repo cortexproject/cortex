@@ -161,6 +161,39 @@ Currently experimental features are:
   - `-ingester.head-queried-series-metrics-windows` time windows to report (default: 2h)
   - `-ingester.head-queried-series-metrics-window-duration` HLL sub-window size
   - `-ingester.head-queried-series-metrics-sample-rate` query sampling rate
+- Distributor/Querier/Ingester: Partition ring
+  - Enable via `-ingester.partition-ring.enabled=true`, which makes the distributor
+    and querier read the partition ring, where tokens belong to partitions of one
+    ingester per zone, and makes the ingester register in it
+  - Requires `-distributor.shard-by-all-labels`, and does not support the memberlist
+    KV store
+  - Requires `-ingester.tokens-file-path`, unless
+    `-ingester.partition-ring.partition-from-instance-id` is set, where it is
+    recommended: without it, an ingester whose partition ring entry is lost comes
+    back ACTIVE even if it was READONLY
+  - Recommends `-distributor.zone-awareness-enabled`: without it, queries fail once 2
+    ingesters are unhealthy at a replication factor of 3, so they don't survive a zone
+    outage
+  - Requires `-ingester.unregister-on-shutdown=false`
+  - Does not support `-ingester.use-ring-ownership-for-limits`
+  - Requires the ingesters to run in exactly as many zones as the replication factor
+  - `-ingester.partition-ring.partition-from-instance-id=true` gives each ingester the
+    partition numbered by the ordinal at the end of its instance ID, rather than the
+    lowest free slot in its zone
+  - Switching a running cluster onto or off the partition ring moves every series to
+    other ingesters, and there is no migration path yet:
+    - Writes can fail across the cluster while ingesters and distributors are on
+      different rings, in either direction. With `-distributor.extend-writes=false`,
+      every write fails from the restart of the ingesters in the second zone until
+      every distributor has switched
+    - Each ingester holds up to about twice its usual in-memory series until head
+      compaction removes the series it no longer receives, and they count towards
+      series limits
+    - After switching back, a tenant whose shuffle shard is smaller than the ring can
+      get incomplete query results, with no error, for data written on the partition
+      ring until that data is older than `-limits.query-store-after`
+  - Changing the replication factor of a running partition ring is not supported: an
+    ingester with a higher one takes the partitions it writes to out of the write path
 - Parquet storage
   - Parquet Converter: the `-parquet-converter.*` CLI flags, including `-parquet-converter.enabled`,
     `-parquet-converter.max-num-columns` (automatically shards parquet files when the number of columns

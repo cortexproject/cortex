@@ -335,6 +335,16 @@ GET /ring
 
 Displays a web page with the ingesters hash ring status, including the state, healthy and last heartbeat time of each ingester.
 
+With `-ingester.partition-ring.enabled` the page shows the partition ring instead: its partitions, with the state, tokens and members of each, and its ingesters. It shows the ring as the distributor routes it, so DELETED partitions, members that have left and excluded zones are left out. In the JSON document, `shards` keeps its keys and their format except `tokens`, which moves to each entry of the new `partitions` array, and each shard gains its `partition` and that partition's `partition_state`.
+
+With the partition ring the page also accepts `POST`, with one parameter taken from the query string or from a urlencoded body: `forget=<instance ID>` removes the instance from every partition that lists it as a live member, and deletes a partition once it removes that partition's last live member, while `delete_partition=<partition ID>` deletes a partition that has no live member. A successful write redirects to the page with `302`. A failed one answers `400` when neither or both parameters are given, `404` for a partition the ring does not hold, `409` for a partition that still has a live member or a forget that would stop a partition's writes, and `500` when the write itself fails.
+
+A partition takes writes only while its live members cover every zone, so forgetting any member of an `ACTIVE` partition, healthy or not, stops that partition taking writes until a new member joins the zone, and forgetting a failed zone's members stops every partition. Unlike on the instance ring, such a forget answers `409` unless it also sets `force=true`, which the page's buttons don't send. A scale-down that drains a whole partition before forgetting its members needs no `force`. With a replication factor of 1, a forced forget of a partition's only member also deletes the partition.
+
+A member that is still running joins its partition again on its next heartbeat, unless forgetting it deleted the partition, in which case it stays out of the ring until it restarts and claims a new one.
+
+A partition, not an ingester, owns the tokens, and a partition's tokens are fixed by its index, so with the partition ring an ingester's `/ingester/renewTokens` answers `400` and renews nothing, and its index page leaves the link out.
+
 ### Ingester tenants stats
 
 ```

@@ -89,6 +89,15 @@ resource_monitor:
   # CLI flag: -resource-monitor.cpu-rate-interval
   [cpu_rate_interval: <duration> | default = 1m]
 
+  # The memory limit that heap utilization is divided by. Supported values are
+  # gomemlimit (the Go soft memory limit, GOMEMLIMIT) and container (the
+  # container memory limit read from cgroups). With container, heap utilization
+  # thresholds are a fraction of the container memory limit, independent of
+  # GOMEMLIMIT. If the container memory limit cannot be read, a warning is
+  # logged and heap-based rejection and eviction are disabled.
+  # CLI flag: -resource-monitor.heap-limit
+  [heap_limit: <string> | default = "gomemlimit"]
+
 api:
   # Use GZIP compression for API responses. Some endpoints serve large YAML or
   # JSON blobs which can benefit from compression.

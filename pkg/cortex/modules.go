@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"runtime"
-	"runtime/debug"
 
 	"github.com/go-kit/log/level"
 	"github.com/opentracing-contrib/go-stdlib/nethttp"
@@ -33,6 +32,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertstore"
 	"github.com/cortexproject/cortex/pkg/api"
 	"github.com/cortexproject/cortex/pkg/compactor"
+	"github.com/cortexproject/cortex/pkg/configs"
 	configAPI "github.com/cortexproject/cortex/pkg/configs/api"
 	"github.com/cortexproject/cortex/pkg/configs/db"
 	"github.com/cortexproject/cortex/pkg/distributor"
@@ -936,7 +936,8 @@ func (t *Cortex) initResourceMonitor() (services.Service, error) {
 		case resource.CPU:
 			containerLimits[resource.Type(res)] = float64(runtime.GOMAXPROCS(0))
 		case resource.Heap:
-			containerLimits[resource.Type(res)] = float64(debug.SetMemoryLimit(-1))
+			useContainerLimit := t.Cfg.ResourceMonitor.HeapLimit == configs.HeapLimitContainer
+			containerLimits[resource.Type(res)] = resource.HeapLimit(useContainerLimit, util_log.Logger)
 		default:
 			return nil, fmt.Errorf("unknown resource type: %s", res)
 		}

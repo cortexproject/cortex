@@ -298,8 +298,8 @@ func TestWatchPrefixAssignment(t *testing.T) {
 	checkReplicaTimestamp(t, time.Second, c, "user", replicaGroup, replica, now)
 }
 
-// Test that the CAS on the push path fails fast while Consul is failing,
-// instead of waiting out the Consul client's CAS error backoff.
+// Test that the CAS on the push path stops after the first failed Consul
+// request instead of retrying through the CAS error backoff.
 func TestCheckReplicaFailsFastWhenConsulFails(t *testing.T) {
 	t.Parallel()
 	var casRequests atomic.Int32
@@ -330,7 +330,7 @@ func TestCheckReplicaFailsFastWhenConsulFails(t *testing.T) {
 	err = c.CheckReplica(context.Background(), "user", "c1", "r1", time.Now())
 	require.Error(t, err)
 	require.Less(t, time.Since(start), 5*time.Second)
-	require.Equal(t, int32(10), casRequests.Load())
+	require.Equal(t, int32(1), casRequests.Load())
 }
 
 func TestCheckReplicaOverwriteTimeout(t *testing.T) {

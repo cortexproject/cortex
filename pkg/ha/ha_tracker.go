@@ -625,9 +625,9 @@ func (c *HATracker) CheckReplica(ctx context.Context, userID, replicaGroup, repl
 }
 
 func (c *HATracker) checkKVStore(ctx context.Context, key, replica, userID string, now time.Time) error {
-	// This runs on the push path, so don't hold the request in Consul's CAS
-	// error backoff: fail fast and let the client retry the push.
-	ctx = consul.WithoutCASErrorBackoff(ctx)
+	// This runs on the push path, so return the first failed Consul read or
+	// write instead of retrying: each push sends one request and fails fast.
+	ctx = consul.WithCASMaxErrorAttempts(ctx, 1)
 	return c.client.CAS(ctx, key, func(in any) (out any, retry bool, err error) {
 		if desc, ok := in.(*ReplicaDesc); ok && desc.DeletedAt == 0 {
 			// We don't need to CAS and update the timestamp in the KV store if the timestamp we've received

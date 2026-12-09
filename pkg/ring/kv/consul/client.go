@@ -47,19 +47,19 @@ var (
 	}
 )
 
-type noCASErrorBackoffKey struct{}
+type casMaxErrorAttemptsKey struct{}
 
-// WithoutCASErrorBackoff returns a context that makes CAS retry failed reads
-// and writes immediately, without waiting between attempts. It is meant for
-// callers on a request path, such as the HA tracker, where holding the request
-// for the whole backoff during an outage is worse than failing fast.
-func WithoutCASErrorBackoff(ctx context.Context) context.Context {
-	return context.WithValue(ctx, noCASErrorBackoffKey{}, true)
+// WithCASMaxErrorAttempts returns a context that limits how many failed Consul
+// reads or writes a CAS call makes before returning the error. It is meant for
+// callers on a request path, such as the HA tracker, where failing fast is
+// better than retrying through an outage. Values <= 0 mean no limit.
+func WithCASMaxErrorAttempts(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, casMaxErrorAttemptsKey{}, n)
 }
 
-func casErrorBackoffDisabled(ctx context.Context) bool {
-	disabled, _ := ctx.Value(noCASErrorBackoffKey{}).(bool)
-	return disabled
+func casMaxErrorAttempts(ctx context.Context) int {
+	n, _ := ctx.Value(casMaxErrorAttemptsKey{}).(int)
+	return n
 }
 
 // Config to create a ConsulClient
@@ -210,13 +210,12 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 	// Keep error backoff across attempts: a successful read doesn't imply
 	// that writes have recovered. Conflicts and callback retries don't wait.
 	errorBackoff := backoff.New(ctx, casBackoffConfig)
-	skipErrorBackoff := casErrorBackoffDisabled(ctx)
+	maxErrorAttempts := casMaxErrorAttempts(ctx)
+	errorAttempts := 0
 	retryAfterError := false
 	for i := 0; i < retries; i++ {
 		if retryAfterError {
-			if !skipErrorBackoff {
-				errorBackoff.Wait()
-			}
+			errorBackoff.Wait()
 			retryAfterError = false
 		}
 		if i > 0 && sleepBeforeRetry > 0 {
@@ -237,6 +236,10 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 		kvp, _, err := c.kv.Get(key, options.WithContext(ctx))
 		if err != nil {
 			level.Error(c.logger).Log("msg", "error getting key", "key", key, "err", err)
+			errorAttempts++
+			if maxErrorAttempts > 0 && errorAttempts >= maxErrorAttempts {
+				return fmt.Errorf("failed to CAS %s: %w", key, err)
+			}
 			retryAfterError = true
 			continue
 		}
@@ -281,6 +284,10 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 		}, writeOptions.WithContext(ctx))
 		if err != nil {
 			level.Error(c.logger).Log("msg", "error CASing", "key", key, "err", err)
+			errorAttempts++
+			if maxErrorAttempts > 0 && errorAttempts >= maxErrorAttempts {
+				return fmt.Errorf("failed to CAS %s: %w", key, err)
+			}
 			retryAfterError = true
 			continue
 		}

@@ -399,7 +399,7 @@ func TestCASBackoffContextCanceledDuringWait(t *testing.T) {
 	require.Equal(t, int32(1), requests.Load())
 }
 
-func TestCASWithoutErrorBackoff(t *testing.T) {
+func TestCASMaxErrorAttempts(t *testing.T) {
 	// Any error backoff would make the test exceed its deadline.
 	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})
 
@@ -415,12 +415,38 @@ func TestCASWithoutErrorBackoff(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	err = c.CAS(WithoutCASErrorBackoff(ctx), "test", func(any) (any, bool, error) {
+	err = c.CAS(WithCASMaxErrorAttempts(ctx, 1), "test", func(any) (any, bool, error) {
 		t.Fatal("callback called after failed read")
 		return nil, false, nil
 	})
-	require.EqualError(t, err, "failed to CAS test")
-	require.Equal(t, int32(3), requests.Load())
+	require.Error(t, err)
+	require.ErrorContains(t, err, "failed to CAS test:")
+	require.Equal(t, int32(1), requests.Load())
+}
+
+func TestCASMaxErrorAttemptsRetriesConflicts(t *testing.T) {
+	// Any error backoff would make the test exceed its deadline.
+	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})
+
+	const conflicts = 3
+	server, writes := casTestServer(t, func(w http.ResponseWriter, n int) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(n > conflicts)
+	})
+
+	c, err := NewClient(Config{Host: server.URL}, codec.String{}, testLogger{}, prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	calls := 0
+	err = c.CAS(WithCASMaxErrorAttempts(ctx, 1), "test", func(any) (any, bool, error) {
+		calls++
+		return "updated", false, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, conflicts+1, calls)
+	require.Len(t, writes(), conflicts+1)
 }
 
 func TestCASConflictRetriedWithoutBackoff(t *testing.T) {

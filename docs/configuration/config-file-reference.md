@@ -5038,11 +5038,12 @@ query_rejection:
 # CLI flag: -alertmanager.receivers-firewall-block-private-addresses
 [alertmanager_receivers_firewall_block_private_addresses: <boolean> | default = false]
 
-# True to make every webhook the tenant's Alertmanager sends carry the
-# X-Scope-OrgID header set to the tenant ID, replacing any value from the
-# tenant's config, and to refuse a tenant config that sets X-Scope-OrgID in
+# [Experimental] True to make every webhook the tenant's Alertmanager sends
+# carry the X-Scope-OrgID header set to the tenant ID, replacing any value from
+# the tenant's config, and to refuse a tenant config that sets X-Scope-OrgID in
 # http_headers, on upload and when it is loaded. Other integrations are
-# unchanged. Lets a webhook receiver trust which tenant sent a notification.
+# unchanged. A change of this limit is applied at the next config sync. Lets a
+# webhook receiver trust which tenant sent a notification.
 # CLI flag: -alertmanager.receivers-tenant-header-enabled
 [alertmanager_receivers_tenant_header_enabled: <boolean> | default = false]
 

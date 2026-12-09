@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/alertmanager/alert"
@@ -311,5 +312,72 @@ func TestMultitenantAlertmanager_RefusesAStoredConfigThatSetsTheTenantHeader(t *
 		for _, userAM := range am.alertmanagers {
 			userAM.StopAndWait()
 		}
+	}
+}
+
+// A clean webhook config: it never sets the tenant header.
+const tenantHeaderCleanConfig = `
+receivers:
+  - name: hook
+    webhook_configs:
+      - url: http://localhost/hook
+route:
+  receiver: hook
+`
+
+func syncTenantHeaderTestConfig(t *testing.T, rawConfig string, limits *mockAlertManagerLimits) *MultitenantAlertmanager {
+	ctx := context.Background()
+	store, err := prepareInMemoryAlertStore()
+	require.NoError(t, err)
+	require.NoError(t, store.SetAlertConfig(ctx, alertspb.AlertConfigDesc{
+		User:      "user1",
+		RawConfig: rawConfig,
+		Templates: []*alertspb.TemplateDesc{},
+	}))
+	am, err := createMultitenantAlertmanager(mockAlertmanagerConfig(t), nil, nil, store, nil, limits, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+	t.Cleanup(func() {
+		for _, userAM := range am.alertmanagers {
+			userAM.StopAndWait()
+		}
+	})
+	return am
+}
+
+func TestMultitenantAlertmanager_TenantHeaderChangeIsAppliedAtTheNextSync(t *testing.T) {
+	ctx := context.Background()
+	limits := &mockAlertManagerLimits{}
+	am := syncTenantHeaderTestConfig(t, tenantHeaderCleanConfig, limits)
+	require.Equal(t, "", am.alertmanagers["user1"].tenantHeader)
+
+	// The config does not change: only the tenant's limit does.
+	limits.tenantHeaderEnabled = true
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+	assert.Equal(t, testTenantHeader, am.alertmanagers["user1"].tenantHeader)
+
+	limits.tenantHeaderEnabled = false
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+	assert.Equal(t, "", am.alertmanagers["user1"].tenantHeader)
+}
+
+func TestMultitenantAlertmanager_StopsARunningAlertmanagerWhoseConfigSetsTheHeader(t *testing.T) {
+	ctx := context.Background()
+	limits := &mockAlertManagerLimits{}
+	// Saved while the limit was off, so it is running and sends its own X-Scope-OrgID.
+	am := syncTenantHeaderTestConfig(t, tenantHeaderIncidentioConfig, limits)
+	running := am.alertmanagers["user1"]
+	require.NotNil(t, running)
+
+	limits.tenantHeaderEnabled = true
+	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+
+	// Refused, and the running one is stopped instead of kept.
+	assert.NotContains(t, am.alertmanagers, "user1")
+	assert.NotContains(t, am.cfgs, "user1")
+	select {
+	case <-running.stop:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the running Alertmanager was not stopped")
 	}
 }

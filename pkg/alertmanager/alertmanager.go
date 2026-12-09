@@ -133,6 +133,10 @@ type Alertmanager struct {
 	rateLimitedNotifications *prometheus.CounterVec
 
 	requestDuration *prometheus.HistogramVec
+
+	// The header the running receivers were built with ("" = off), so a change of the
+	// tenant's -alertmanager.receivers-tenant-header-enabled is applied at the next sync.
+	tenantHeader string
 }
 
 // State helps with replication and synchronization of notifications and silences across several alertmanager replicas.
@@ -366,7 +370,8 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	// Create a firewall binded to the per-tenant config.
 	firewallDialer := util_net.NewFirewallDialer(newFirewallDialerConfigProvider(userID, am.cfg.Limits))
 
-	integrationsMap, err := buildIntegrationsMap(withTenantHeader(conf.Receivers, tenantHeader(am.cfg.Limits, userID), userID), tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
+	header := tenantHeader(am.cfg.Limits, userID)
+	integrationsMap, err := buildIntegrationsMap(withTenantHeader(conf.Receivers, header, userID), tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
 		if am.cfg.Limits != nil {
 			rl := &tenantRateLimits{
 				tenant:      userID,
@@ -381,6 +386,7 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	if err != nil {
 		return err
 	}
+	am.tenantHeader = header
 
 	timeIntervals := make(map[string][]timeinterval.TimeInterval, len(conf.MuteTimeIntervals)+len(conf.TimeIntervals))
 	for _, ti := range conf.MuteTimeIntervals {

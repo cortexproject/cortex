@@ -879,6 +879,15 @@ func (am *MultitenantAlertmanager) setConfig(cfg alertspb.AlertConfigDesc) error
 	// invalid config, it isn't applied, and a working config already running is kept.
 	if am.limits != nil && am.limits.AlertmanagerReceiversTenantHeaderEnabled(cfg.User) {
 		if err := validateTenantHeaderNotSet(rawCfg, user.OrgIDHeaderName); err != nil {
+			// Unlike an invalid config, don't keep the running one: it was built before the
+			// limit was on and can still send the tenant's own X-Scope-OrgID.
+			if hasExisting {
+				delete(am.alertmanagers, cfg.User)
+				delete(am.cfgs, cfg.User)
+				am.alertmanagerMetrics.removeUserRegistry(cfg.User)
+				level.Warn(am.logger).Log("msg", "stopping per-tenant alertmanager: its config sets the receivers tenant header", "user", cfg.User)
+				go existing.StopAndWait()
+			}
 			return fmt.Errorf("invalid Cortex configuration for %v: %v", cfg.User, err)
 		}
 	}
@@ -906,7 +915,7 @@ func (am *MultitenantAlertmanager) setConfig(cfg alertspb.AlertConfigDesc) error
 			return err
 		}
 		am.alertmanagers[cfg.User] = newAM
-	} else if am.cfgs[cfg.User].RawConfig != cfg.RawConfig || hasTemplateChanges {
+	} else if am.cfgs[cfg.User].RawConfig != cfg.RawConfig || hasTemplateChanges || existing.tenantHeader != tenantHeader(am.limits, cfg.User) {
 		level.Info(am.logger).Log("msg", "updating new per-tenant alertmanager", "user", cfg.User)
 		// If the config changed, apply the new one.
 		err := existing.ApplyConfig(cfg.User, userAmConfig, rawCfg)

@@ -57,6 +57,7 @@
 * [BUGFIX] Alertmanager: Fix `/api/v2/alerts` and `/api/v2/alerts/groups` reporting all alerts as `unprocessed` since the upgrade to Alertmanager v0.33.0. #7988
 * [BUGFIX] Querier: Return `400 bad_data` instead of `500 server_error` for an instant query with an invalid `time` parameter. #7980
 * [BUGFIX] Ingester: Fix `cortex_ingester_active_series`, `cortex_ingester_active_native_histogram_series`, `cortex_ingester_head_metric_names`, `cortex_ingester_active_queried_series`, `cortex_ingester_queried_head_series`, `cortex_ingester_active_series_per_tracker` and the per-labelset usage and limit gauges being exported forever for a tenant whose TSDB was closed. A periodic update running while the TSDB was being closed re-created them after they were deleted. #8000
+* [BUGFIX] Ingester: Fix the expanded postings cache returning the postings of a different query when two matcher sets encoded to the same cache key, for example `a="~x"` and `a=~"x"`, or `a="x|b=y"` and `a="x", b="y"`. The key now length-prefixes each name and value. #8012
 
 ## 1.22.0 2026-11-19
 

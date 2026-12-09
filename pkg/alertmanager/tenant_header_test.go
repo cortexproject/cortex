@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,9 +24,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/weaveworks/common/user"
+	"golang.org/x/time/rate"
 
 	"github.com/cortexproject/cortex/pkg/alertmanager/alertspb"
+	"github.com/cortexproject/cortex/pkg/util/flagext"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
+	util_net "github.com/cortexproject/cortex/pkg/util/net"
 )
 
 const testTenantHeader = "X-Scope-OrgID"
@@ -77,72 +82,224 @@ func newHeaderRecorder(got *http.Header) *httptest.Server {
 	}))
 }
 
-func TestWithTenantHeader_WebhookCarriesTheTenant(t *testing.T) {
+func TestWithTenantHeaderEnforced_WebhookCarriesTheTenant(t *testing.T) {
 	var got http.Header
 	srv := newHeaderRecorder(&got)
 	defer srv.Close()
 	cfg := loadTenantHeaderTestConfig(t, srv.URL)
 
-	receivers := withTenantHeader(cfg.Receivers, testTenantHeader, "tenant-a")
-	sendWebhook(t, receivers[0].WebhookConfigs[0], srv, &got)
+	enforced, differs := withTenantHeaderEnforced(cfg.Receivers[0], testTenantHeader, "tenant-a")
+	require.True(t, differs)
+	sendWebhook(t, enforced.WebhookConfigs[0], srv, &got)
 
 	// The tenant's own value is replaced, not added to; other headers are kept.
 	assert.Equal(t, []string{"tenant-a"}, got.Values(testTenantHeader))
 	assert.Equal(t, []string{"canary"}, got.Values("X-Canary"))
 }
 
-func TestWithTenantHeader_OffSendsTheConfigAsToday(t *testing.T) {
-	var got http.Header
-	srv := newHeaderRecorder(&got)
-	defer srv.Close()
-	cfg := loadTenantHeaderTestConfig(t, srv.URL)
-
-	receivers := withTenantHeader(cfg.Receivers, "", "tenant-a")
-	sendWebhook(t, receivers[0].WebhookConfigs[0], srv, &got)
-
-	assert.Equal(t, []string{"someone-else"}, got.Values(testTenantHeader))
-	assert.Equal(t, []string{"canary"}, got.Values("X-Canary"))
-}
-
-func TestWithTenantHeader_LeavesTheConfigAndOtherIntegrationsAlone(t *testing.T) {
+func TestWithTenantHeaderEnforced_LeavesTheConfigAlone(t *testing.T) {
 	cfg := loadTenantHeaderTestConfig(t, "http://localhost/hook")
 	before := cfg.Receivers[0].WebhookConfigs[0]
 	beforeHTTP := before.HTTPConfig
 
-	receivers := withTenantHeader(cfg.Receivers, testTenantHeader, "tenant-a")
+	enforced, _ := withTenantHeaderEnforced(cfg.Receivers[0], testTenantHeader, "tenant-a")
 
 	// The tenant's config is unchanged: the webhook and its HTTP config were copied.
 	assert.Same(t, before, cfg.Receivers[0].WebhookConfigs[0])
 	assert.Same(t, beforeHTTP, before.HTTPConfig)
 	assert.Contains(t, beforeHTTP.HTTPHeaders.Headers, "x-scope-orgid")
 	assert.NotContains(t, beforeHTTP.HTTPHeaders.Headers, testTenantHeader)
-	assert.NotSame(t, before, receivers[0].WebhookConfigs[0])
+	assert.NotSame(t, before, enforced.WebhookConfigs[0])
 
-	// Slack is not a webhook: it is passed through as is.
-	assert.Same(t, cfg.Receivers[1].SlackConfigs[0], receivers[1].SlackConfigs[0])
-	assert.Empty(t, receivers[1].WebhookConfigs)
-
-	// Off: the same slice comes back.
-	assert.Same(t, &cfg.Receivers[0], &withTenantHeader(cfg.Receivers, "", "tenant-a")[0])
+	// A Slack config that does not set the header sends the same requests: no second notifier.
+	slack, differs := withTenantHeaderEnforced(cfg.Receivers[1], testTenantHeader, "tenant-a")
+	assert.False(t, differs)
+	assert.Same(t, cfg.Receivers[1].SlackConfigs[0], slack.SlackConfigs[0])
 }
 
-func TestWithTenantHeader_WebhookWithNoHTTPConfig(t *testing.T) {
-	cfg, err := config.Load(`
-receivers:
-  - name: hook
-    webhook_configs:
-      - url: http://localhost/hook
-route:
-  receiver: hook
-`)
+func TestWithTenantHeaderEnforced_WebhookWithNoHTTPConfig(t *testing.T) {
+	cfg, err := config.Load(tenantHeaderCleanConfig)
 	require.NoError(t, err)
 	cfg.Receivers[0].WebhookConfigs[0].HTTPConfig = nil
 
-	receivers := withTenantHeader(cfg.Receivers, testTenantHeader, "tenant-a")
+	enforced, differs := withTenantHeaderEnforced(cfg.Receivers[0], testTenantHeader, "tenant-a")
 
-	headers := receivers[0].WebhookConfigs[0].HTTPConfig.HTTPHeaders.Headers
+	require.True(t, differs)
+	headers := enforced.WebhookConfigs[0].HTTPConfig.HTTPHeaders.Headers
 	assert.Equal(t, []string{"tenant-a"}, headers[testTenantHeader].Values)
 	assert.Nil(t, cfg.Receivers[0].WebhookConfigs[0].HTTPConfig)
+}
+
+func TestWithTenantHeaderEnforced_OtherIntegrationsDoNotSendTheHeader(t *testing.T) {
+	cfg, err := config.Load(tenantHeaderIncidentioConfig)
+	require.NoError(t, err)
+
+	enforced, differs := withTenantHeaderEnforced(cfg.Receivers[0], testTenantHeader, "tenant-a")
+
+	require.True(t, differs)
+	assert.False(t, setsHeader(enforced.IncidentioConfigs[0].HTTPConfig, testTenantHeader))
+	assert.Nil(t, enforced.WebhookConfigs)
+	// The tenant's config still sets it (it is sent as today while the limit is off).
+	assert.True(t, setsHeader(cfg.Receivers[0].IncidentioConfigs[0].HTTPConfig, testTenantHeader))
+}
+
+// withTenantHeaderEnforced finds the integration configs of a receiver by their HTTPConfig field.
+// This test fails if Alertmanager adds an integration that has its HTTP config somewhere else, so
+// that it is not left out without anyone seeing it.
+func TestWithTenantHeaderEnforced_CoversEveryIntegration(t *testing.T) {
+	noHTTP := map[reflect.Type]bool{reflect.TypeFor[*config.EmailConfig](): true}
+
+	for f := range reflect.TypeFor[config.Receiver]().Fields() {
+		if f.Type.Kind() != reflect.Slice {
+			continue
+		}
+		elem := f.Type.Elem()
+		if noHTTP[elem] {
+			continue
+		}
+		require.Equal(t, reflect.Pointer, elem.Kind(), f.Name)
+		httpField, ok := elem.Elem().FieldByName("HTTPConfig")
+		require.True(t, ok, "%s has no HTTPConfig field", f.Name)
+		require.Equal(t, httpClientConfigPtrType, httpField.Type, f.Name)
+	}
+}
+
+// switchableLimits lets a test turn the tenant header limit on and off while an Alertmanager runs,
+// as a runtime config reload does. The firewall is off, so a webhook can reach the test server.
+type switchableLimits struct {
+	*mockAlertManagerLimits
+	tenantHeader atomic.Bool
+}
+
+func newSwitchableLimits() *switchableLimits {
+	return &switchableLimits{mockAlertManagerLimits: &mockAlertManagerLimits{emailNotificationRateLimit: rate.Inf}}
+}
+
+func (l *switchableLimits) AlertmanagerReceiversTenantHeaderEnabled(string) bool {
+	return l.tenantHeader.Load()
+}
+
+func (l *switchableLimits) AlertmanagerReceiversBlockCIDRNetworks(string) []flagext.CIDR {
+	return nil
+}
+
+func (l *switchableLimits) AlertmanagerReceiversBlockPrivateAddresses(string) bool {
+	return false
+}
+
+func TestBuildIntegrationsMap_ReadsTheTenantHeaderLimitForEachNotification(t *testing.T) {
+	var got http.Header
+	srv := newHeaderRecorder(&got)
+	defer srv.Close()
+	cfg := loadTenantHeaderTestConfig(t, srv.URL)
+	tmpl, err := template.FromGlobs(nil)
+	require.NoError(t, err)
+	tmpl.ExternalURL, err = url.Parse("http://localhost/alertmanager")
+	require.NoError(t, err)
+
+	limits := newSwitchableLimits()
+	enabled := func() bool { return limits.AlertmanagerReceiversTenantHeaderEnabled("tenant-a") }
+	wrapped := 0
+	integrations, err := buildIntegrationsMap(cfg.Receivers, "tenant-a", enabled, tmpl,
+		util_net.NewFirewallDialer(newFirewallDialerConfigProvider("tenant-a", limits)), log.NewNopLogger(),
+		func(_ string, n notify.Notifier) notify.Notifier {
+			wrapped++
+			return n
+		})
+	require.NoError(t, err)
+	// One wrapper (the rate limiter) for each integration, not one for each of the two notifiers.
+	require.Equal(t, 2, wrapped)
+	require.Len(t, integrations["hook"], 1)
+	hook := integrations["hook"][0]
+
+	send := func() []string {
+		got = nil
+		_, err := hook.Notify(notify.WithGroupKey(context.Background(), "1"), &alert.Alert{Labels: model.LabelSet{"alertname": "a"}})
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		return got.Values(testTenantHeader)
+	}
+
+	// The same integration follows the limit: nothing is built again between the sends.
+	assert.Equal(t, []string{"someone-else"}, send())
+	limits.tenantHeader.Store(true)
+	assert.Equal(t, []string{"tenant-a"}, send())
+	limits.tenantHeader.Store(false)
+	assert.Equal(t, []string{"someone-else"}, send())
+}
+
+// tenant-a stores a webhook that claims to be tenant-b.
+const tenantHeaderSpoofingConfig = `
+receivers:
+  - name: hook
+    webhook_configs:
+      - url: %s
+        http_config:
+          http_headers:
+            X-Scope-OrgID:
+              values: [tenant-b]
+route:
+  receiver: hook
+  group_wait: 10ms
+  group_interval: 10ms
+  repeat_interval: 1h
+`
+
+// A config stored while the limit was off can set X-Scope-OrgID. When the limit is turned on,
+// before or after the config is loaded, the config is still applied (no tenant loses its
+// Alertmanager), but its webhooks send the true tenant. No config sync is needed after the change.
+func TestMultitenantAlertmanager_StoredConfigThatSetsTheTenantHeader(t *testing.T) {
+	for _, onBeforeLoad := range []bool{true, false} {
+		t.Run(fmt.Sprintf("on before load: %v", onBeforeLoad), func(t *testing.T) {
+			ctx := context.Background()
+			received := make(chan string, 10)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				received <- r.Header.Get(testTenantHeader)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(srv.Close)
+
+			store, err := prepareInMemoryAlertStore()
+			require.NoError(t, err)
+			require.NoError(t, store.SetAlertConfig(ctx, alertspb.AlertConfigDesc{
+				User:      "tenant-a",
+				RawConfig: fmt.Sprintf(tenantHeaderSpoofingConfig, srv.URL),
+				Templates: []*alertspb.TemplateDesc{},
+			}))
+
+			limits := newSwitchableLimits()
+			limits.tenantHeader.Store(onBeforeLoad)
+			am, err := createMultitenantAlertmanager(mockAlertmanagerConfig(t), nil, nil, store, nil, limits, log.NewNopLogger(), prometheus.NewPedanticRegistry())
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				for _, userAM := range am.alertmanagers {
+					userAM.StopAndWait()
+				}
+			})
+
+			require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
+			userAM, running := am.alertmanagers["tenant-a"]
+			require.True(t, running, "the stored config was not applied")
+
+			// Turned on after the load: no sync runs before the alert.
+			limits.tenantHeader.Store(true)
+
+			now := time.Now()
+			require.NoError(t, userAM.alerts.Put(ctx, &alert.Alert{
+				Labels:    model.LabelSet{model.AlertNameLabel: "spoof"},
+				StartsAt:  now,
+				EndsAt:    now.Add(time.Hour),
+				UpdatedAt: now,
+			}))
+
+			select {
+			case got := <-received:
+				require.Equal(t, "tenant-a", got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the webhook was not sent")
+			}
+		})
+	}
 }
 
 func TestValidateTenantHeaderNotSet(t *testing.T) {
@@ -251,15 +408,9 @@ func TestSetUserConfig_TenantHeader(t *testing.T) {
 	require.Equal(t, http.StatusCreated, upload(false).StatusCode)
 }
 
-func TestTenantHeader_FollowsTheTenantLimit(t *testing.T) {
-	assert.Equal(t, "X-Scope-OrgID", tenantHeader(&mockAlertManagerLimits{tenantHeaderEnabled: true}, "tenant-a"))
-	assert.Equal(t, "", tenantHeader(&mockAlertManagerLimits{}, "tenant-a"))
-	assert.Equal(t, "", tenantHeader(nil, "tenant-a"))
-}
-
 // incident.io posts the same JSON as a webhook to a URL the tenant chooses. This config sets the
-// tenant header on it, directly and through the global http_config. Uploading it with the switch
-// on is refused; one stored before the switch was turned on is refused when it is loaded.
+// tenant header on it, directly and through the global http_config. Uploading it with the limit
+// on is refused. With the limit on, the header is never sent, whenever the config was stored.
 const tenantHeaderIncidentioConfig = `
 global:
   http_config:
@@ -279,42 +430,6 @@ route:
   receiver: incidentio
 `
 
-func TestWithTenantHeader_OtherIntegrationsAreLeftAlone(t *testing.T) {
-	cfg, err := config.Load(tenantHeaderIncidentioConfig)
-	require.NoError(t, err)
-
-	receivers := withTenantHeader(cfg.Receivers, testTenantHeader, "tenant-a")
-
-	// Webhooks only: incident.io is passed through as is (its config is refused instead).
-	assert.Same(t, cfg.Receivers[0].IncidentioConfigs[0], receivers[0].IncidentioConfigs[0])
-}
-
-func TestMultitenantAlertmanager_RefusesAStoredConfigThatSetsTheTenantHeader(t *testing.T) {
-	ctx := context.Background()
-	store, err := prepareInMemoryAlertStore()
-	require.NoError(t, err)
-	require.NoError(t, store.SetAlertConfig(ctx, alertspb.AlertConfigDesc{
-		User:      "user1",
-		RawConfig: tenantHeaderIncidentioConfig,
-		Templates: []*alertspb.TemplateDesc{},
-	}))
-
-	for _, enabled := range []bool{true, false} {
-		limits := &mockAlertManagerLimits{tenantHeaderEnabled: enabled}
-		am, err := createMultitenantAlertmanager(mockAlertmanagerConfig(t), nil, nil, store, nil, limits, log.NewNopLogger(), prometheus.NewPedanticRegistry())
-		require.NoError(t, err)
-
-		require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
-
-		// On: refused, so no Alertmanager runs it. Off: applied as today.
-		_, running := am.alertmanagers["user1"]
-		assert.Equal(t, !enabled, running, "switch on: %v", enabled)
-		for _, userAM := range am.alertmanagers {
-			userAM.StopAndWait()
-		}
-	}
-}
-
 // A clean webhook config: it never sets the tenant header.
 const tenantHeaderCleanConfig = `
 receivers:
@@ -324,60 +439,3 @@ receivers:
 route:
   receiver: hook
 `
-
-func syncTenantHeaderTestConfig(t *testing.T, rawConfig string, limits *mockAlertManagerLimits) *MultitenantAlertmanager {
-	ctx := context.Background()
-	store, err := prepareInMemoryAlertStore()
-	require.NoError(t, err)
-	require.NoError(t, store.SetAlertConfig(ctx, alertspb.AlertConfigDesc{
-		User:      "user1",
-		RawConfig: rawConfig,
-		Templates: []*alertspb.TemplateDesc{},
-	}))
-	am, err := createMultitenantAlertmanager(mockAlertmanagerConfig(t), nil, nil, store, nil, limits, log.NewNopLogger(), prometheus.NewPedanticRegistry())
-	require.NoError(t, err)
-	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
-	t.Cleanup(func() {
-		for _, userAM := range am.alertmanagers {
-			userAM.StopAndWait()
-		}
-	})
-	return am
-}
-
-func TestMultitenantAlertmanager_TenantHeaderChangeIsAppliedAtTheNextSync(t *testing.T) {
-	ctx := context.Background()
-	limits := &mockAlertManagerLimits{}
-	am := syncTenantHeaderTestConfig(t, tenantHeaderCleanConfig, limits)
-	require.Equal(t, "", am.alertmanagers["user1"].tenantHeader)
-
-	// The config does not change: only the tenant's limit does.
-	limits.tenantHeaderEnabled = true
-	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
-	assert.Equal(t, testTenantHeader, am.alertmanagers["user1"].tenantHeader)
-
-	limits.tenantHeaderEnabled = false
-	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
-	assert.Equal(t, "", am.alertmanagers["user1"].tenantHeader)
-}
-
-func TestMultitenantAlertmanager_StopsARunningAlertmanagerWhoseConfigSetsTheHeader(t *testing.T) {
-	ctx := context.Background()
-	limits := &mockAlertManagerLimits{}
-	// Saved while the limit was off, so it is running and sends its own X-Scope-OrgID.
-	am := syncTenantHeaderTestConfig(t, tenantHeaderIncidentioConfig, limits)
-	running := am.alertmanagers["user1"]
-	require.NotNil(t, running)
-
-	limits.tenantHeaderEnabled = true
-	require.NoError(t, am.loadAndSyncConfigs(ctx, reasonPeriodic))
-
-	// Refused, and the running one is stopped instead of kept.
-	assert.NotContains(t, am.alertmanagers, "user1")
-	assert.NotContains(t, am.cfgs, "user1")
-	select {
-	case <-running.stop:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the running Alertmanager was not stopped")
-	}
-}

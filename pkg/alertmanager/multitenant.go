@@ -201,7 +201,8 @@ type Limits interface {
 	AlertmanagerReceiversBlockPrivateAddresses(user string) bool
 
 	// AlertmanagerReceiversTenantHeaderEnabled returns true if the user's webhooks carry the
-	// X-Scope-OrgID header set to the user ID, and the user's config may not set that header.
+	// X-Scope-OrgID header set to the user ID, and no integration sends that header from the
+	// user's config. It is read for each notification.
 	AlertmanagerReceiversTenantHeaderEnabled(user string) bool
 
 	// NotificationRateLimit methods return limit used by rate-limiter for given integration.
@@ -874,24 +875,6 @@ func (am *MultitenantAlertmanager) setConfig(cfg alertspb.AlertConfigDesc) error
 		return fmt.Errorf("no usable Alertmanager configuration for %v", cfg.User)
 	}
 
-	// With -alertmanager.receivers-tenant-header-enabled on for the tenant, a config that sets
-	// X-Scope-OrgID in any http_headers is refused here too, whenever it was stored. Like an
-	// invalid config, it isn't applied, and a working config already running is kept.
-	if am.limits != nil && am.limits.AlertmanagerReceiversTenantHeaderEnabled(cfg.User) {
-		if err := validateTenantHeaderNotSet(rawCfg, user.OrgIDHeaderName); err != nil {
-			// Unlike an invalid config, don't keep the running one: it was built before the
-			// limit was on and can still send the tenant's own X-Scope-OrgID.
-			if hasExisting {
-				delete(am.alertmanagers, cfg.User)
-				delete(am.cfgs, cfg.User)
-				am.alertmanagerMetrics.removeUserRegistry(cfg.User)
-				level.Warn(am.logger).Log("msg", "stopping per-tenant alertmanager: its config sets the receivers tenant header", "user", cfg.User)
-				go existing.StopAndWait()
-			}
-			return fmt.Errorf("invalid Cortex configuration for %v: %v", cfg.User, err)
-		}
-	}
-
 	// Transform webhook configs URLs to the per tenant monitor
 	if am.cfg.AutoWebhookRoot != "" {
 		for i, r := range userAmConfig.Receivers {
@@ -915,7 +898,7 @@ func (am *MultitenantAlertmanager) setConfig(cfg alertspb.AlertConfigDesc) error
 			return err
 		}
 		am.alertmanagers[cfg.User] = newAM
-	} else if am.cfgs[cfg.User].RawConfig != cfg.RawConfig || hasTemplateChanges || existing.tenantHeader != tenantHeader(am.limits, cfg.User) {
+	} else if am.cfgs[cfg.User].RawConfig != cfg.RawConfig || hasTemplateChanges {
 		level.Info(am.logger).Log("msg", "updating new per-tenant alertmanager", "user", cfg.User)
 		// If the config changed, apply the new one.
 		err := existing.ApplyConfig(cfg.User, userAmConfig, rawCfg)

@@ -475,9 +475,11 @@ func validateAlertmanagerConfig(cfg any) error {
 
 // validateTenantHeaderNotSet returns an error if any HTTP config in the tenant's Alertmanager
 // config sets the given header in its http_headers (X-Scope-OrgID, when
-// -alertmanager.receivers-tenant-header-enabled is true for the tenant). Cortex sets that header
-// itself on webhooks, so a tenant must not be able to send it, from a webhook or any other
-// integration. An empty header allows everything.
+// -alertmanager.receivers-tenant-header-enabled is true for the tenant). It is used on upload only,
+// to tell the tenant at once. The header is safe without it: while the limit is on, Cortex sets the
+// header itself on webhooks and removes it from every other integration (see
+// withTenantHeaderEnforced), so a config stored before the limit was turned on is applied as usual.
+// An empty header allows everything.
 func validateTenantHeaderNotSet(rawConfig, header string) error {
 	if header == "" {
 		return nil

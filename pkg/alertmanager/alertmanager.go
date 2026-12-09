@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
@@ -133,10 +134,6 @@ type Alertmanager struct {
 	rateLimitedNotifications *prometheus.CounterVec
 
 	requestDuration *prometheus.HistogramVec
-
-	// The header the running receivers were built with ("" = off), so a change of the
-	// tenant's -alertmanager.receivers-tenant-header-enabled is applied at the next sync.
-	tenantHeader string
 }
 
 // State helps with replication and synchronization of notifications and silences across several alertmanager replicas.
@@ -370,8 +367,13 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	// Create a firewall binded to the per-tenant config.
 	firewallDialer := util_net.NewFirewallDialer(newFirewallDialerConfigProvider(userID, am.cfg.Limits))
 
-	header := tenantHeader(am.cfg.Limits, userID)
-	integrationsMap, err := buildIntegrationsMap(withTenantHeader(conf.Receivers, header, userID), tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
+	var tenantHeaderEnabled func() bool
+	if am.cfg.Limits != nil {
+		limits := am.cfg.Limits
+		tenantHeaderEnabled = func() bool { return limits.AlertmanagerReceiversTenantHeaderEnabled(userID) }
+	}
+
+	integrationsMap, err := buildIntegrationsMap(conf.Receivers, userID, tenantHeaderEnabled, tmpl, firewallDialer, am.logger, func(integrationName string, notifier notify.Notifier) notify.Notifier {
 		if am.cfg.Limits != nil {
 			rl := &tenantRateLimits{
 				tenant:      userID,
@@ -386,7 +388,6 @@ func (am *Alertmanager) ApplyConfig(userID string, conf *config.Config, rawCfg s
 	if err != nil {
 		return err
 	}
-	am.tenantHeader = header
 
 	timeIntervals := make(map[string][]timeinterval.TimeInterval, len(conf.MuteTimeIntervals)+len(conf.TimeIntervals))
 	for _, ti := range conf.MuteTimeIntervals {
@@ -510,10 +511,10 @@ func (am *Alertmanager) getFullState() (*clusterpb.FullState, error) {
 
 // buildIntegrationsMap builds a map of name to the list of integration notifiers off of a
 // list of receiver config.
-func buildIntegrationsMap(nc []config.Receiver, tmpl *template.Template, firewallDialer *util_net.FirewallDialer, logger log.Logger, notifierWrapper func(string, notify.Notifier) notify.Notifier) (map[string][]notify.Integration, error) {
+func buildIntegrationsMap(nc []config.Receiver, userID string, tenantHeaderEnabled func() bool, tmpl *template.Template, firewallDialer *util_net.FirewallDialer, logger log.Logger, notifierWrapper func(string, notify.Notifier) notify.Notifier) (map[string][]notify.Integration, error) {
 	integrationsMap := make(map[string][]notify.Integration, len(nc))
 	for _, rcv := range nc {
-		integrations, err := buildReceiverIntegrations(rcv, tmpl, firewallDialer, logger, notifierWrapper)
+		integrations, err := buildReceiverIntegrationsWithTenantHeader(rcv, userID, tenantHeaderEnabled, tmpl, firewallDialer, logger, notifierWrapper)
 		if err != nil {
 			return nil, err
 		}
@@ -522,42 +523,146 @@ func buildIntegrationsMap(nc []config.Receiver, tmpl *template.Template, firewal
 	return integrationsMap, nil
 }
 
-// tenantHeader returns X-Scope-OrgID if the tenant's webhooks carry it
-// (-alertmanager.receivers-tenant-header-enabled), or "" if not.
-func tenantHeader(limits Limits, userID string) string {
-	if limits != nil && limits.AlertmanagerReceiversTenantHeaderEnabled(userID) {
-		return user.OrgIDHeaderName
+// buildReceiverIntegrationsWithTenantHeader builds the integrations of rcv. If tenantHeaderEnabled
+// is not nil and the tenant header limit changes what rcv sends, each integration gets a
+// tenantHeaderNotifier that selects, for each notification, between a notifier built from rcv and
+// one built from withTenantHeaderEnforced(rcv). notifierWrapper (the rate limiter) wraps the
+// tenantHeaderNotifier, so both share one rate limit.
+func buildReceiverIntegrationsWithTenantHeader(rcv config.Receiver, userID string, tenantHeaderEnabled func() bool, tmpl *template.Template, firewallDialer *util_net.FirewallDialer, logger log.Logger, notifierWrapper func(string, notify.Notifier) notify.Notifier) ([]notify.Integration, error) {
+	if tenantHeaderEnabled == nil {
+		return buildReceiverIntegrations(rcv, tmpl, firewallDialer, logger, notifierWrapper)
 	}
-	return ""
+	enforced, differs := withTenantHeaderEnforced(rcv, user.OrgIDHeaderName, userID)
+	if !differs {
+		return buildReceiverIntegrations(rcv, tmpl, firewallDialer, logger, notifierWrapper)
+	}
+
+	// Both calls go through the same integration configs in the same order (enforced has the same
+	// number of configs of each type as rcv), so the n-th notifier of one call and the n-th notifier
+	// of the other are built from the same integration config.
+	var onNotifiers []notify.Notifier
+	if _, err := buildReceiverIntegrations(enforced, tmpl, firewallDialer, logger, func(_ string, n notify.Notifier) notify.Notifier {
+		onNotifiers = append(onNotifiers, n)
+		return n
+	}); err != nil {
+		return nil, err
+	}
+
+	next := 0
+	integrations, err := buildReceiverIntegrations(rcv, tmpl, firewallDialer, logger, func(name string, off notify.Notifier) notify.Notifier {
+		n := &tenantHeaderNotifier{enabled: tenantHeaderEnabled, on: onNotifiers[next], off: off}
+		next++
+		return notifierWrapper(name, n)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if next != len(onNotifiers) {
+		return nil, fmt.Errorf("receiver %q: built %d notifiers with the tenant header and %d without", rcv.Name, len(onNotifiers), next)
+	}
+	return integrations, nil
 }
 
-// withTenantHeader returns receivers in which every webhook carries the given header set to
-// userID, replacing any value of that header from the tenant's config, so a receiver can
-// trust which tenant sent a webhook. The tenant's config is left as it is (each webhook and
-// its HTTP config are copied). Other integrations are unchanged. An empty header is a no-op.
-func withTenantHeader(receivers []config.Receiver, header, userID string) []config.Receiver {
-	if header == "" {
-		return receivers
+// tenantHeaderNotifier sends each notification through one of two notifiers that were built from
+// the same integration config. "on" was built from the config with the tenant header enforced
+// (see withTenantHeaderEnforced), and "off" from the config as the tenant wrote it. The tenant's
+// -alertmanager.receivers-tenant-header-enabled limit is read for each notification, so a change
+// of the limit is used at the next notification, with no config re-apply and no restart.
+type tenantHeaderNotifier struct {
+	enabled func() bool
+	on      notify.Notifier
+	off     notify.Notifier
+}
+
+func (n *tenantHeaderNotifier) Notify(ctx context.Context, alerts ...*alert.Alert) (bool, error) {
+	if n.enabled() {
+		return n.on.Notify(ctx, alerts...)
 	}
-	out := make([]config.Receiver, len(receivers))
-	for i, rcv := range receivers {
-		out[i] = rcv
-		if len(rcv.WebhookConfigs) == 0 {
+	return n.off.Notify(ctx, alerts...)
+}
+
+var (
+	httpClientConfigPtrType = reflect.TypeFor[*commoncfg.HTTPClientConfig]()
+	webhookConfigPtrType    = reflect.TypeFor[*webhook.WebhookConfig]()
+)
+
+// withTenantHeaderEnforced returns a copy of rcv as it must be sent while the tenant header limit
+// is on. Every webhook sets the header to userID, and replaces any value of it from the tenant's
+// config. Every other integration does not send the header at all, so that a tenant cannot point
+// (for example) a Slack api_url at a webhook receiver and send a false tenant through it.
+//
+// The second return value is false if the copy sends the same requests as rcv (no webhook, and no
+// integration sets the header). Then the caller does not have to build a second set of notifiers.
+//
+// rcv is not changed. Each integration config whose HTTP config changes is copied (a shallow copy),
+// and so is its HTTP config. The integration configs are found by their HTTPConfig field, so a new
+// integration that Alertmanager adds is included without a change here (see
+// TestWithTenantHeaderEnforced_CoversEveryIntegration).
+func withTenantHeaderEnforced(rcv config.Receiver, header, userID string) (config.Receiver, bool) {
+	out := rcv
+	differs := false
+	outVal := reflect.ValueOf(&out).Elem()
+
+	for _, field := range outVal.Fields() {
+		if field.Kind() != reflect.Slice || field.Len() == 0 || !field.CanSet() {
 			continue
 		}
-		out[i].WebhookConfigs = make([]*webhook.WebhookConfig, len(rcv.WebhookConfigs))
-		for j, wh := range rcv.WebhookConfigs {
-			whCopy := *wh
-			whCopy.HTTPConfig = withHeader(wh.HTTPConfig, header, userID)
-			out[i].WebhookConfigs[j] = &whCopy
+		elemType := field.Type().Elem()
+		if elemType.Kind() != reflect.Pointer || elemType.Elem().Kind() != reflect.Struct {
+			continue
 		}
+		httpField, ok := elemType.Elem().FieldByName("HTTPConfig")
+		if !ok || httpField.Type != httpClientConfigPtrType {
+			continue
+		}
+
+		isWebhook := elemType == webhookConfigPtrType
+		newSlice := reflect.MakeSlice(field.Type(), field.Len(), field.Len())
+		for j := 0; j < field.Len(); j++ {
+			orig := field.Index(j)
+			if orig.IsNil() {
+				newSlice.Index(j).Set(orig)
+				continue
+			}
+			httpCfg := orig.Elem().FieldByIndex(httpField.Index).Interface().(*commoncfg.HTTPClientConfig)
+
+			var newHTTPCfg *commoncfg.HTTPClientConfig
+			if isWebhook {
+				newHTTPCfg = withHeader(httpCfg, header, userID)
+			} else if setsHeader(httpCfg, header) {
+				newHTTPCfg = withoutHeader(httpCfg, header)
+			} else {
+				newSlice.Index(j).Set(orig)
+				continue
+			}
+
+			cp := reflect.New(elemType.Elem())
+			cp.Elem().Set(orig.Elem())
+			cp.Elem().FieldByIndex(httpField.Index).Set(reflect.ValueOf(newHTTPCfg))
+			newSlice.Index(j).Set(cp)
+			differs = true
+		}
+		field.Set(newSlice)
 	}
-	return out
+	return out, differs
 }
 
-// withHeader returns a copy of cfg (the default HTTP config if nil) in which the header is
-// set to value, replacing any value of it (header names compared canonically).
-func withHeader(cfg *commoncfg.HTTPClientConfig, header, value string) *commoncfg.HTTPClientConfig {
+// setsHeader reports whether cfg sets the header in its http_headers (names compared canonically).
+func setsHeader(cfg *commoncfg.HTTPClientConfig, header string) bool {
+	if cfg == nil || cfg.HTTPHeaders == nil {
+		return false
+	}
+	for name := range cfg.HTTPHeaders.Headers {
+		if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(header) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutHeader returns a copy of cfg (the default HTTP config if nil) with no value of the header
+// (header names compared canonically).
+func withoutHeader(cfg *commoncfg.HTTPClientConfig, header string) *commoncfg.HTTPClientConfig {
 	httpCfg := commoncfg.DefaultHTTPClientConfig
 	if cfg != nil {
 		httpCfg = *cfg
@@ -570,9 +675,16 @@ func withHeader(cfg *commoncfg.HTTPClientConfig, header, value string) *commoncf
 			}
 		}
 	}
-	headers[header] = commoncfg.Header{Values: []string{value}}
 	httpCfg.HTTPHeaders = &commoncfg.Headers{Headers: headers}
 	return &httpCfg
+}
+
+// withHeader returns a copy of cfg (the default HTTP config if nil) in which the header is set to
+// value, replacing any value of it (header names compared canonically).
+func withHeader(cfg *commoncfg.HTTPClientConfig, header, value string) *commoncfg.HTTPClientConfig {
+	httpCfg := withoutHeader(cfg, header)
+	httpCfg.HTTPHeaders.Headers[header] = commoncfg.Header{Values: []string{value}}
+	return httpCfg
 }
 
 // buildReceiverIntegrations builds a list of integration notifiers off of a

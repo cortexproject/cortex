@@ -1,4 +1,6 @@
-package cortex
+// Package serverutil makes the weaveworks/common HTTP and gRPC server with the
+// server metrics that the Cortex binaries share.
+package serverutil
 
 import (
 	"time"
@@ -8,7 +10,11 @@ import (
 	"github.com/weaveworks/common/server"
 )
 
-// newServerMetrics returns the HTTP and gRPC server metrics. It starts from the
+// DefaultNativeHistogramFactor is the native histogram bucket factor of the
+// server histograms. Set it as server.Config.MetricsNativeHistogramFactor.
+const DefaultNativeHistogramFactor = 1.1
+
+// NewMetrics returns the HTTP and gRPC server metrics. It starts from the
 // metrics of the weaveworks/common server, and replaces the request and response
 // message size histograms with histograms that also expose native buckets. The
 // server library sets native buckets only on the request duration histogram, and
@@ -17,7 +23,7 @@ import (
 // The native bucket factor comes from cfg.MetricsNativeHistogramFactor, the same
 // factor that the server library uses for the request duration histogram. When the
 // factor is 0, the histograms expose classic buckets only.
-func newServerMetrics(cfg server.Config) *server.Metrics {
+func NewMetrics(cfg server.Config) *server.Metrics {
 	metrics := server.NewServerMetrics(cfg)
 	metrics.ReceivedMessageSize = newMessageSizeHistogram(cfg,
 		"request_message_bytes",
@@ -40,16 +46,16 @@ func newMessageSizeHistogram(cfg server.Config, name, help string) *prometheus.H
 	}, []string{"method", "route"})
 }
 
-// newServer makes the HTTP and gRPC server with the metrics from newServerMetrics.
-// It registers the metrics like server.New does: with cfg.Registerer when it is
+// New makes the HTTP and gRPC server with the metrics from NewMetrics. It
+// registers the metrics like server.New does: with cfg.Registerer when it is
 // set, and with the Prometheus default registerer when it is not set.
-func newServer(cfg server.Config) (*server.Server, error) {
+func New(cfg server.Config) (*server.Server, error) {
 	registerer := cfg.Registerer
 	if registerer == nil {
 		registerer = prometheus.DefaultRegisterer
 	}
 
-	metrics := newServerMetrics(cfg)
+	metrics := NewMetrics(cfg)
 	metrics.MustRegister(registerer)
 
 	return server.NewWithMetrics(cfg, metrics)

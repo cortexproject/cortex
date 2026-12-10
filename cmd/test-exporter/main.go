@@ -13,6 +13,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/testexporter/correctness"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	"github.com/cortexproject/cortex/pkg/util/log"
+	"github.com/cortexproject/cortex/pkg/util/serverutil"
 )
 
 var (
@@ -24,6 +25,8 @@ func main() {
 		serverConfig server.Config
 		runnerConfig correctness.RunnerConfig
 	)
+	// Expose native buckets on the server histograms, like the Cortex binary does.
+	serverConfig.MetricsNativeHistogramFactor = serverutil.DefaultNativeHistogramFactor
 	flagext.RegisterFlags(&serverConfig, &runnerConfig)
 	flag.Parse()
 
@@ -36,7 +39,7 @@ func main() {
 		defer trace.Close()
 	}
 
-	server, err := server.New(serverConfig)
+	server, err := serverutil.New(serverConfig)
 	log.CheckFatal("initializing server", err)
 	defer server.Shutdown()
 

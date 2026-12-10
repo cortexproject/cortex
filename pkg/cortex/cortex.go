@@ -65,6 +65,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/util/process"
 	"github.com/cortexproject/cortex/pkg/util/resource"
 	"github.com/cortexproject/cortex/pkg/util/runtimeconfig"
+	"github.com/cortexproject/cortex/pkg/util/serverutil"
 	"github.com/cortexproject/cortex/pkg/util/services"
 	"github.com/cortexproject/cortex/pkg/util/users"
 	"github.com/cortexproject/cortex/pkg/util/validation"
@@ -227,7 +228,7 @@ func isEmptyYAMLRootNode(value any) bool {
 func (c *Config) RegisterFlags(f *flag.FlagSet) {
 	c.Server.MetricsNamespace = "cortex"
 	c.Server.ExcludeRequestInLog = true
-	c.Server.MetricsNativeHistogramFactor = 1.1
+	c.Server.MetricsNativeHistogramFactor = serverutil.DefaultNativeHistogramFactor
 
 	// Set the default module list to 'all'
 	c.Target = []string{All}

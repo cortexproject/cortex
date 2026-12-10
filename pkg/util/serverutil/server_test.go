@@ -1,4 +1,4 @@
-package cortex
+package serverutil
 
 import (
 	"bytes"
@@ -15,18 +15,18 @@ import (
 	"github.com/weaveworks/common/server"
 )
 
-func TestNewServer_MessageSizeHistograms(t *testing.T) {
+func TestNew_MessageSizeHistograms(t *testing.T) {
 	for name, tc := range map[string]struct {
 		nativeHistogramFactor float64
 		expectNative          bool
 	}{
-		"native buckets enabled":  {nativeHistogramFactor: 1.1, expectNative: true},
+		"native buckets enabled":  {nativeHistogramFactor: DefaultNativeHistogramFactor, expectNative: true},
 		"native buckets disabled": {nativeHistogramFactor: 0, expectNative: false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			reg := prometheus.NewPedanticRegistry()
 
-			serv, err := newServer(server.Config{
+			serv, err := New(server.Config{
 				HTTPListenNetwork:            server.DefaultNetwork,
 				GRPCListenNetwork:            server.DefaultNetwork,
 				MetricsNamespace:             "cortex",

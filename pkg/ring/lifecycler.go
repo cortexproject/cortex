@@ -26,6 +26,9 @@ import (
 
 var (
 	errInvalidTokensGeneratorStrategy = errors.New("invalid token generator strategy")
+	errNoWaitNeedsMinimizeSpread      = errors.New("tokens-generator-no-wait requires the minimize-spread tokens generator strategy")
+	errNoWaitNeedsJoinAfter           = errors.New("tokens-generator-no-wait requires join-after to be longer than 1s, or longer than 60s with tokens-generator-order-by-instance-id")
+	errOrderByInstanceIDNeedsNoWait   = errors.New("tokens-generator-order-by-instance-id requires tokens-generator-no-wait")
 )
 
 type LifecyclerDelegate interface {
@@ -44,8 +47,12 @@ type LifecyclerConfig struct {
 	RingConfig Config `yaml:"ring"`
 
 	// Config for the ingester lifecycle control
-	NumTokens                int           `yaml:"num_tokens"`
-	TokensGeneratorStrategy  string        `yaml:"tokens_generator_strategy"`
+	NumTokens               int    `yaml:"num_tokens"`
+	TokensGeneratorStrategy string `yaml:"tokens_generator_strategy"`
+
+	TokensGeneratorNoWait            bool `yaml:"tokens_generator_no_wait"`
+	TokensGeneratorOrderByInstanceID bool `yaml:"tokens_generator_order_by_instance_id"`
+
 	HeartbeatPeriod          time.Duration `yaml:"heartbeat_period"`
 	ObservePeriod            time.Duration `yaml:"observe_period"`
 	JoinAfter                time.Duration `yaml:"join_after"`
@@ -83,6 +90,8 @@ func (cfg *LifecyclerConfig) RegisterFlagsWithPrefix(prefix string, f *flag.Flag
 
 	f.IntVar(&cfg.NumTokens, prefix+"num-tokens", 128, "Number of tokens for each ingester.")
 	f.StringVar(&cfg.TokensGeneratorStrategy, prefix+"tokens-generator-strategy", randomTokenStrategy, fmt.Sprintf("EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values: %s", strings.Join(supportedTokenStrategy, ",")))
+	f.BoolVar(&cfg.TokensGeneratorNoWait, prefix+"tokens-generator-no-wait", false, "EXPERIMENTAL: With the minimize-spread strategy, an instance does not wait for the instances of its zone that registered before it. It works out their tokens first and then its own, which gives the same tokens as joining one after the other. An instance must see the instances that registered before it when it takes its tokens, so join-after must be longer than 1s plus the time that a registration takes to reach every instance and the difference between their clocks. From 1s before an instance registers until it has its tokens, the other instances of its zone must not leave the ring, register again, change their tokens, or change from READONLY to ACTIVE. An instance works out the tokens of the instances ahead of it inside its update of the ring, so with a KV store that retries an update when another instance changed the ring in between, a large batch can fail to join. All the instances that join together must have the same value and the same num-tokens.")
+	f.BoolVar(&cfg.TokensGeneratorOrderByInstanceID, prefix+"tokens-generator-order-by-instance-id", false, "EXPERIMENTAL: Only with tokens-generator-no-wait. The instances of a zone whose IDs differ only in the ordinal at the end, such as ingester-zone-a-5 and ingester-zone-a-6, take their tokens in the order of the ordinal instead of the order of their registration. A scale-down that removes the highest ordinals then leaves an even ring. An instance that registers 60s or more after a higher ordinal goes behind it, so the 1s of tokens-generator-no-wait become 60s. In return, an instance with a lower ordinal than the instances that join can register again or change from READONLY to ACTIVE until 60s after they registered. The instance ID must end in a '-' and an ordinal without a sign or padding. All the instances that join together must have the same value.")
 	f.DurationVar(&cfg.HeartbeatPeriod, prefix+"heartbeat-period", 5*time.Second, "Period at which to heartbeat to consul. 0 = disabled.")
 	f.DurationVar(&cfg.JoinAfter, prefix+"join-after", 0*time.Second, "Period to wait for a claim from another member; will join automatically after this.")
 	f.DurationVar(&cfg.ObservePeriod, prefix+"observe-period", 0*time.Second, "Observe tokens after generating to resolve collisions. Useful when using gossiping ring.")
@@ -108,6 +117,26 @@ func (cfg *LifecyclerConfig) RegisterFlagsWithPrefix(prefix string, f *flag.Flag
 func (cfg *LifecyclerConfig) Validate() error {
 	if cfg.TokensGeneratorStrategy != "" && !slices.Contains(supportedTokenStrategy, strings.ToLower(cfg.TokensGeneratorStrategy)) {
 		return errInvalidTokensGeneratorStrategy
+	}
+
+	if cfg.TokensGeneratorOrderByInstanceID && !cfg.TokensGeneratorNoWait {
+		return errOrderByInstanceIDNeedsNoWait
+	}
+
+	if cfg.TokensGeneratorNoWait {
+		if !strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
+			return errNoWaitNeedsMinimizeSpread
+		}
+		// An instance must see the instances ahead of it when it takes its tokens. They registered in
+		// the same second at the latest, or less than lateRegistration seconds after it with the order
+		// by instance ID.
+		ahead := time.Second
+		if cfg.TokensGeneratorOrderByInstanceID {
+			ahead = time.Duration(lateRegistration) * time.Second
+		}
+		if cfg.JoinAfter <= ahead {
+			return errNoWaitNeedsJoinAfter
+		}
 	}
 
 	return nil
@@ -217,6 +246,14 @@ func NewLifecycler(
 
 	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
 		tg = NewMinimizeSpreadTokenGenerator()
+		if cfg.TokensGeneratorNoWait {
+			if cfg.TokensGeneratorOrderByInstanceID {
+				if _, _, ok := instanceOrdinal(cfg.ID); !ok {
+					return nil, fmt.Errorf("tokens-generator-order-by-instance-id: the instance ID %q does not end in a '-' and an ordinal without a sign or padding", cfg.ID)
+				}
+			}
+			tg = NewMinimizeSpreadNoWaitTokenGenerator(cfg.TokensGeneratorOrderByInstanceID)
+		}
 	}
 
 	l := &Lifecycler{

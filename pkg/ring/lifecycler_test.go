@@ -1730,3 +1730,48 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 		return check(instance)
 	})
 }
+
+func TestLifecyclerConfig_ValidateTokensGeneratorOptions(t *testing.T) {
+	for _, tc := range []struct {
+		strategy                  string
+		noWait, orderByInstanceID bool
+		joinAfter                 time.Duration
+		err                       error
+	}{
+		{strategy: "Minimize-Spread", noWait: true, joinAfter: 2 * time.Second},
+		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: 61 * time.Second},
+		{strategy: "random", noWait: true, joinAfter: 2 * time.Second, err: errNoWaitNeedsMinimizeSpread},
+		{strategy: "minimize-spread", noWait: true, joinAfter: time.Second, err: errNoWaitNeedsJoinAfter},
+		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: 60 * time.Second, err: errNoWaitNeedsJoinAfter},
+		{strategy: "minimize-spread", orderByInstanceID: true, joinAfter: 61 * time.Second, err: errOrderByInstanceIDNeedsNoWait},
+	} {
+		cfg := LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: tc.strategy, TokensGeneratorNoWait: tc.noWait, TokensGeneratorOrderByInstanceID: tc.orderByInstanceID, JoinAfter: tc.joinAfter}
+		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
+	}
+}
+
+func TestNewLifecycler_TokensGenerator(t *testing.T) {
+	for _, tc := range []struct {
+		id                        string
+		noWait, orderByInstanceID bool
+		expected                  TokenGenerator
+	}{
+		{id: "ing", expected: NewMinimizeSpreadTokenGenerator()},
+		{id: "ing", noWait: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(false)},
+		{id: "ing-1", noWait: true, orderByInstanceID: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(true)},
+		{id: "ing", noWait: true, orderByInstanceID: true}, // The ID does not end in an ordinal.
+	} {
+		cfg := testLifecyclerConfig(Config{}, tc.id)
+		cfg.RingConfig.KVStore.Store = "inmemory"
+		cfg.TokensGeneratorStrategy = minimizeSpreadTokenStrategy
+		cfg.TokensGeneratorNoWait = tc.noWait
+		cfg.TokensGeneratorOrderByInstanceID = tc.orderByInstanceID
+		l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+		if tc.expected == nil {
+			require.ErrorContains(t, err, "does not end in", "%+v", tc)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, tc.expected, l.tg, "%+v", tc)
+	}
+}

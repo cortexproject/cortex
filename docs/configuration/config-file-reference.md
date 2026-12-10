@@ -4138,6 +4138,37 @@ lifecycler:
   # CLI flag: -ingester.tokens-generator-strategy
   [tokens_generator_strategy: <string> | default = "random"]
 
+  # EXPERIMENTAL: With the minimize-spread strategy, an instance does not wait
+  # for the instances of its zone that registered before it. It works out their
+  # tokens first and then its own, which gives the same tokens as joining one
+  # after the other. An instance must see the instances that registered before
+  # it when it takes its tokens, so join-after must be longer than 1s plus the
+  # time that a registration takes to reach every instance and the difference
+  # between their clocks. From 1s before an instance registers until it has its
+  # tokens, the other instances of its zone must not leave the ring, register
+  # again, change their tokens, or change from READONLY to ACTIVE. An instance
+  # works out the tokens of the instances ahead of it inside its update of the
+  # ring, so with a KV store that retries an update when another instance
+  # changed the ring in between, a large batch can fail to join. All the
+  # instances that join together must have the same value and the same
+  # num-tokens.
+  # CLI flag: -ingester.tokens-generator-no-wait
+  [tokens_generator_no_wait: <boolean> | default = false]
+
+  # EXPERIMENTAL: Only with tokens-generator-no-wait. The instances of a zone
+  # whose IDs differ only in the ordinal at the end, such as ingester-zone-a-5
+  # and ingester-zone-a-6, take their tokens in the order of the ordinal instead
+  # of the order of their registration. A scale-down that removes the highest
+  # ordinals then leaves an even ring. An instance that registers 60s or more
+  # after a higher ordinal goes behind it, so the 1s of tokens-generator-no-wait
+  # become 60s. In return, an instance with a lower ordinal than the instances
+  # that join can register again or change from READONLY to ACTIVE until 60s
+  # after they registered. The instance ID must end in a '-' and an ordinal
+  # without a sign or padding. All the instances that join together must have
+  # the same value.
+  # CLI flag: -ingester.tokens-generator-order-by-instance-id
+  [tokens_generator_order_by_instance_id: <boolean> | default = false]
+
   # Period at which to heartbeat to consul. 0 = disabled.
   # CLI flag: -ingester.heartbeat-period
   [heartbeat_period: <duration> | default = 5s]

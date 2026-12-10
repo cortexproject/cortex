@@ -291,10 +291,10 @@ func Test_PushQuery_UTF8(t *testing.T) {
 	require.Equal(t, 1, len(metadataResult))
 }
 
-// Test_StoreGateway_UTF8 queries UTF-8 series after they were shipped to the
+// TestStoreGatewayUTF8 queries UTF-8 series after they were shipped to the
 // storage and removed from the ingester, so they are served by the
 // store-gateway.
-func Test_StoreGateway_UTF8(t *testing.T) {
+func TestStoreGatewayUTF8(t *testing.T) {
 	const blockRangePeriod = 5 * time.Second
 
 	s, err := e2e.NewScenario(networkName)
@@ -340,6 +340,18 @@ func Test_StoreGateway_UTF8(t *testing.T) {
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_memory_series_removed_total"))
 	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_memory_series"))
 
+	// Push a third series to ship another block and delete the first one from
+	// the ingester due to expired retention, so only the store-gateway has it.
+	series3Timestamp := series2Timestamp.Add(blockRangePeriod * 2)
+	series3, _ := generateSeries("series.3", series3Timestamp, prompb.Label{Name: "test.utf8.metric", Value: "😄"})
+	res, err = c.Push(series3)
+	require.NoError(t, err)
+	require.Equal(t, 200, res.StatusCode)
+
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_shipper_uploads_total"))
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(2), "cortex_ingester_memory_series_removed_total"))
+	require.NoError(t, ingester.WaitSumMetrics(e2e.Equals(1), "cortex_ingester_memory_series"))
+
 	// Start the compactor to create the bucket index.
 	compactor := e2ecortex.NewCompactor("compactor", consul.NetworkHTTPEndpoint(), flags, "")
 	require.NoError(t, s.StartAndWaitReady(compactor))
@@ -353,7 +365,7 @@ func Test_StoreGateway_UTF8(t *testing.T) {
 	require.NoError(t, s.StartAndWaitReady(querier, storeGateway))
 	require.NoError(t, querier.WaitSumMetrics(e2e.Equals(512*2), "cortex_ring_tokens_total"))
 	require.NoError(t, storeGateway.WaitSumMetrics(e2e.Equals(512), "cortex_ring_tokens_total"))
-	require.NoError(t, storeGateway.WaitSumMetrics(e2e.Equals(1), "cortex_bucket_store_blocks_loaded"))
+	require.NoError(t, storeGateway.WaitSumMetrics(e2e.GreaterOrEqual(2), "cortex_bucket_store_blocks_loaded"))
 
 	// Make sure the consistency checker doesn't consider the block uploaded
 	// too recently.

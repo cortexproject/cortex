@@ -2,6 +2,7 @@ package tsdb
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"slices"
@@ -77,7 +78,7 @@ func NewPostingCacheMetrics(r prometheus.Registerer) *ExpandedPostingsCacheMetri
 }
 
 type TSDBPostingsCacheConfig struct {
-	Head   PostingsCacheConfig `yaml:"head" doc:"description=If enabled, ingesters will cache expanded postings for the head block. Only queries with with an equal matcher for metric __name__ are cached."`
+	Head   PostingsCacheConfig `yaml:"head" doc:"description=If enabled, ingesters will cache expanded postings for the head block. Only queries with an equal matcher for metric __name__ are cached."`
 	Blocks PostingsCacheConfig `yaml:"blocks" doc:"description=If enabled, ingesters will cache expanded postings for the compacted blocks. The cache is shared between all blocks."`
 
 	// LazyMatcherMaxCardinality configures the maximum label cardinality threshold for
@@ -383,6 +384,11 @@ func (c *blocksPostingsForMatchersCache) fetchWithLazyMatchers(ctx context.Conte
 		}
 	}
 
+	// filtered shares ids' backing array; copy it so the cache entry does not keep
+	// every selected ref reachable while being charged only for the kept ones.
+	if len(filtered) < len(ids) {
+		filtered = append(make([]storage.SeriesRef, 0, len(filtered)), filtered...)
+	}
 	return filtered, int64(len(filtered) * 8), nil
 }
 
@@ -390,6 +396,8 @@ func (c *blocksPostingsForMatchersCache) getSeedForMetricName(metricName string)
 	return c.seedByHash.getSeed(c.userId, metricName)
 }
 
+// cacheKey encodes the seed, block and sorted matchers. Each string is length-prefixed
+// so that distinct matcher sets, such as a="~x" and a=~"x", cannot produce the same key.
 func cacheKey(seed string, blockID ulid.ULID, ms ...*labels.Matcher) string {
 	slices.SortFunc(ms, func(i, j *labels.Matcher) int {
 		if i.Type != j.Type {
@@ -404,29 +412,40 @@ func cacheKey(seed string, blockID ulid.ULID, ms ...*labels.Matcher) string {
 		return 0
 	})
 
-	const (
-		typeLen = 2
-		sepLen  = 1
-	)
-
-	size := len(seed) + len(blockID.String()) + 2*sepLen
-	for _, m := range ms {
-		size += len(m.Name) + len(m.Value) + typeLen + sepLen
-	}
 	sb := strings.Builder{}
-	sb.Grow(size)
-	sb.WriteString(seed)
-	sb.WriteByte('|')
-	sb.WriteString(blockID.String())
-	sb.WriteByte('|')
+	sb.Grow(cacheKeySize(seed, ms))
+	writeLengthPrefixed(&sb, seed)
+	sb.Write(blockID[:])
 	for _, m := range ms {
-		sb.WriteString(m.Name)
-		sb.WriteString(m.Type.String())
-		sb.WriteString(m.Value)
-		sb.WriteByte('|')
+		sb.WriteByte(byte(m.Type))
+		writeLengthPrefixed(&sb, m.Name)
+		writeLengthPrefixed(&sb, m.Value)
 	}
-	key := sb.String()
-	return key
+	return sb.String()
+}
+
+// cacheKeySize returns the exact length of the key cacheKey builds.
+func cacheKeySize(seed string, ms []*labels.Matcher) int {
+	size := lengthPrefixedSize(seed) + len(ulid.ULID{})
+	for _, m := range ms {
+		size += 1 + lengthPrefixedSize(m.Name) + lengthPrefixedSize(m.Value)
+	}
+	return size
+}
+
+func writeLengthPrefixed(sb *strings.Builder, s string) {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], uint64(len(s)))
+	sb.Write(buf[:n])
+	sb.WriteString(s)
+}
+
+func lengthPrefixedSize(s string) int {
+	n := 1
+	for x := uint64(len(s)); x >= 0x80; x >>= 7 {
+		n++
+	}
+	return n + len(s)
 }
 
 func isHeadBlock(blockID ulid.ULID) bool {
@@ -639,21 +658,28 @@ func (c *lruCache[V]) isExpiredLocked(e *cacheEntryPromise[V], now time.Time) bo
 }
 
 // evictLocked drops least recently used entries while over budget, then expired ones.
-// Entries whose fetch is still running are never expired.
+// Entries whose fetch is still running hold no counted bytes and are skipped, so
+// eviction never breaks fetch sharing and they do not hide entries behind them.
 func (c *lruCache[V]) evictLocked() {
 	now := c.timeNow()
-	for c.front != nil {
+	for e := c.front; e != nil; {
+		next := e.next
+		if e.call.Load() != nil {
+			e = next
+			continue
+		}
 		reason := ""
 		switch {
 		case c.cachedBytes > c.cfg.MaxBytes:
 			reason = "full"
-		case c.front.call.Load() == nil && c.isExpiredLocked(c.front, now):
+		case c.isExpiredLocked(e, now):
 			reason = "expired"
 		default:
 			return
 		}
 		c.metrics.CacheEvicts.WithLabelValues(c.name, reason).Inc()
-		c.removeLocked(c.front)
+		c.removeLocked(e)
+		e = next
 	}
 }
 

@@ -21,7 +21,7 @@ And via yaml:
 limits:
   enable_native_histograms: <bool>
 ```
-By default, it is disabled, so make sure to enable it if you need native histograms for your system monitoring.
+It is enabled by default since v1.23.0 and disabled by default in earlier versions. Set it to `false` to discard native histogram samples.
 
 When a `write request` contains both `samples` and `native histogram`, the ingestion behavior is as follows:
 - When it is enabled, the Cortex ingests samples and native histograms. If ingestion is successful, the Cortex returns a 200 status code.

@@ -27,43 +27,44 @@ type RemoteReadLimits interface {
 	HAReplicaLabel(userID string) string
 }
 
-// haReplicaLabels returns the HA replica label names configured for the tenants of the request.
+// haReplicaLabel returns the HA replica label that can be ignored for the tenants of the request.
 // The replica label is removed by the distributor when HA deduplication is enabled, so it is
-// never present on the stored series.
-func haReplicaLabels(ctx context.Context, limits RemoteReadLimits) map[string]struct{} {
+// never present on the stored series. For a federated request it is only returned when every
+// tenant has HA deduplication enabled with the same label, since other tenants store it.
+func haReplicaLabel(ctx context.Context, limits RemoteReadLimits) string {
 	if limits == nil {
-		return nil
+		return ""
 	}
 	tenantIDs, err := users.TenantIDs(ctx)
 	if err != nil {
-		return nil
+		return ""
 	}
-	var names map[string]struct{}
-	for _, id := range tenantIDs {
+	name := ""
+	for i, id := range tenantIDs {
 		if !limits.AcceptHASamples(id) {
-			continue
+			return ""
 		}
-		if name := limits.HAReplicaLabel(id); name != "" {
-			if names == nil {
-				names = map[string]struct{}{}
-			}
-			names[name] = struct{}{}
+		label := limits.HAReplicaLabel(id)
+		if label == "" || (i > 0 && label != name) {
+			return ""
 		}
+		name = label
 	}
-	return names
+	return name
 }
 
-// removeHAReplicaMatchers drops the matchers on the given HA replica label names. Prometheus adds
-// its external labels, including the replica label, to remote read matchers. Since that label
-// is not stored when HA deduplication is enabled, keeping it would return no data.
+// removeHAReplicaMatchers drops the equality matchers on the given HA replica label. Prometheus
+// adds its external labels, including the replica label, to remote read matchers as equality
+// matchers. Since that label is not stored when HA deduplication is enabled, keeping it would
+// return no data. Other matcher types are kept as they were sent.
 // If dropping them would leave no matcher at all, the original matchers are returned.
-func removeHAReplicaMatchers(matchers []*labels.Matcher, names map[string]struct{}) []*labels.Matcher {
-	if len(names) == 0 {
+func removeHAReplicaMatchers(matchers []*labels.Matcher, name string) []*labels.Matcher {
+	if name == "" {
 		return matchers
 	}
 	out := make([]*labels.Matcher, 0, len(matchers))
 	for _, m := range matchers {
-		if _, ok := names[m.Name]; !ok {
+		if m.Name != name || m.Type != labels.MatchEqual {
 			out = append(out, m)
 		}
 	}
@@ -86,7 +87,7 @@ func RemoteReadHandler(q storage.Queryable, limits RemoteReadLimits, logger log.
 			return
 		}
 
-		replicaLabels := haReplicaLabels(ctx, limits)
+		replicaLabel := haReplicaLabel(ctx, limits)
 
 		// Fetch samples for all queries in parallel.
 		resp := client.ReadResponse{
@@ -101,7 +102,7 @@ func RemoteReadHandler(q storage.Queryable, limits RemoteReadLimits, logger log.
 					return
 				}
 
-				matchers = removeHAReplicaMatchers(matchers, replicaLabels)
+				matchers = removeHAReplicaMatchers(matchers, replicaLabel)
 
 				querier, err := q.Querier(int64(from), int64(to))
 				if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/ingester/client"
 	"github.com/cortexproject/cortex/pkg/querier/series"
+	"github.com/cortexproject/cortex/pkg/util/users"
 )
 
 func TestRemoteReadHandler(t *testing.T) {
@@ -169,6 +170,27 @@ func TestRemoteReadHandler_HAReplicaLabel(t *testing.T) {
 			matchers: queryMatchers,
 			expected: []string{`__name__="up"`, `cluster="prom-team1"`, `__replica__="replica1"`},
 		},
+		"federated request with every tenant on HA removes the replica matcher": {
+			limits:   mockRemoteReadLimits{haEnabled: map[string]bool{"user-1": true, "user-2": true}, label: "__replica__"},
+			userID:   "user-1|user-2",
+			matchers: queryMatchers,
+			expected: []string{`__name__="up"`, `cluster="prom-team1"`},
+		},
+		"federated request with a tenant without HA keeps the replica matcher": {
+			limits:   mockRemoteReadLimits{haEnabled: map[string]bool{"user-1": true}, label: "__replica__"},
+			userID:   "user-1|user-2",
+			matchers: queryMatchers,
+			expected: []string{`__name__="up"`, `cluster="prom-team1"`, `__replica__="replica1"`},
+		},
+		"a non-equality matcher on the replica label is kept": {
+			limits: mockRemoteReadLimits{haEnabled: map[string]bool{"user-1": true}, label: "__replica__"},
+			userID: "user-1",
+			matchers: []*client.LabelMatcher{
+				{Type: client.EQUAL, Name: labels.MetricName, Value: "up"},
+				{Type: client.NOT_EQUAL, Name: "__replica__", Value: ""},
+			},
+			expected: []string{`__name__="up"`, `__replica__!=""`},
+		},
 		"the replica matcher is kept when it is the only one": {
 			limits:   mockRemoteReadLimits{haEnabled: map[string]bool{"user-1": true}, label: "__replica__"},
 			userID:   "user-1",
@@ -193,7 +215,7 @@ func TestRemoteReadHandler_HAReplicaLabel(t *testing.T) {
 			require.NoError(t, err)
 			request, err := http.NewRequest("POST", "/query", bytes.NewReader(snappy.Encode(nil, requestBody)))
 			require.NoError(t, err)
-			request = request.WithContext(user.InjectOrgID(request.Context(), tc.userID))
+			request = request.WithContext(users.InjectResolver(user.InjectOrgID(request.Context(), tc.userID), users.NewMultiResolver()))
 
 			recorder := httptest.NewRecorder()
 			handler.ServeHTTP(recorder, request)

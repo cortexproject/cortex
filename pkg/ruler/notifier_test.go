@@ -1,16 +1,20 @@
 package ruler
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
 	config_util "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/config"
 	"github.com/prometheus/prometheus/discovery"
 	"github.com/prometheus/prometheus/discovery/dns"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/notifier"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cortexproject/cortex/pkg/util"
@@ -263,4 +267,23 @@ func TestBuildNotifierConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRulerNotifier_StopDoesNotLogError(t *testing.T) {
+	var buf bytes.Buffer
+	logger := log.NewLogfmtLogger(log.NewSyncWriter(&buf))
+
+	sdMetrics, err := discovery.CreateAndRegisterSDMetrics(prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+
+	reg := prometheus.NewPedanticRegistry()
+	n := newRulerNotifier(&notifier.Options{Registerer: reg}, model.UTF8Validation, logger, reg, sdMetrics)
+	n.run()
+	// stop() waits for the goroutines started by run() to return, so all
+	// their log lines are written by the time it returns.
+	n.stop()
+
+	logs := buf.String()
+	require.Contains(t, logs, "Notification manager stopped")
+	require.NotContains(t, logs, "level=error")
 }

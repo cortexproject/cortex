@@ -326,7 +326,7 @@ type Ingester struct {
 
 	logger log.Logger
 
-	lifecycler           *ring.Lifecycler
+	lifecycler           ring.LifecyclerInterface
 	limits               *validation.Overrides
 	limiter              *Limiter
 	ownershipRefresher   *ownershipRefresher
@@ -928,10 +928,11 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 	}
 
 	ownershipDelegate := &ringOwnershipDelegate{enabled: cfg.UseRingOwnershipForLimits}
-	i.lifecycler, err = ring.NewLifecyclerWithDelegate(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, prometheus.WrapRegistererWithPrefix("cortex_", registerer), ownershipDelegate)
+	lifecycler, err := ring.NewLifecyclerWithDelegate(cfg.LifecyclerConfig, i, "ingester", RingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, prometheus.WrapRegistererWithPrefix("cortex_", registerer), ownershipDelegate)
 	if err != nil {
 		return nil, err
 	}
+	i.lifecycler = lifecycler
 	i.subservicesWatcher = services.NewFailureWatcher()
 	i.subservicesWatcher.WatchService(i.lifecycler)
 
@@ -948,19 +949,19 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 
 	if cfg.UseRingOwnershipForLimits {
 		newRing := func() (*ring.Ring, error) {
-			return newOwnershipRing(cfg.LifecyclerConfig.RingConfig, i.lifecycler.KVStore, logger)
+			return newOwnershipRing(cfg.LifecyclerConfig.RingConfig, lifecycler.KVStore, logger)
 		}
 		if _, err := newRing(); err != nil {
 			return nil, errors.Wrap(err, "failed to create the ring for ownership-based limits")
 		}
-		i.ownershipRefresher = newOwnershipRefresher(ownershipDelegate.latest, newRing, i.lifecycler.ID, i.limiter.shuffleShardingEnabled, limits, registerer)
+		i.ownershipRefresher = newOwnershipRefresher(ownershipDelegate.latest, newRing, lifecycler.ID, i.limiter.shuffleShardingEnabled, limits, registerer)
 		i.limiter.ownership = i.ownershipRefresher.ownership
 		if i.ownedSeriesTrackingEnabled() {
 			i.ownershipRefresher.setOwnedRanges = i.setOwnedRanges
 		}
 	}
 
-	i.TSDBState.shipperIngesterID = i.lifecycler.ID
+	i.TSDBState.shipperIngesterID = i.lifecycler.GetInstanceID()
 
 	// Apply positive jitter only to ensure that the minimum timeout is adhered to.
 	i.TSDBState.compactionIdleTimeout = util.DurationWithPositiveJitter(i.cfg.BlocksStorageConfig.TSDB.HeadCompactionIdleTimeout, compactionIdleTimeoutJitter)
@@ -3552,12 +3553,12 @@ func (i *Ingester) compactionLoop(ctx context.Context) error {
 		if i.cfg.LifecyclerConfig.RingConfig.ZoneAwarenessEnabled {
 			zones := i.lifecycler.Zones()
 			if len(zones) != 0 {
-				return slices.Index(zones, i.lifecycler.Zone), len(zones)
+				return slices.Index(zones, i.lifecycler.GetInstanceZone()), len(zones)
 			}
 		}
 
 		// Lets create the slot based on the hash id
-		i := int(client.HashAdd32(client.HashNew32(), i.lifecycler.ID) % 10)
+		i := int(client.HashAdd32(client.HashNew32(), i.lifecycler.GetInstanceID()) % 10)
 		return i, 10
 	}
 	ticker := util.NewSlottedTicker(infoFunc, i.cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval, 1)

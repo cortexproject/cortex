@@ -7,7 +7,7 @@ slug: partition-ring-multi-az-replication
 
 - Author: [Daniel Blando](https://github.com/danielblando)
 - Date: July 2025
-- Status: Proposed
+- Status: Proposed, partially implemented
 
 ## Background
 
@@ -207,3 +207,17 @@ During migration, the read path (queriers and rulers) must have visibility into 
 - **Metadata operations** (like label queries) must aggregate results from both rings
 
 All existing Cortex functionality must continue to work seamlessly during the migration period, requiring components to transparently handle the dual-ring architecture.
+
+## Implementation Notes
+
+Where the implementation differs from the proposal above:
+
+- `PartitionDesc` gains `state_timestamp`, the time of the last state change. Merge tiebreak, and what ages out tombstones.
+- Extra `PARTITION_DELETED` state: a tombstone, so a stale write or gossip peer can't bring a removed partition back. Mirrors `LEFT` for instances.
+- `PARTITION_NON_READY` is the zero value, so a default or partly decoded partition is never writable.
+- Partition assignment: an ingester takes the lowest free partition in its zone by default. Assignment by StatefulSet ordinal is opt-in, with `-ingester.partition-ring.partition-from-instance-id`.
+- A partition's state follows its members: `READONLY` while any live member is `READONLY`, else `ACTIVE` once every zone has an `ACTIVE` member, else `NON_READY`.
+- Writes go to the first `ACTIVE` partition clockwise from the key's token. Reads go to the partition that owns the token, in any state.
+- An ingester never deletes its partition on shutdown. The last one out leaves it `NON_READY` with its tokens, for the next ingester in that zone. `-ingester.unregister-on-shutdown=true` is refused. Partitions are deleted from the ring page (`forget`, `delete_partition`).
+- Memberlist KV store not supported yet. Consul, etcd and DynamoDB are.
+- No multi-ring migration yet. What switching a running cluster costs is in `docs/configuration/v1-guarantees.md`.

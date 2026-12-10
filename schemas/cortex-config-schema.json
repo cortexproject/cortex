@@ -3862,7 +3862,7 @@
         },
         "consistency_delay": {
           "default": "0s",
-          "description": "Minimum age of fresh (non-compacted) blocks before they are being processed. Malformed blocks older than the maximum of consistency-delay and 48h0m0s will be removed.",
+          "description": "Minimum age of fresh (non-compacted) blocks before they are being processed.",
           "type": "string",
           "x-cli-flag": "compactor.consistency-delay",
           "x-format": "duration"
@@ -3895,6 +3895,13 @@
           "description": "Number of Go routines to use when syncing block meta files from the long term storage.",
           "type": "number",
           "x-cli-flag": "compactor.meta-sync-concurrency"
+        },
+        "partial_block_cleanup_delay": {
+          "default": "48h0m0s",
+          "description": "The blocks cleaner deletes a partial block (a block without meta.json and without a deletion mark) once none of its files have been modified for longer than this delay. Partial blocks are never deleted this way on object storages not reporting the modification time when listing objects (Swift, OCI and OSS). 0 disables it.",
+          "type": "string",
+          "x-cli-flag": "compactor.partial-block-cleanup-delay",
+          "x-format": "duration"
         },
         "sharding_enabled": {
           "default": false,

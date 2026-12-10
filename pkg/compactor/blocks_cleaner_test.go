@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1591,4 +1593,254 @@ func TestCleanUserPartialBlocks_VisitMarkerOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanUserPartialBlocks_MissingMeta(t *testing.T) {
+	t.Parallel()
+
+	const (
+		userID       = "user-1"
+		cleanupDelay = 48 * time.Hour
+	)
+	ctx := context.Background()
+	logger := log.NewNopLogger()
+	oldTime := time.Now().Add(-72 * time.Hour)
+	recentTime := time.Now().Add(-time.Hour)
+
+	for _, tc := range []struct {
+		name string
+		// partialErr is the reason the bucket index updater reported the block as partial.
+		partialErr error
+		// blockCreated is the block creation time encoded in its ULID.
+		blockCreated time.Time
+		// files maps each block file to its modification time.
+		files         map[string]time.Time
+		cleanupDelay  time.Duration
+		noUpdatedAt   bool
+		expectDeleted bool
+	}{
+		{
+			name:          "files older than the cleanup delay: should be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: true,
+		},
+		{
+			name:          "files older than the cleanup delay with a visit marker: should be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, BlockVisitMarkerFile: oldTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: true,
+		},
+		{
+			name:          "files older than the cleanup delay, block created within it: should be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  recentTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: true,
+		},
+		{
+			name:          "data files older than the cleanup delay, visit marker newer: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime, BlockVisitMarkerFile: recentTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: false,
+		},
+		{
+			name:          "files newer than the cleanup delay: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": recentTime, "index": recentTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: false,
+		},
+		{
+			name:          "one file newer than the cleanup delay (upload in progress): should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": recentTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: false,
+		},
+		{
+			name:          "bucket not reporting modification time, files and block older than the cleanup delay: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime},
+			cleanupDelay:  cleanupDelay,
+			noUpdatedAt:   true,
+			expectDeleted: false,
+		},
+		{
+			name:          "old meta.json found although the bucket index reported it missing: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime, block.MetaFilename: oldTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: false,
+		},
+		{
+			name:          "cleanup disabled: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaNotFound,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime},
+			cleanupDelay:  0,
+			expectDeleted: false,
+		},
+		{
+			name:          "corrupted meta.json: should not be deleted",
+			partialErr:    bucketindex.ErrBlockMetaCorrupted,
+			blockCreated:  oldTime,
+			files:         map[string]time.Time{"chunks/000001": oldTime, "index": oldTime, block.MetaFilename: oldTime},
+			cleanupDelay:  cleanupDelay,
+			expectDeleted: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fsBkt, storageDir := cortex_testutil.PrepareFilesystemBucket(t)
+			bkt := fsBkt
+			if tc.noUpdatedAt {
+				bkt = &noUpdatedAtBucket{InstrumentedBucket: fsBkt}
+			}
+			bkt = bucketindex.BucketWithGlobalMarkers(bkt)
+
+			blockID := ulid.MustNew(ulid.Timestamp(tc.blockCreated), rand.Reader)
+			for file, modTime := range tc.files {
+				objPath := path.Join(userID, blockID.String(), file)
+				require.NoError(t, bkt.Upload(ctx, objPath, strings.NewReader("data")))
+				require.NoError(t, os.Chtimes(filepath.Join(storageDir, objPath), modTime, modTime))
+			}
+
+			partials := map[ulid.ULID]error{blockID: tc.partialErr}
+			idx := &bucketindex.Index{}
+
+			cfg := BlocksCleanerConfig{
+				DeletionDelay:            12 * time.Hour,
+				PartialBlockCleanupDelay: tc.cleanupDelay,
+				CleanupInterval:          time.Minute,
+			}
+			reg := prometheus.NewRegistry()
+			blocksMarkedForDeletion := promauto.With(reg).NewCounterVec(prometheus.CounterOpts{
+				Name: blocksMarkedForDeletionName,
+				Help: blocksMarkedForDeletionHelp,
+			}, append(commonLabels, reasonLabelName))
+			dummyGaugeVec := prometheus.NewGaugeVec(prometheus.GaugeOpts{}, []string{"test"})
+
+			cleaner := NewBlocksCleaner(cfg, bkt, nil, 60*time.Second, newMockConfigProvider(), logger, "test-cleaner", reg, time.Minute, 30*time.Second, blocksMarkedForDeletion, dummyGaugeVec)
+
+			userBucket := bucket.NewUserBucketClient(userID, bkt, cleaner.cfgProvider)
+			userLogger := util_log.WithUserID(userID, logger)
+
+			cleaner.cleanUserPartialBlocks(ctx, userID, partials, idx, userBucket, userLogger)
+
+			for file := range tc.files {
+				exists, err := bkt.Exists(ctx, path.Join(userID, blockID.String(), file))
+				require.NoError(t, err)
+				assert.Equal(t, !tc.expectDeleted, exists, file)
+			}
+			_, stillPartial := partials[blockID]
+			assert.Equal(t, !tc.expectDeleted, stillPartial)
+
+			expectedCleaned := 0.0
+			if tc.expectDeleted {
+				expectedCleaned = 1
+			}
+			assert.Equal(t, expectedCleaned, prom_testutil.ToFloat64(cleaner.blocksCleanedTotal))
+		})
+	}
+}
+
+func TestInspectPartialBlock(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	blockTime := time.Now().Add(-100 * time.Hour).Truncate(time.Millisecond)
+	modTime := time.Now().Add(-50 * time.Hour).Truncate(time.Second)
+
+	for _, tc := range []struct {
+		name               string
+		files              []string
+		noUpdatedAt        bool
+		expectEmpty        bool
+		expectDataFiles    bool
+		expectMeta         bool
+		expectLastModified time.Time
+	}{
+		{
+			name:        "empty block directory",
+			expectEmpty: true,
+		},
+		{
+			name:               "visit marker only",
+			files:              []string{BlockVisitMarkerFile},
+			expectLastModified: modTime,
+		},
+		{
+			name:               "data files and visit marker",
+			files:              []string{"chunks/000001", "index", BlockVisitMarkerFile},
+			expectDataFiles:    true,
+			expectLastModified: modTime,
+		},
+		{
+			name:               "meta.json found",
+			files:              []string{"chunks/000001", "index", block.MetaFilename},
+			expectDataFiles:    true,
+			expectMeta:         true,
+			expectLastModified: modTime,
+		},
+		{
+			name:            "bucket not reporting modification time: unknown modification time",
+			files:           []string{"chunks/000001", "index"},
+			noUpdatedAt:     true,
+			expectDataFiles: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fsBkt, storageDir := cortex_testutil.PrepareFilesystemBucket(t)
+			bkt := fsBkt
+			if tc.noUpdatedAt {
+				bkt = &noUpdatedAtBucket{InstrumentedBucket: fsBkt}
+			}
+
+			blockID := ulid.MustNew(ulid.Timestamp(blockTime), rand.Reader)
+			for _, file := range tc.files {
+				objPath := path.Join(blockID.String(), file)
+				require.NoError(t, bkt.Upload(ctx, objPath, strings.NewReader("data")))
+				require.NoError(t, os.Chtimes(filepath.Join(storageDir, objPath), modTime, modTime))
+			}
+
+			isEmpty, hasDataFiles, hasMeta, lastModified, err := inspectPartialBlock(ctx, bkt, blockID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectEmpty, isEmpty)
+			assert.Equal(t, tc.expectDataFiles, hasDataFiles)
+			assert.Equal(t, tc.expectMeta, hasMeta)
+			assert.True(t, tc.expectLastModified.Equal(lastModified), "expected %v, got %v", tc.expectLastModified, lastModified)
+		})
+	}
+}
+
+// noUpdatedAtBucket simulates a bucket which does not report the objects modification time
+// while listing them, like Swift.
+type noUpdatedAtBucket struct {
+	objstore.InstrumentedBucket
+}
+
+func (b *noUpdatedAtBucket) SupportedIterOptions() []objstore.IterOptionType {
+	return []objstore.IterOptionType{objstore.Recursive}
+}
+
+func (b *noUpdatedAtBucket) IterWithAttributes(ctx context.Context, dir string, f func(attrs objstore.IterObjectAttributes) error, options ...objstore.IterOption) error {
+	if err := objstore.ValidateIterOptions(b.SupportedIterOptions(), options...); err != nil {
+		return err
+	}
+	return b.InstrumentedBucket.IterWithAttributes(ctx, dir, f, options...)
 }

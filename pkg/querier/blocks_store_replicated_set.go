@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
@@ -40,6 +41,7 @@ type blocksStoreReplicationSet struct {
 
 	zoneAwarenessEnabled      bool
 	zoneStableShuffleSharding bool
+	rfTiers                   storegateway.ReplicationFactorTiers
 
 	// Subservices manager.
 	subservices        *services.Manager
@@ -56,6 +58,7 @@ func newBlocksStoreReplicationSet(
 	reg prometheus.Registerer,
 	zoneAwarenessEnabled bool,
 	zoneStableShuffleSharding bool,
+	rfTiers storegateway.ReplicationFactorTiers,
 ) (*blocksStoreReplicationSet, error) {
 	s := &blocksStoreReplicationSet{
 		storesRing:         storesRing,
@@ -67,6 +70,7 @@ func newBlocksStoreReplicationSet(
 
 		zoneAwarenessEnabled:      zoneAwarenessEnabled,
 		zoneStableShuffleSharding: zoneStableShuffleSharding,
+		rfTiers:                   rfTiers,
 	}
 
 	var err error
@@ -105,7 +109,7 @@ func (s *blocksStoreReplicationSet) stopping(_ error) error {
 	return services.StopManagerAndAwaitStopped(context.Background(), s.subservices)
 }
 
-func (s *blocksStoreReplicationSet) GetClientsFor(userID string, blockIDs []ulid.ULID, exclude map[ulid.ULID][]string, attemptedBlocksZones map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error) {
+func (s *blocksStoreReplicationSet) GetClientsFor(userID string, blockIDs []ulid.ULID, blockMaxTimes map[ulid.ULID]int64, exclude map[ulid.ULID][]string, attemptedBlocksZones map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error) {
 	shards := map[string][]ulid.ULID{}
 
 	// If shuffle sharding is enabled, we should build a subring for the user,
@@ -118,12 +122,19 @@ func (s *blocksStoreReplicationSet) GetClientsFor(userID string, blockIDs []ulid
 	}
 
 	// Find the replication set of each block we need to query.
+	now := time.Now()
 	for _, blockID := range blockIDs {
 		// Do not reuse the same buffer across multiple Get() calls because we do retain the
 		// returned replication set.
 		bufDescs, bufHosts, bufZones := ring.MakeBuffersForGet()
 
-		set, err := userRing.Get(cortex_tsdb.HashBlockID(blockID), storegateway.BlocksRead, bufDescs, bufHosts, bufZones)
+		// Blocks with an unknown MaxTime use the default replication factor.
+		replicationFactor := 0
+		if maxTime, ok := blockMaxTimes[blockID]; ok {
+			replicationFactor = s.rfTiers.ReplicationFactorFor(maxTime, now)
+		}
+
+		set, err := userRing.GetWithReplicationFactor(cortex_tsdb.HashBlockID(blockID), storegateway.BlocksRead, replicationFactor, bufDescs, bufHosts, bufZones)
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to get store-gateway replication set owning the block %s", blockID.String())
 		}

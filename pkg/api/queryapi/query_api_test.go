@@ -2,6 +2,7 @@ package queryapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/querier"
 	"github.com/cortexproject/cortex/pkg/querier/series"
 	"github.com/cortexproject/cortex/pkg/querier/stats"
+	"github.com/cortexproject/cortex/pkg/util"
 )
 
 type mockSampleAndChunkQueryable struct {
@@ -277,6 +279,10 @@ func Test_InvalidParamReturnsBadRequest(t *testing.T) {
 		"/api/v1/query_range?query=test&start=invalid&end=1&step=1",
 		"/api/v1/query_range?query=test&start=0&end=invalid&step=1",
 		"/api/v1/query_range?query=test&start=0&end=1&step=invalid",
+		"/api/v1/query?query=test&time=1&limit=invalid",
+		"/api/v1/query?query=test&time=1&limit=-1",
+		"/api/v1/query_range?query=test&start=0&end=1&step=1&limit=invalid",
+		"/api/v1/query_range?query=test&start=0&end=1&step=1&limit=-1",
 	} {
 		t.Run(path, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -536,4 +542,158 @@ func createTestLogicalPlan(t *testing.T, start, end int64, stepDuration int64) [
 	require.NoError(t, err)
 
 	return byteval
+}
+
+func Test_CustomAPI_Limit(t *testing.T) {
+	engine := engine2.New(
+		promql.EngineOpts{
+			MaxSamples: 100,
+			Timeout:    time.Second * 2,
+		},
+		engine2.ThanosEngineConfig{Enabled: false},
+		prometheus.NewRegistry())
+
+	mockQueryable := &mockSampleAndChunkQueryable{
+		queryableFn: func(_, _ int64) (storage.Querier, error) {
+			return mockQuerier{
+				matrix: model.Matrix{
+					{
+						Metric: model.Metric{"__name__": "test", "foo": "bar"},
+						Values: []model.SamplePair{
+							{Timestamp: 1536673665000, Value: 0},
+							{Timestamp: 1536673670000, Value: 1},
+						},
+					},
+					{
+						Metric: model.Metric{"__name__": "test", "foo": "baz"},
+						Values: []model.SamplePair{
+							{Timestamp: 1536673665000, Value: 2},
+							{Timestamp: 1536673670000, Value: 3},
+						},
+					},
+				},
+			}, nil
+		},
+	}
+
+	const (
+		rangeQueryPath   = "/api/v1/query_range?end=1536673680&query=test&start=1536673665&step=5"
+		instantQueryPath = "/api/v1/query?query=test&time=1536673670"
+	)
+
+	tests := []struct {
+		name               string
+		path               string
+		expectedSeries     int
+		expectedTruncation bool
+	}{
+		{
+			name:           "[Range Query] no limit",
+			path:           rangeQueryPath,
+			expectedSeries: 2,
+		},
+		{
+			name:           "[Range Query] limit 0 means no limit",
+			path:           rangeQueryPath + "&limit=0",
+			expectedSeries: 2,
+		},
+		{
+			name:               "[Range Query] limit lower than the number of series",
+			path:               rangeQueryPath + "&limit=1",
+			expectedSeries:     1,
+			expectedTruncation: true,
+		},
+		{
+			name:           "[Range Query] limit equal to the number of series",
+			path:           rangeQueryPath + "&limit=2",
+			expectedSeries: 2,
+		},
+		{
+			name:           "[Instant Query] no limit",
+			path:           instantQueryPath,
+			expectedSeries: 2,
+		},
+		{
+			name:               "[Instant Query] limit lower than the number of series",
+			path:               instantQueryPath + "&limit=1",
+			expectedSeries:     1,
+			expectedTruncation: true,
+		},
+		{
+			name:           "[Instant Query] limit greater than the number of series",
+			path:           instantQueryPath + "&limit=3",
+			expectedSeries: 2,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := NewQueryAPI(engine, mockQueryable, querier.StatsRenderer, log.NewNopLogger(), []v1.Codec{v1.JSONCodec{}}, regexp.MustCompile(".*"), stats.PhaseTrackerConfig{})
+
+			router := mux.NewRouter()
+			router.Path("/api/v1/query").Methods("POST").Handler(c.Wrap(c.InstantQueryHandler))
+			router.Path("/api/v1/query_range").Methods("POST").Handler(c.Wrap(c.RangeQueryHandler))
+
+			req := httptest.NewRequest(http.MethodPost, test.path, nil)
+			ctx := context.Background()
+			_, ctx = stats.ContextWithEmptyStats(ctx)
+			req = req.WithContext(user.InjectOrgID(ctx, "user1"))
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+
+			var resp struct {
+				Status string `json:"status"`
+				Data   struct {
+					Result []json.RawMessage `json:"result"`
+				} `json:"data"`
+				Warnings []string `json:"warnings"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, statusSuccess, resp.Status)
+			require.Len(t, resp.Data.Result, test.expectedSeries)
+			if test.expectedTruncation {
+				require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+			} else {
+				require.Empty(t, resp.Warnings)
+			}
+		})
+	}
+}
+
+func Test_TruncateResults(t *testing.T) {
+	vector := promql.Vector{{T: 1}, {T: 2}, {T: 3}}
+	matrix := promql.Matrix{{}, {}, {}}
+
+	tests := []struct {
+		name              string
+		value             parser.Value
+		limit             int
+		expectedLen       int
+		expectedTruncated bool
+	}{
+		{name: "vector without limit", value: vector, limit: 0, expectedLen: 3},
+		{name: "vector truncated", value: vector, limit: 2, expectedLen: 2, expectedTruncated: true},
+		{name: "vector limit equal to length", value: vector, limit: 3, expectedLen: 3},
+		{name: "matrix without limit", value: matrix, limit: 0, expectedLen: 3},
+		{name: "matrix truncated", value: matrix, limit: 1, expectedLen: 1, expectedTruncated: true},
+		{name: "matrix limit greater than length", value: matrix, limit: 5, expectedLen: 3},
+		{name: "scalar is never truncated", value: promql.Scalar{T: 1, V: 1}, limit: 1, expectedLen: -1},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			res := &promql.Result{Value: test.value}
+			require.Equal(t, test.expectedTruncated, truncateResults(res, test.limit))
+			switch v := res.Value.(type) {
+			case promql.Vector:
+				require.Len(t, v, test.expectedLen)
+			case promql.Matrix:
+				require.Len(t, v, test.expectedLen)
+			default:
+				require.Equal(t, test.value, res.Value)
+			}
+		})
+	}
 }

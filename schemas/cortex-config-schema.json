@@ -5478,6 +5478,12 @@
           "x-cli-flag": "ingester.metadata-retain-period",
           "x-format": "duration"
         },
+        "metadata_strict_time_range": {
+          "default": false,
+          "description": "Experimental: Strictly honor the requested start and end timestamps for metadata queries (labels, label values, series) even when -limits.query-ingesters-within is 0.",
+          "type": "boolean",
+          "x-cli-flag": "ingester.metadata-strict-time-range"
+        },
         "owned_series_limit_enabled": {
           "default": false,
           "description": "Experimental: Check the per-user series limit against the head series whose tokens are in the ranges this ingester owns, instead of every head series, so series that moved to other ingesters stop counting before head compaction removes them. Only effective with -ingester.use-ring-ownership-for-limits and -distributor.shard-by-all-labels.",

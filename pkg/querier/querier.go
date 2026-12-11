@@ -508,6 +508,7 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 	// Validate query time range. Even if the time range has already been validated when we created
 	// the querier, we need to check it again here because the time range specified in hints may be
 	// different.
+	origStart := sp.Start
 	startMs, endMs, err := validateQueryTimeRange(ctx, userID, sp.Start, sp.End, q.limits, q.maxQueryIntoFuture)
 	if err == errEmptyTimeRange {
 		return storage.NoopSeriesSet()
@@ -521,9 +522,10 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 	sp.End = endMs
 	getSeries := sp.Func == "series"
 
-	// For series queries without specifying the start time, we prefer to
-	// only query ingesters and not to query maxQueryLength to avoid OOM kill.
-	if getSeries && startMs == 0 {
+	// For series queries without specifying the start time (negative MinTime clamped to 0),
+	// we prefer to only query ingesters and not to query maxQueryLength to avoid OOM kill.
+	// Explicit start=0 with a bounded end still queries stores normally.
+	if getSeries && origStart < 0 && startMs == 0 {
 		return metadataQuerier.Select(ctx, true, sp, matchers...)
 	}
 
@@ -556,17 +558,21 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 			sp.ProjectionInclude = false
 		}
 	}
+	return selectFromQueries(ctx, queriers, sortSeries, sp, matchers...)
 
+}
+
+func selectFromQueries(ctx context.Context, queriers []storage.Querier, sortSeries bool, sp *storage.SelectHints, matchers ...*labels.Matcher) storage.SeriesSet {
 	if len(queriers) == 1 {
 		return queriers[0].Select(ctx, sortSeries, sp, matchers...)
 	}
 
 	sets := make(chan storage.SeriesSet, len(queriers))
-	for _, querier := range queriers {
-		go func(querier storage.Querier) {
+	for _, qr := range queriers {
+		go func(qr storage.Querier) {
 			// We should always select sorted here as we will need to merge the series
-			sets <- querier.Select(ctx, true, sp, matchers...)
-		}(querier)
+			sets <- qr.Select(ctx, true, sp, matchers...)
+		}(qr)
 	}
 
 	var result []storage.SeriesSet
@@ -584,79 +590,33 @@ func (q querier) Select(ctx context.Context, sortSeries bool, sp *storage.Select
 
 // LabelValues implements storage.Querier.
 func (q querier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
-	// Check resource utilization before processing the query.
-	if err := q.checkResourceUtilization(); err != nil {
-		return nil, nil, err
-	}
-
-	ctx, stats, userID, mint, maxt, metadataQuerier, queriers, err := q.setupFromCtx(ctx)
-	if err == errEmptyTimeRange {
-		return nil, nil, nil
-	} else if err != nil {
-		return nil, nil, err
-	}
-	startT := time.Now()
-	defer func() {
-		stats.AddQueryStorageWallTime(time.Since(startT))
-	}()
-
-	// For label values queries without specifying the start time, we prefer to
-	// only query ingesters and not to query maxQueryLength to avoid OOM kill.
-	if mint == 0 {
-		return metadataQuerier.LabelValues(ctx, name, hints, matchers...)
-	}
-
-	startTime := model.Time(mint)
-	endTime := model.Time(maxt)
-
-	if maxQueryLength := q.limits.MaxQueryLength(userID); maxQueryLength > 0 && endTime.Sub(startTime) > maxQueryLength {
-		limitErr := validation.LimitError(fmt.Sprintf(validation.ErrQueryTooLong, endTime.Sub(startTime), maxQueryLength))
-		return nil, nil, limitErr
-	}
-
-	if len(queriers) == 1 {
-		return queriers[0].LabelValues(ctx, name, hints, matchers...)
-	}
-
-	var (
-		g, _     = errgroup.WithContext(ctx)
-		sets     = [][]string{}
-		warnings = annotations.Annotations(nil)
-
-		resMtx sync.Mutex
+	return q.queryMetadataLabels(ctx, hints,
+		func(ctx context.Context, metadataQuerier storage.Querier) ([]string, annotations.Annotations, error) {
+			return metadataQuerier.LabelValues(ctx, name, hints, matchers...)
+		},
+		func(ctx context.Context, qr storage.Querier) ([]string, annotations.Annotations, error) {
+			return qr.LabelValues(ctx, name, hints, matchers...)
+		},
 	)
-
-	for _, querier := range queriers {
-		// Need to reassign as the original variable will change and can't be relied on in a goroutine.
-		g.Go(func() error {
-			// NB: Values are sorted in Cortex already.
-			myValues, myWarnings, err := querier.LabelValues(ctx, name, hints, matchers...)
-			if err != nil {
-				return err
-			}
-
-			resMtx.Lock()
-			sets = append(sets, myValues)
-			warnings.Merge(myWarnings)
-			resMtx.Unlock()
-
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
-		return nil, nil, err
-	}
-
-	limit := 0
-	if hints != nil {
-		limit = hints.Limit
-	}
-
-	return strutil.MergeSlices(limit, sets...), warnings, nil
 }
 
 func (q querier) LabelNames(ctx context.Context, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	return q.queryMetadataLabels(ctx, hints,
+		func(ctx context.Context, metadataQuerier storage.Querier) ([]string, annotations.Annotations, error) {
+			return metadataQuerier.LabelNames(ctx, hints, matchers...)
+		},
+		func(ctx context.Context, qr storage.Querier) ([]string, annotations.Annotations, error) {
+			return qr.LabelNames(ctx, hints, matchers...)
+		},
+	)
+}
+
+func (q querier) queryMetadataLabels(
+	ctx context.Context,
+	hints *storage.LabelHints,
+	ingesterOnlyFn func(context.Context, storage.Querier) ([]string, annotations.Annotations, error),
+	querierFn func(context.Context, storage.Querier) ([]string, annotations.Annotations, error),
+) ([]string, annotations.Annotations, error) {
 	// Check resource utilization before processing the query.
 	if err := q.checkResourceUtilization(); err != nil {
 		return nil, nil, err
@@ -673,10 +633,11 @@ func (q querier) LabelNames(ctx context.Context, hints *storage.LabelHints, matc
 		stats.AddQueryStorageWallTime(time.Since(startT))
 	}()
 
-	// For label names queries without specifying the start time, we prefer to
-	// only query ingesters and not to query maxQueryLength to avoid OOM kill.
-	if mint == 0 {
-		return metadataQuerier.LabelNames(ctx, hints, matchers...)
+	// When start is omitted (negative MinTime clamped to mint=0) and max_query_lookback
+	// did not advance mint, query only ingesters and skip maxQueryLength to avoid OOM.
+	// Explicit start=0 with a bounded end (q.mint >= 0) still queries stores normally.
+	if q.mint < 0 && mint == 0 {
+		return ingesterOnlyFn(ctx, metadataQuerier)
 	}
 
 	startTime := model.Time(mint)
@@ -688,7 +649,7 @@ func (q querier) LabelNames(ctx context.Context, hints *storage.LabelHints, matc
 	}
 
 	if len(queriers) == 1 {
-		return queriers[0].LabelNames(ctx, hints, matchers...)
+		return querierFn(ctx, queriers[0])
 	}
 
 	var (
@@ -699,17 +660,16 @@ func (q querier) LabelNames(ctx context.Context, hints *storage.LabelHints, matc
 		resMtx sync.Mutex
 	)
 
-	for _, querier := range queriers {
-		// Need to reassign as the original variable will change and can't be relied on in a goroutine.
+	for _, qr := range queriers {
 		g.Go(func() error {
-			// NB: Names are sorted in Cortex already.
-			myNames, myWarnings, err := querier.LabelNames(ctx, hints, matchers...)
+			// NB: Values/Names are sorted in Cortex already.
+			myItems, myWarnings, err := querierFn(ctx, qr)
 			if err != nil {
 				return err
 			}
 
 			resMtx.Lock()
-			sets = append(sets, myNames)
+			sets = append(sets, myItems)
 			warnings.Merge(myWarnings)
 			resMtx.Unlock()
 

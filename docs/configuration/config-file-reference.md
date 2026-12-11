@@ -4351,6 +4351,12 @@ instance_limits:
 # CLI flag: -ingester.enable-regex-matcher-limits
 [enable_regex_matcher_limits: <boolean> | default = false]
 
+# Experimental: Strictly honor the requested start and end timestamps for
+# metadata queries (labels, label values, series) even when
+# -limits.query-ingesters-within is 0.
+# CLI flag: -ingester.metadata-strict-time-range
+[metadata_strict_time_range: <boolean> | default = false]
+
 query_protection:
   rejection:
     threshold:

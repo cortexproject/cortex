@@ -191,6 +191,10 @@ type Config struct {
 	// for unoptimized regex matchers, and enforce per-tenant limits if configured.
 	EnableRegexMatcherLimits bool `yaml:"enable_regex_matcher_limits"`
 
+	// MetadataStrictTimeRange forces metadata queries (labels, label values, series)
+	// to strictly honor the requested start and end timestamps even when query_ingesters_within is 0.
+	MetadataStrictTimeRange bool `yaml:"metadata_strict_time_range"`
+
 	QueryProtection configs.QueryProtection `yaml:"query_protection"`
 }
 
@@ -232,6 +236,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.SkipMetadataLimits, "ingester.skip-metadata-limits", true, "If enabled, the metadata API returns all metadata regardless of the limits.")
 	f.BoolVar(&cfg.EnableMatcherOptimization, "ingester.enable-matcher-optimization", false, "Enable optimization of label matchers when query chunks. When enabled, matchers with low selectivity such as =~.+ are applied lazily during series scanning instead of being used for postings matching.")
 	f.BoolVar(&cfg.EnableRegexMatcherLimits, "ingester.enable-regex-matcher-limits", false, "Enable regex matcher limits and metrics collection for unoptimized regex queries. When enabled, the ingester will track pattern length, label cardinality, and total value length for unoptimized regex matchers.")
+	f.BoolVar(&cfg.MetadataStrictTimeRange, "ingester.metadata-strict-time-range", false, "Experimental: Strictly honor the requested start and end timestamps for metadata queries (labels, label values, series) even when -limits.query-ingesters-within is 0.")
 	cfg.DefaultLimits.RegisterFlagsWithPrefix(f, "ingester.")
 	cfg.QueryProtection.RegisterFlagsWithPrefix(f, "ingester.")
 }
@@ -243,6 +248,10 @@ func (cfg *Config) Validate(monitoredResources flagext.StringSliceCSV) error {
 
 	if cfg.LabelsStringInterningEnabled {
 		logutil.WarnExperimentalUse("String interning for metrics labels Enabled")
+	}
+
+	if cfg.MetadataStrictTimeRange {
+		logutil.WarnExperimentalUse("Strict metadata time range Enabled")
 	}
 
 	if cfg.UseRingOwnershipForLimits {
@@ -2193,7 +2202,7 @@ func (i *Ingester) labelsValuesCommon(ctx context.Context, req *client.LabelValu
 	}
 	defer db.releaseReadLock()
 
-	mint, maxt, err := metadataQueryRange(startTimestampMs, endTimestampMs, db, i.limits.QueryIngestersWithin(userID))
+	mint, maxt, err := metadataQueryRange(startTimestampMs, endTimestampMs, db, i.limits.QueryIngestersWithin(userID), i.cfg.MetadataStrictTimeRange)
 	if err != nil {
 		return nil, cleanup, err
 	}
@@ -2309,7 +2318,7 @@ func (i *Ingester) labelNamesCommon(ctx context.Context, req *client.LabelNamesR
 	}
 	defer db.releaseReadLock()
 
-	mint, maxt, err := metadataQueryRange(startTimestampMs, endTimestampMs, db, i.limits.QueryIngestersWithin(userID))
+	mint, maxt, err := metadataQueryRange(startTimestampMs, endTimestampMs, db, i.limits.QueryIngestersWithin(userID), i.cfg.MetadataStrictTimeRange)
 	if err != nil {
 		return nil, cleanup, err
 	}
@@ -2441,7 +2450,7 @@ func (i *Ingester) metricsForLabelMatchersCommon(ctx context.Context, req *clien
 		return cleanup, err
 	}
 
-	mint, maxt, err := metadataQueryRange(req.StartTimestampMs, req.EndTimestampMs, db, i.limits.QueryIngestersWithin(userID))
+	mint, maxt, err := metadataQueryRange(req.StartTimestampMs, req.EndTimestampMs, db, i.limits.QueryIngestersWithin(userID), i.cfg.MetadataStrictTimeRange)
 	if err != nil {
 		return cleanup, err
 	}
@@ -4079,10 +4088,10 @@ func (i *Ingester) stopIncomingRequests() {
 }
 
 // metadataQueryRange returns the best range to query for metadata queries based on the timerange in the ingester.
-func metadataQueryRange(queryStart, queryEnd int64, db *userTSDB, queryIngestersWithin time.Duration) (mint, maxt int64, err error) {
-	if queryIngestersWithin > 0 {
-		// If the feature for querying metadata from store-gateway is enabled,
-		// then we don't want to manipulate the mint and maxt.
+func metadataQueryRange(queryStart, queryEnd int64, db *userTSDB, queryIngestersWithin time.Duration, strictTimeRange bool) (mint, maxt int64, err error) {
+	if strictTimeRange || queryIngestersWithin > 0 {
+		// Honor the caller's requested time range directly when strict time range is enabled
+		// or when query_ingesters_within is configured.
 		return queryStart, queryEnd, nil
 	}
 

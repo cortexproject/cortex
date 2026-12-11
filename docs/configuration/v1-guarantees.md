@@ -155,6 +155,9 @@ Currently experimental features are:
 - Ingester: Ring ownership for limits
   - `-ingester.use-ring-ownership-for-limits` (boolean) CLI flag
   - `-ingester.owned-series-limit-enabled` (boolean) CLI flag
+- Ring: no-wait and instance-ID order for the `minimize-spread` tokens generator
+  - `-ingester.tokens-generator-no-wait` (boolean) CLI flag
+  - `-ingester.tokens-generator-order-by-instance-id` (boolean) CLI flag
 - Ingester: Head Queried Series Metrics
   - Enable on Ingester via `-ingester.head-queried-series-metrics-enabled=true`
   - Tracks unique series queried from head only (not blocks) using HLL

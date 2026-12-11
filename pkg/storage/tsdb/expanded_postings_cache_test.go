@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/require"
@@ -21,31 +23,86 @@ import (
 
 func TestCacheKey(t *testing.T) {
 	blockID := ulid.MustNew(1, nil)
-	seed := "seed123"
-	matchers := []*labels.Matcher{
-		{
-			Type:  labels.MatchEqual,
-			Name:  "name_1",
-			Value: "value_1",
+	matchers := func() []*labels.Matcher {
+		return []*labels.Matcher{
+			labels.MustNewMatcher(labels.MatchNotRegexp, "name_5", "value_4"),
+			labels.MustNewMatcher(labels.MatchEqual, "name_1", "value_1"),
+			labels.MustNewMatcher(labels.MatchRegexp, "name_3", "value_4"),
+			labels.MustNewMatcher(labels.MatchNotEqual, "name_2", "value_2"),
+		}
+	}
+
+	key := cacheKey("seed123", blockID, matchers()...)
+
+	// The key does not depend on the order of the matchers.
+	reversed := matchers()
+	slices.Reverse(reversed)
+	require.Equal(t, key, cacheKey("seed123", blockID, reversed...))
+
+	// The key is sized exactly, so the builder does not retain spare capacity.
+	require.Equal(t, len(key), cacheKeySize("seed123", matchers()))
+
+	// Any change to the seed, block or matchers changes the key.
+	require.NotEqual(t, key, cacheKey("seed124", blockID, matchers()...))
+	require.NotEqual(t, key, cacheKey("seed123", ulid.MustNew(2, nil), matchers()...))
+	require.NotEqual(t, key, cacheKey("seed123", blockID, matchers()[:3]...))
+}
+
+func TestCacheKey_DistinctMatchersProduceDistinctKeys(t *testing.T) {
+	blockID := ulid.MustNew(1, nil)
+	tests := map[string]struct {
+		a, b []*labels.Matcher
+	}{
+		"equal to a value starting with ~ vs regexp": {
+			a: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "~x")},
+			b: []*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "a", "x")},
 		},
-		{
-			Type:  labels.MatchNotEqual,
-			Name:  "name_2",
-			Value: "value_2",
-		},
-		{
-			Type:  labels.MatchRegexp,
-			Name:  "name_3",
-			Value: "value_4",
-		},
-		{
-			Type:  labels.MatchNotRegexp,
-			Name:  "name_5",
-			Value: "value_4",
+		"value containing the separator vs two matchers": {
+			a: []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "a", "x|b=y")},
+			b: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, "a", "x"),
+				labels.MustNewMatcher(labels.MatchEqual, "b", "y"),
+			},
 		},
 	}
-	r := cacheKey(seed, blockID, matchers...)
-	require.Equal(t, "seed123|00000000010000000000000000|name_1=value_1|name_2!=value_2|name_3=~value_4|name_5!~value_4|", r)
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.NotEqual(t, cacheKey("1", blockID, tc.a...), cacheKey("1", blockID, tc.b...))
+		})
+	}
+}
+
+func TestPostingsCache_DistinctMatchersDoNotShareCachedPostings(t *testing.T) {
+	cfg := TSDBPostingsCacheConfig{
+		Blocks: PostingsCacheConfig{
+			Enabled:  true,
+			Ttl:      time.Hour,
+			MaxBytes: 10 << 20,
+		},
+	}
+	// Each matcher set resolves to a different series ref.
+	cfg.PostingsForMatchers = func(_ context.Context, _ tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) {
+		if len(ms) == 1 && ms[0].Type == labels.MatchEqual {
+			return index.NewListPostings([]storage.SeriesRef{1}), nil
+		}
+		return index.NewListPostings([]storage.SeriesRef{2}), nil
+	}
+
+	m := NewPostingCacheMetrics(prometheus.NewPedanticRegistry())
+	cache := newBlocksPostingsForMatchersCache("user1", cfg, m, newSeedByHash(seedArraySize))
+	blockID := ulid.MustNew(1, nil)
+
+	expand := func(ms ...*labels.Matcher) []storage.SeriesRef {
+		p, err := cache.PostingsForMatchers(context.Background(), blockID, nil, ms...)
+		require.NoError(t, err)
+		refs, err := index.ExpandPostings(p)
+		require.NoError(t, err)
+		return refs
+	}
+
+	require.Equal(t, []storage.SeriesRef{1}, expand(labels.MustNewMatcher(labels.MatchEqual, "a", "~x")))
+	require.Equal(t, []storage.SeriesRef{2}, expand(labels.MustNewMatcher(labels.MatchRegexp, "a", "x")))
 }
 
 func Test_ShouldFetchPromiseOnlyOnce(t *testing.T) {

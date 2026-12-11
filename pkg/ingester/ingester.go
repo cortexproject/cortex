@@ -504,6 +504,17 @@ func (u *userTSDB) casState(from, to tsdbState) (bool, tsdbState) {
 	return true, u.state
 }
 
+// updateMetricsIfOpen runs update with the state lock held, unless the TSDB is closing or closed.
+// Closing a TSDB deletes the tenant's metrics, so an update after that would export them again.
+func (u *userTSDB) updateMetricsIfOpen(update func()) {
+	u.stateMtx.RLock()
+	defer u.stateMtx.RUnlock()
+	if u.state == closing || u.state == closed {
+		return
+	}
+	update()
+}
+
 // compactHead compacts the Head block at specified block durations avoiding a single huge block.
 func (u *userTSDB) compactHead(ctx context.Context, blockDuration int64) error {
 	if success, state := u.casState(active, forceCompacting); !success {
@@ -1255,17 +1266,22 @@ func (i *Ingester) updateActiveSeries(ctx context.Context) {
 		}
 
 		userDB.activeSeries.Purge(purgeTime)
-		i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.Active()))
-		i.metrics.activeNHSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.ActiveNativeHistogram()))
-		i.metrics.headMetricNamesPerUser.WithLabelValues(userID).Set(float64(userDB.seriesInMetric.ActiveMetricNames()))
-		if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
-			level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
-		}
 
 		// Per-tenant active series trackers (hot-reloadable via runtime config overrides).
 		trackers := i.limits.ActiveSeriesTrackers(userID)
 		userDB.trackerCounter.updateConfig(ctx, userDB.db, trackers)
-		userDB.trackerCounter.updateMetrics(i.metrics.activeSeriesPerTracker, userID, trackers)
+
+		// UpdateMetric takes the state lock itself, only around its gauge writes.
+		if err := userDB.labelSetCounter.UpdateMetric(ctx, userDB, i.metrics); err != nil {
+			level.Warn(i.logger).Log("msg", "failed to update per labelSet metrics", "user", userID, "err", err)
+		}
+
+		userDB.updateMetricsIfOpen(func() {
+			i.metrics.activeSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.Active()))
+			i.metrics.activeNHSeriesPerUser.WithLabelValues(userID).Set(float64(userDB.activeSeries.ActiveNativeHistogram()))
+			i.metrics.headMetricNamesPerUser.WithLabelValues(userID).Set(float64(userDB.seriesInMetric.ActiveMetricNames()))
+			userDB.trackerCounter.updateMetrics(i.metrics.activeSeriesPerTracker, userID, trackers)
+		})
 	}
 }
 
@@ -1289,7 +1305,9 @@ func (i *Ingester) updateActiveQueriedSeries(ctx context.Context) {
 			}
 
 			// Update metric with window label
-			i.metrics.activeQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+			userDB.updateMetricsIfOpen(func() {
+				i.metrics.activeQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+			})
 		}
 	}
 }
@@ -1311,7 +1329,9 @@ func (i *Ingester) updateHeadQueriedMetrics(ctx context.Context) {
 					level.Error(logutil.WithContext(ctx, i.logger)).Log("msg", "failed to get head queried series count", "user", userID, "window", windowDuration, "err", err)
 					continue
 				}
-				i.metrics.headQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+				userDB.updateMetricsIfOpen(func() {
+					i.metrics.headQueriedSeriesPerUser.WithLabelValues(userID, windowDuration.String()).Set(float64(estimatedCount))
+				})
 			}
 		}
 

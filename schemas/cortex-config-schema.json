@@ -5695,6 +5695,12 @@
           "type": "boolean",
           "x-cli-flag": "alertmanager.receivers-firewall-block-private-addresses"
         },
+        "alertmanager_receivers_tenant_header_enabled": {
+          "default": false,
+          "description": "[Experimental] True to make every webhook the tenant's Alertmanager sends carry the X-Scope-OrgID header set to the tenant ID, replacing any value from the tenant's config. Other integrations do not send an X-Scope-OrgID header from the tenant's config. A tenant config that sets X-Scope-OrgID in http_headers is refused on upload. A change of this limit is used from the next notification. Lets a webhook receiver trust which tenant sent a notification.",
+          "type": "boolean",
+          "x-cli-flag": "alertmanager.receivers-tenant-header-enabled"
+        },
         "close_idle_tsdb_timeout": {
           "default": "0s",
           "description": "If TSDB has not received any data for this duration, and all blocks from TSDB have been shipped, TSDB is closed and deleted from local disk. This is a per-tenant limit that can be overridden in the runtime configuration. When positive, it must be greater than or equal to -limits.query-ingesters-within and -limits.query-store-after, so that a TSDB is not closed while queriers still read its data only from ingesters. 0 to disable.",

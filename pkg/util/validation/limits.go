@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/segmentio/fasthash/fnv1a"
 	"golang.org/x/time/rate"
+	"gopkg.in/yaml.v2"
 
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
@@ -506,16 +507,44 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 	// again, we have to hide it using a type indirection.  See prometheus/config.
 
 	// During startup we won't have a default value so we don't want to overwrite them
-	if defaultLimits != nil {
-		*l = *defaultLimits
-		// Make copy of default limits. Otherwise unmarshalling would modify map in default limits.
-		l.copyNotificationIntegrationLimits(defaultLimits.NotificationRateLimitPerIntegration)
-	}
+	l.resetTo(defaultLimits)
 	type plain Limits
 	if err := unmarshal((*plain)(l)); err != nil {
 		return err
 	}
 
+	return l.afterUnmarshal()
+}
+
+// UnmarshalLimitsYAMLWithBase unmarshals a single tenant's limits from YAML,
+// starting from a copy of base instead of the global defaults used by
+// UnmarshalYAML. Fields that are not set in data keep the value from base.
+// The YAML is decoded strictly, so unknown fields are rejected.
+func UnmarshalLimitsYAMLWithBase(data []byte, base *Limits) (*Limits, error) {
+	l := &Limits{}
+	l.resetTo(base)
+	type plain Limits
+	if err := yaml.UnmarshalStrict(data, (*plain)(l)); err != nil {
+		return nil, err
+	}
+	if err := l.afterUnmarshal(); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// resetTo sets l to a copy of base. A nil base leaves l unchanged.
+func (l *Limits) resetTo(base *Limits) {
+	if base == nil {
+		return
+	}
+	*l = *base
+	// Make copy of the base map. Otherwise unmarshalling would modify the map in base.
+	l.copyNotificationIntegrationLimits(base.NotificationRateLimitPerIntegration)
+}
+
+// afterUnmarshal computes derived fields and validates them after l has been decoded.
+func (l *Limits) afterUnmarshal() error {
 	if err := l.compileQueryAttributeRegex(); err != nil {
 		return err
 	}
@@ -524,11 +553,7 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 
-	if err := l.ActiveSeriesTrackers.Validate(); err != nil {
-		return err
-	}
-
-	return nil
+	return l.ActiveSeriesTrackers.Validate()
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
@@ -536,11 +561,7 @@ func (l *Limits) UnmarshalJSON(data []byte) error {
 	// Like the YAML method above, we want to set l to the defaults and then overwrite
 	// it with the input. We prevent an infinite loop of calling UnmarshalJSON by hiding
 	// behind type indirection.
-	if defaultLimits != nil {
-		*l = *defaultLimits
-		// Make copy of default limits. Otherwise unmarshalling would modify map in default limits.
-		l.copyNotificationIntegrationLimits(defaultLimits.NotificationRateLimitPerIntegration)
-	}
+	l.resetTo(defaultLimits)
 
 	type plain Limits
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -550,19 +571,7 @@ func (l *Limits) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if err := l.compileQueryAttributeRegex(); err != nil {
-		return err
-	}
-
-	if err := l.calculateMaxSeriesPerLabelSetId(); err != nil {
-		return err
-	}
-
-	if err := l.ActiveSeriesTrackers.Validate(); err != nil {
-		return err
-	}
-
-	return nil
+	return l.afterUnmarshal()
 }
 
 func (l *Limits) calculateMaxSeriesPerLabelSetId() error {
@@ -725,6 +734,8 @@ func NewOverrides(defaults Limits, tenantLimits TenantLimits) *Overrides {
 // NewOverridesWithDefaultTenantID creates Overrides with a synthetic default tenant ID.
 // When a tenant has no per-tenant override and defaultTenantID is non-empty,
 // the overrides for defaultTenantID are used before falling back to CLI flag defaults.
+// Per-tenant overrides inherit the unset fields from defaultTenantID when the
+// runtime config is loaded, so tenantLimits is expected to already be layered.
 // This is an experimental feature.
 func NewOverridesWithDefaultTenantID(defaults Limits, tenantLimits TenantLimits, defaultTenantID string) *Overrides {
 	return &Overrides{

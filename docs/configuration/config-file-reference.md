@@ -7195,8 +7195,10 @@ filesystem:
   [dir: <string> | default = ""]
 
 # [Experimental] Synthetic tenant ID used as fallback for runtime config
-# defaults. When set, overrides for this tenant ID apply to all tenants without
-# per-tenant overrides, before falling back to CLI flag defaults.
+# defaults. When set, the overrides for this tenant ID act as the defaults for
+# every other tenant: a tenant without its own override uses them, and a field
+# that a tenant override does not set takes its value from them before falling
+# back to the CLI flag default.
 # CLI flag: -runtime-config.default-tenant-id
 [default_tenant_id: <string> | default = ""]
 ```

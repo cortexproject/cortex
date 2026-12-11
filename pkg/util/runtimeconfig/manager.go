@@ -38,9 +38,10 @@ type Config struct {
 	StorageConfig bucket.Config `yaml:",inline"`
 
 	// DefaultTenantID is the synthetic tenant ID used as a fallback for default
-	// runtime config values. When set, overrides for this tenant ID are applied
-	// to all tenants that do not have their own per-tenant override, before
-	// falling back to CLI flag defaults. This is an experimental feature.
+	// runtime config values. When set, the overrides for this tenant ID act as
+	// the defaults for every other tenant: tenants without their own override use
+	// them, and fields a tenant override does not set take their value from them
+	// before falling back to CLI flag defaults. This is an experimental feature.
 	DefaultTenantID string `yaml:"default_tenant_id"`
 }
 
@@ -48,7 +49,7 @@ type Config struct {
 func (mc *Config) RegisterFlags(f *flag.FlagSet) {
 	f.StringVar(&mc.LoadPath, "runtime-config.file", "", "File with the configuration that can be updated in runtime.")
 	f.DurationVar(&mc.ReloadPeriod, "runtime-config.reload-period", 10*time.Second, "How often to check runtime config file.")
-	f.StringVar(&mc.DefaultTenantID, "runtime-config.default-tenant-id", "", "[Experimental] Synthetic tenant ID used as fallback for runtime config defaults. When set, overrides for this tenant ID apply to all tenants without per-tenant overrides, before falling back to CLI flag defaults.")
+	f.StringVar(&mc.DefaultTenantID, "runtime-config.default-tenant-id", "", "[Experimental] Synthetic tenant ID used as fallback for runtime config defaults. When set, the overrides for this tenant ID act as the defaults for every other tenant: a tenant without its own override uses them, and a field that a tenant override does not set takes its value from them before falling back to the CLI flag default.")
 
 	mc.StorageConfig.RegisterFlagsWithPrefixAndBackend("runtime-config.", f, bucket.Filesystem)
 }

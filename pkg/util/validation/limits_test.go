@@ -322,7 +322,9 @@ func TestOverrides_DefaultTenantFallback(t *testing.T) {
 
 	// user2 should get its own override, not the default tenant
 	require.Equal(t, float64(200000), ov.IngestionRate("user2"))
-	// user2's MaxGlobalSeriesPerUser comes from its own override (which copied cliDefaults)
+	// user2's MaxGlobalSeriesPerUser comes from its own entry. The runtime config loader
+	// layers each entry on top of the default tenant (see pkg/cortex); this mock map is built
+	// by hand from cliDefaults, so here it holds the CLI value.
 	require.Equal(t, 100000, ov.MaxGlobalSeriesPerUser("user2"))
 
 	// The default tenant itself should get its own limits (not recurse)
@@ -1475,4 +1477,29 @@ func TestCloseIdleTSDBTimeout_OverridesAccessor(t *testing.T) {
 	assert.Equal(t, 30*time.Hour, ov.CloseIdleTSDBTimeout("tenant-with-override"))
 	assert.Equal(t, time.Duration(0), ov.CloseIdleTSDBTimeout("tenant-with-zero"))
 	assert.Equal(t, time.Duration(0), ov.CloseIdleTSDBTimeout("unknown-tenant"))
+}
+
+func TestUnmarshalLimitsYAMLWithBase(t *testing.T) {
+	base := &Limits{
+		IngestionRate:                       25000,
+		MaxGlobalSeriesPerUser:              200000,
+		NotificationRateLimitPerIntegration: NotificationRateLimitMap{"email": 5},
+	}
+
+	l, err := UnmarshalLimitsYAMLWithBase([]byte(`
+max_global_series_per_user: 2000000
+alertmanager_notification_rate_limit_per_integration:
+  slack: 7
+`), base)
+	require.NoError(t, err)
+	require.Equal(t, 2000000, l.MaxGlobalSeriesPerUser)
+	require.Equal(t, float64(25000), l.IngestionRate)
+	require.Equal(t, NotificationRateLimitMap{"email": 5, "slack": 7}, l.NotificationRateLimitPerIntegration)
+
+	// base must be left untouched.
+	require.Equal(t, 200000, base.MaxGlobalSeriesPerUser)
+	require.Equal(t, NotificationRateLimitMap{"email": 5}, base.NotificationRateLimitPerIntegration)
+
+	_, err = UnmarshalLimitsYAMLWithBase([]byte(`unknown_field: 1`), base)
+	require.Error(t, err)
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/cortexproject/cortex/pkg/distributor"
 	"github.com/cortexproject/cortex/pkg/ingester"
+	"github.com/cortexproject/cortex/pkg/util/flagext"
 	"github.com/cortexproject/cortex/pkg/util/validation"
 )
 
@@ -223,3 +224,121 @@ overrides:
 		})
 	}
 }
+
+func TestLoadRuntimeConfig_DefaultTenantLayering(t *testing.T) {
+	const defaultTenantID = "__default__"
+
+	cliDefaults := validation.Limits{}
+	flagext.DefaultValues(&cliDefaults)
+	cliDefaults.IngestionRate = 10000
+	cliDefaults.MaxGlobalSeriesPerUser = 100000
+	cliDefaults.MaxLabelNamesPerSeries = 30
+	validation.SetDefaultLimitsForYAMLUnmarshalling(cliDefaults)
+	t.Cleanup(func() { validation.SetDefaultLimitsForYAMLUnmarshalling(validation.Limits{}) })
+
+	const runtimeConfig = `
+overrides:
+  __default__:
+    max_global_series_per_user: 200000
+    ingestion_rate: 25000
+    alertmanager_notification_rate_limit_per_integration:
+      email: 5
+  real_tenant_123:
+    max_global_series_per_user: 2000000
+  explicit_tenant:
+    ingestion_rate: 0
+    alertmanager_notification_rate_limit_per_integration:
+      slack: 7
+  empty_tenant: {}
+  null_tenant:
+  anchor_base: &anchor_base
+    max_global_series_per_user: 7
+  anchored_tenant:
+    <<: *anchor_base
+    ingestion_burst_size: 3
+`
+
+	load := func(t *testing.T, tenantID string) *RuntimeConfigValues {
+		cfg := Config{Distributor: distributor.Config{ShardByAllLabels: true}}
+		cfg.RuntimeConfig.DefaultTenantID = tenantID
+		actual, err := runtimeConfigLoader{cfg: cfg}.load(strings.NewReader(runtimeConfig))
+		require.NoError(t, err)
+		return actual.(*RuntimeConfigValues)
+	}
+
+	t.Run("tenant inherits unset fields from the default tenant", func(t *testing.T) {
+		limits := load(t, defaultTenantID).TenantLimits
+
+		tenant := limits["real_tenant_123"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, 2000000, tenant.MaxGlobalSeriesPerUser)
+		assert.Equal(t, float64(25000), tenant.IngestionRate)
+		assert.Equal(t, 30, tenant.MaxLabelNamesPerSeries)
+		assert.Equal(t, validation.NotificationRateLimitMap{"email": 5}, tenant.NotificationRateLimitPerIntegration)
+	})
+
+	t.Run("explicitly set fields win over the default tenant, including zero", func(t *testing.T) {
+		limits := load(t, defaultTenantID).TenantLimits
+
+		tenant := limits["explicit_tenant"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, float64(0), tenant.IngestionRate)
+		assert.Equal(t, 200000, tenant.MaxGlobalSeriesPerUser)
+		// Map entries merge with the default tenant's map, as they already do with the CLI defaults.
+		assert.Equal(t, validation.NotificationRateLimitMap{"email": 5, "slack": 7}, tenant.NotificationRateLimitPerIntegration)
+		// The tenant's map must not alias the default tenant's map.
+		assert.Equal(t, validation.NotificationRateLimitMap{"email": 5}, limits[defaultTenantID].NotificationRateLimitPerIntegration)
+	})
+
+	t.Run("empty tenant entry gets all default tenant values", func(t *testing.T) {
+		tenant := load(t, defaultTenantID).TenantLimits["empty_tenant"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, float64(25000), tenant.IngestionRate)
+		assert.Equal(t, 200000, tenant.MaxGlobalSeriesPerUser)
+	})
+
+	t.Run("fields shared through YAML merge keys are kept", func(t *testing.T) {
+		tenant := load(t, defaultTenantID).TenantLimits["anchored_tenant"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, 7, tenant.MaxGlobalSeriesPerUser)
+		assert.Equal(t, 3, tenant.IngestionBurstSize)
+		assert.Equal(t, float64(25000), tenant.IngestionRate)
+	})
+
+	t.Run("default tenant itself starts from the CLI defaults", func(t *testing.T) {
+		tenant := load(t, defaultTenantID).TenantLimits[defaultTenantID]
+		require.NotNil(t, tenant)
+		assert.Equal(t, float64(25000), tenant.IngestionRate)
+		assert.Equal(t, 30, tenant.MaxLabelNamesPerSeries)
+	})
+
+	t.Run("overrides resolve every tenant through the default tenant", func(t *testing.T) {
+		limits := load(t, defaultTenantID).TenantLimits
+		ov := validation.NewOverridesWithDefaultTenantID(cliDefaults, staticTenantLimits(limits), defaultTenantID)
+
+		assert.Equal(t, float64(25000), ov.IngestionRate("real_tenant_123"))
+		assert.Equal(t, 2000000, ov.MaxGlobalSeriesPerUser("real_tenant_123"))
+		assert.Equal(t, float64(25000), ov.IngestionRate("null_tenant"))
+		assert.Equal(t, float64(25000), ov.IngestionRate("tenant_without_entry"))
+		assert.Equal(t, 30, ov.MaxLabelNamesPerSeries("tenant_without_entry"))
+	})
+
+	t.Run("feature disabled keeps CLI defaults for unset fields", func(t *testing.T) {
+		tenant := load(t, "").TenantLimits["real_tenant_123"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, 2000000, tenant.MaxGlobalSeriesPerUser)
+		assert.Equal(t, float64(10000), tenant.IngestionRate)
+	})
+
+	t.Run("default tenant without an entry keeps CLI defaults for unset fields", func(t *testing.T) {
+		tenant := load(t, "missing_default").TenantLimits["real_tenant_123"]
+		require.NotNil(t, tenant)
+		assert.Equal(t, float64(10000), tenant.IngestionRate)
+	})
+}
+
+type staticTenantLimits map[string]*validation.Limits
+
+func (s staticTenantLimits) ByUserID(userID string) *validation.Limits { return s[userID] }
+
+func (s staticTenantLimits) AllByUserID() map[string]*validation.Limits { return s }

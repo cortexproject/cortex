@@ -3,6 +3,7 @@ package tripperware
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 
@@ -199,11 +200,19 @@ func vectorMerge(ctx context.Context, req Request, resps []*PrometheusResponse) 
 	// Then the sorting behavior is undefined. Prometheus doesn't handle it.
 	sort.Slice(samples, func(i, j int) bool {
 		// Order is determined by vector.
-		switch sortPlan {
-		case sortByValuesAsc:
-			return getSortValueFromPair(samples, i) < getSortValueFromPair(samples, j)
-		case sortByValuesDesc:
-			return getSortValueFromPair(samples, i) > getSortValueFromPair(samples, j)
+		if sortPlan == sortByValuesAsc || sortPlan == sortByValuesDesc {
+			vi, vj := getSortValueFromPair(samples, i), getSortValueFromPair(samples, j)
+			// NaN sorts last for both sort and sort_desc, like Prometheus does.
+			if nanI, nanJ := math.IsNaN(vi), math.IsNaN(vj); nanI || nanJ {
+				if nanI != nanJ {
+					return nanJ
+				}
+			} else if vi != vj {
+				if sortPlan == sortByValuesAsc {
+					return vi < vj
+				}
+				return vi > vj
+			}
 		}
 		return samples[i].metric < samples[j].metric
 	})
@@ -293,55 +302,110 @@ func sortPlanForQuery(q string) (sortPlan, error) {
 	if err != nil {
 		return 0, err
 	}
+	expr, negated := unwrapParenAndUnary(expr)
 	// Check if the root expression is topk, bottomk, limitk, or limit_ratio
 	if aggr, ok := expr.(*promqlparser.AggregateExpr); ok {
 		if aggr.Op == promqlparser.TOPK || aggr.Op == promqlparser.BOTTOMK || aggr.Op == promqlparser.LIMITK || aggr.Op == promqlparser.LIMIT_RATIO {
 			return mergeOnly, nil
 		}
 	}
-	checkForSort := func(expr promqlparser.Expr) (sortAsc, sortDesc bool) {
-		if n, ok := expr.(*promqlparser.Call); ok {
-			if n.Func != nil {
-				if n.Func.Name == "sort" {
-					sortAsc = true
-				}
-				if n.Func.Name == "sort_desc" {
-					sortDesc = true
-				}
-				if n.Func.Name == "sort_by_label" {
-					sortAsc = true
-				}
-				if n.Func.Name == "sort_by_label_desc" {
-					sortDesc = true
-				}
-			}
+	checkForSort := func(expr promqlparser.Expr, negated bool) (sortPlan, bool) {
+		n, ok := expr.(*promqlparser.Call)
+		if !ok || n.Func == nil {
+			return sortByLabels, false
 		}
-		return sortAsc, sortDesc
+		switch n.Func.Name {
+		case "sort", "sort_desc":
+			// Negating a sorted vector keeps the order, which reverses the order of its values.
+			if (n.Func.Name == "sort") != negated {
+				return sortByValuesAsc, true
+			}
+			return sortByValuesDesc, true
+		case "sort_by_label":
+			return sortByValuesAsc, true
+		case "sort_by_label_desc":
+			return sortByValuesDesc, true
+		}
+		return sortByLabels, false
 	}
 	// Check the root expression for sort
-	if sortAsc, sortDesc := checkForSort(expr); sortAsc || sortDesc {
-		if sortAsc {
-			return sortByValuesAsc, nil
-		}
-		return sortByValuesDesc, nil
+	if plan, ok := checkForSort(expr, negated); ok {
+		return plan, nil
 	}
 
 	// If the root expression is a binary expression, check the LHS and RHS for sort
 	if bin, ok := expr.(*promqlparser.BinaryExpr); ok {
-		if sortAsc, sortDesc := checkForSort(bin.LHS); sortAsc || sortDesc {
-			if sortAsc {
-				return sortByValuesAsc, nil
+		for _, operand := range []promqlparser.Expr{bin.LHS, bin.RHS} {
+			operand, operandNegated := unwrapParenAndUnary(operand)
+			if plan, ok := checkForSort(operand, negated != operandNegated); ok {
+				return plan, nil
 			}
-			return sortByValuesDesc, nil
-		}
-		if sortAsc, sortDesc := checkForSort(bin.RHS); sortAsc || sortDesc {
-			if sortAsc {
-				return sortByValuesAsc, nil
-			}
-			return sortByValuesDesc, nil
 		}
 	}
 	return sortByLabels, nil
+}
+
+// unwrapParenAndUnary strips parentheses and unary operators from expr, returning whether the
+// value is negated.
+func unwrapParenAndUnary(expr promqlparser.Expr) (promqlparser.Expr, bool) {
+	negated := false
+	for {
+		switch n := expr.(type) {
+		case *promqlparser.ParenExpr:
+			expr = n.Expr
+		case *promqlparser.UnaryExpr:
+			if n.Op == promqlparser.SUB {
+				negated = !negated
+			}
+			expr = n.Expr
+		default:
+			return expr, negated
+		}
+	}
+}
+
+// hasUnmergeableSortOrder returns true if q is a sort or sort_desc call, or a binary expression
+// with one as an operand, whose order can't be restored when merging sharded results. Prometheus
+// keeps the order of the sorted operand, which only matches the value order of the result when
+// the operation preserves it, as when adding a scalar, subtracting one from the sorted vector or
+// filtering by one. Negating a sorted vector reverses the value order.
+func hasUnmergeableSortOrder(q string) bool {
+	expr, err := cortexparser.ParseExpr(q)
+	if err != nil {
+		return false
+	}
+	isSort := func(expr promqlparser.Expr) bool {
+		n, ok := expr.(*promqlparser.Call)
+		return ok && n.Func != nil && (n.Func.Name == "sort" || n.Func.Name == "sort_desc")
+	}
+	expr, negated := unwrapParenAndUnary(expr)
+	if isSort(expr) {
+		return negated
+	}
+	bin, ok := expr.(*promqlparser.BinaryExpr)
+	if !ok {
+		return false
+	}
+	lhs, lhsNegated := unwrapParenAndUnary(bin.LHS)
+	rhs, rhsNegated := unwrapParenAndUnary(bin.RHS)
+	lhsSort, rhsSort := isSort(lhs), isSort(rhs)
+	if !lhsSort && !rhsSort {
+		return false
+	}
+	if negated || (lhsSort && lhsNegated) || (rhsSort && rhsNegated) {
+		return true
+	}
+	if bin.Op.IsComparisonOperator() && !bin.ReturnBool {
+		// Filtering by a scalar keeps the values and their order.
+		return bin.LHS.Type() != promqlparser.ValueTypeScalar && bin.RHS.Type() != promqlparser.ValueTypeScalar
+	}
+	switch bin.Op {
+	case promqlparser.ADD:
+		return bin.LHS.Type() != promqlparser.ValueTypeScalar && bin.RHS.Type() != promqlparser.ValueTypeScalar
+	case promqlparser.SUB:
+		return !lhsSort || bin.RHS.Type() != promqlparser.ValueTypeScalar
+	}
+	return true
 }
 
 // mergeSampleStreams deduplicates sample streams using a map.

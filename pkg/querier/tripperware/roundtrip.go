@@ -32,6 +32,7 @@ import (
 	"github.com/weaveworks/common/httpgrpc"
 	"github.com/weaveworks/common/user"
 
+	"github.com/cortexproject/cortex/pkg/api/queryapi"
 	cortexparser "github.com/cortexproject/cortex/pkg/parser"
 	"github.com/cortexproject/cortex/pkg/util"
 	"github.com/cortexproject/cortex/pkg/util/limiter"
@@ -246,6 +247,12 @@ func NewRoundTripper(next http.RoundTripper, codec Codec, headers []string, midd
 }
 
 func (q roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	// The limit parameter is not forwarded to downstream queriers since the query might be split
+	// or sharded. It is applied on the final merged response instead.
+	limit, err := util.ParseLimitParam(r.FormValue(util.QueryLimitParam))
+	if err != nil {
+		return nil, queryapi.DecorateWithParamName(err, util.QueryLimitParam)
+	}
 
 	// include the headers specified in the roundTripper during decoding the request.
 	request, err := q.codec.DecodeRequest(r.Context(), r, q.headers)
@@ -261,6 +268,7 @@ func (q roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	TruncateResponse(response, limit)
 
 	return q.codec.EncodeResponse(r.Context(), r, response)
 }

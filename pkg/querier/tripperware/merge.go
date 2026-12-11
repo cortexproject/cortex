@@ -302,55 +302,66 @@ func sortPlanForQuery(q string) (sortPlan, error) {
 	if err != nil {
 		return 0, err
 	}
+	expr, negated := unwrapParenAndUnary(expr)
 	// Check if the root expression is topk, bottomk, limitk, or limit_ratio
 	if aggr, ok := expr.(*promqlparser.AggregateExpr); ok {
 		if aggr.Op == promqlparser.TOPK || aggr.Op == promqlparser.BOTTOMK || aggr.Op == promqlparser.LIMITK || aggr.Op == promqlparser.LIMIT_RATIO {
 			return mergeOnly, nil
 		}
 	}
-	checkForSort := func(expr promqlparser.Expr) (sortAsc, sortDesc bool) {
-		if n, ok := expr.(*promqlparser.Call); ok {
-			if n.Func != nil {
-				if n.Func.Name == "sort" {
-					sortAsc = true
-				}
-				if n.Func.Name == "sort_desc" {
-					sortDesc = true
-				}
-				if n.Func.Name == "sort_by_label" {
-					sortAsc = true
-				}
-				if n.Func.Name == "sort_by_label_desc" {
-					sortDesc = true
-				}
-			}
+	checkForSort := func(expr promqlparser.Expr, negated bool) (sortPlan, bool) {
+		n, ok := expr.(*promqlparser.Call)
+		if !ok || n.Func == nil {
+			return sortByLabels, false
 		}
-		return sortAsc, sortDesc
+		switch n.Func.Name {
+		case "sort", "sort_desc":
+			// Negating a sorted vector keeps the order, which reverses the order of its values.
+			if (n.Func.Name == "sort") != negated {
+				return sortByValuesAsc, true
+			}
+			return sortByValuesDesc, true
+		case "sort_by_label":
+			return sortByValuesAsc, true
+		case "sort_by_label_desc":
+			return sortByValuesDesc, true
+		}
+		return sortByLabels, false
 	}
 	// Check the root expression for sort
-	if sortAsc, sortDesc := checkForSort(expr); sortAsc || sortDesc {
-		if sortAsc {
-			return sortByValuesAsc, nil
-		}
-		return sortByValuesDesc, nil
+	if plan, ok := checkForSort(expr, negated); ok {
+		return plan, nil
 	}
 
 	// If the root expression is a binary expression, check the LHS and RHS for sort
 	if bin, ok := expr.(*promqlparser.BinaryExpr); ok {
-		if sortAsc, sortDesc := checkForSort(bin.LHS); sortAsc || sortDesc {
-			if sortAsc {
-				return sortByValuesAsc, nil
+		for _, operand := range []promqlparser.Expr{bin.LHS, bin.RHS} {
+			operand, operandNegated := unwrapParenAndUnary(operand)
+			if plan, ok := checkForSort(operand, negated != operandNegated); ok {
+				return plan, nil
 			}
-			return sortByValuesDesc, nil
-		}
-		if sortAsc, sortDesc := checkForSort(bin.RHS); sortAsc || sortDesc {
-			if sortAsc {
-				return sortByValuesAsc, nil
-			}
-			return sortByValuesDesc, nil
 		}
 	}
 	return sortByLabels, nil
+}
+
+// unwrapParenAndUnary strips parentheses and unary operators from expr, returning whether the
+// value is negated.
+func unwrapParenAndUnary(expr promqlparser.Expr) (promqlparser.Expr, bool) {
+	negated := false
+	for {
+		switch n := expr.(type) {
+		case *promqlparser.ParenExpr:
+			expr = n.Expr
+		case *promqlparser.UnaryExpr:
+			if n.Op == promqlparser.SUB {
+				negated = !negated
+			}
+			expr = n.Expr
+		default:
+			return expr, negated
+		}
+	}
 }
 
 // hasUnmergeableSortOrder returns true if q is a sort or sort_desc call, or a binary expression
@@ -363,28 +374,11 @@ func hasUnmergeableSortOrder(q string) bool {
 	if err != nil {
 		return false
 	}
-	// unwrap strips parentheses and unary operators, returning whether the value is negated.
-	unwrap := func(expr promqlparser.Expr) (promqlparser.Expr, bool) {
-		negated := false
-		for {
-			switch n := expr.(type) {
-			case *promqlparser.ParenExpr:
-				expr = n.Expr
-			case *promqlparser.UnaryExpr:
-				if n.Op == promqlparser.SUB {
-					negated = !negated
-				}
-				expr = n.Expr
-			default:
-				return expr, negated
-			}
-		}
-	}
 	isSort := func(expr promqlparser.Expr) bool {
 		n, ok := expr.(*promqlparser.Call)
 		return ok && n.Func != nil && (n.Func.Name == "sort" || n.Func.Name == "sort_desc")
 	}
-	expr, negated := unwrap(expr)
+	expr, negated := unwrapParenAndUnary(expr)
 	if isSort(expr) {
 		return negated
 	}
@@ -392,8 +386,8 @@ func hasUnmergeableSortOrder(q string) bool {
 	if !ok {
 		return false
 	}
-	lhs, lhsNegated := unwrap(bin.LHS)
-	rhs, rhsNegated := unwrap(bin.RHS)
+	lhs, lhsNegated := unwrapParenAndUnary(bin.LHS)
+	rhs, rhsNegated := unwrapParenAndUnary(bin.RHS)
 	lhsSort, rhsSort := isSort(lhs), isSort(rhs)
 	if !lhsSort && !rhsSort {
 		return false

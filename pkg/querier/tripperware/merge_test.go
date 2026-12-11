@@ -8,6 +8,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	promqlparser "github.com/prometheus/prometheus/promql/parser"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	ingester_client "github.com/cortexproject/cortex/pkg/ingester/client"
@@ -668,6 +669,30 @@ func Test_sortPlanForQuery(t *testing.T) {
 			expectedPlan: sortByLabels,
 			err:          false,
 		},
+		{
+			query:        "(sort(sum by (job) (up)))",
+			expectedPlan: sortByValuesAsc,
+		},
+		{
+			query:        "--sort_desc(sum by (job) (up))",
+			expectedPlan: sortByValuesDesc,
+		},
+		{
+			query:        "-sort(sum by (job) (up))",
+			expectedPlan: sortByValuesDesc,
+		},
+		{
+			query:        "(sort(sum by (job) (up))) + 1",
+			expectedPlan: sortByValuesAsc,
+		},
+		{
+			query:        "1 + (sort_desc(sum by (job) (up)))",
+			expectedPlan: sortByValuesDesc,
+		},
+		{
+			query:        "(topk(10, up))",
+			expectedPlan: mergeOnly,
+		},
 	}
 
 	for _, tc := range tc {
@@ -744,6 +769,41 @@ func TestVectorMergeSortNaNLast(t *testing.T) {
 				}
 				assert.Equal(t, expected, jobs)
 			}
+		})
+	}
+}
+
+func TestVectorMergeSortWrapped(t *testing.T) {
+	vector := func(vals map[string]float64) *PrometheusResponse {
+		samples := make([]Sample, 0, len(vals))
+		for job, v := range vals {
+			samples = append(samples, Sample{
+				Labels: cortexpb.FromLabelsToLabelAdapters(labels.FromStrings("job", job)),
+				Sample: &cortexpb.Sample{Value: v},
+			})
+		}
+		return &PrometheusResponse{Data: PrometheusData{Result: PrometheusQueryResult{Result: &PrometheusQueryResult_Vector{Vector: &Vector{Samples: samples}}}}}
+	}
+	// Label order is a, b, c. Value order is b, c, a.
+	shards := []*PrometheusResponse{
+		vector(map[string]float64{"a": 3}),
+		vector(map[string]float64{"b": 1, "c": 2}),
+	}
+	for _, query := range []string{
+		"sort(sum by (job) (up))",
+		"(sort(sum by (job) (up)))",
+		"--sort(sum by (job) (up))",
+		"(sort(sum by (job) (up))) + 1",
+	} {
+		t.Run(query, func(t *testing.T) {
+			require.False(t, hasUnmergeableSortOrder(query), "query is expected to be sharded")
+			res, err := vectorMerge(context.Background(), &PrometheusRequest{Query: query}, shards)
+			require.NoError(t, err)
+			jobs := make([]string, 0, len(res.Samples))
+			for _, s := range res.Samples {
+				jobs = append(jobs, cortexpb.FromLabelAdaptersToLabels(s.Labels).Get("job"))
+			}
+			assert.Equal(t, []string{"b", "c", "a"}, jobs)
 		})
 	}
 }

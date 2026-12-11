@@ -4603,11 +4603,11 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 # CLI flag: -validation.max-metadata-length
 [max_metadata_length: <int> | default = 1024]
 
-# Reject old samples.
+# Reject old samples at the distributor before forwarding them to ingesters.
 # CLI flag: -validation.reject-old-samples
 [reject_old_samples: <boolean> | default = false]
 
-# Maximum accepted sample age before rejecting.
+# Maximum accepted sample age before rejecting at the distributor.
 # CLI flag: -validation.reject-old-samples.max-age
 [reject_old_samples_max_age: <duration> | default = 2w]
 
@@ -4743,7 +4743,9 @@ The `limits_config` configures default and per-tenant limits imposed by Cortex s
 [max_global_metadata_per_metric: <int> | default = 0]
 
 # [Experimental] Configures the allowed time window for ingestion of
-# out-of-order samples. Disabled (0s) by default.
+# out-of-order samples. When set, ingesters accept out-of-order and late samples
+# up to this far behind the newest sample in the tenant's TSDB head. Disabled
+# (0s) by default.
 # CLI flag: -ingester.out-of-order-time-window
 [out_of_order_time_window: <duration> | default = 0s]
 

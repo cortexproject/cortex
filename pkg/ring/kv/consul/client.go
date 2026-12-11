@@ -30,11 +30,37 @@ const (
 var (
 	writeOptions = &consul.WriteOptions{}
 
+	// backoffConfig is used by the long-running watch loops.
 	backoffConfig = backoff.Config{
 		MinBackoff: 1 * time.Second,
 		MaxBackoff: 1 * time.Minute,
 	}
+
+	// casBackoffConfig is used between CAS attempts after a failed read or
+	// write. It is kept short because CAS callers (e.g. ring heartbeats and
+	// shutdown paths) may not have a deadline: with the default 10 attempts
+	// the total wait is less than 13s (200ms+400ms+800ms+1.6s+5*2s upper
+	// bounds), well below the default 1m ring heartbeat timeout.
+	casBackoffConfig = backoff.Config{
+		MinBackoff: 100 * time.Millisecond,
+		MaxBackoff: 2 * time.Second,
+	}
 )
+
+type casMaxErrorAttemptsKey struct{}
+
+// WithCASMaxErrorAttempts returns a context that limits how many failed Consul
+// reads or writes a CAS call makes before returning the error. It is meant for
+// callers on a request path, such as the HA tracker, where failing fast is
+// better than retrying through an outage. Values <= 0 mean no limit.
+func WithCASMaxErrorAttempts(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, casMaxErrorAttemptsKey{}, n)
+}
+
+func casMaxErrorAttempts(ctx context.Context) int {
+	n, _ := ctx.Value(casMaxErrorAttemptsKey{}).(int)
+	return n
+}
 
 // Config to create a ConsulClient
 type Config struct {
@@ -181,9 +207,28 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 	}
 
 	index := uint64(0)
+	// Keep error backoff across attempts: a successful read doesn't imply
+	// that writes have recovered. Conflicts and callback retries don't wait.
+	errorBackoff := backoff.New(ctx, casBackoffConfig)
+	maxErrorAttempts := casMaxErrorAttempts(ctx)
+	errorAttempts := 0
+	retryAfterError := false
 	for i := 0; i < retries; i++ {
+		if retryAfterError {
+			errorBackoff.Wait()
+			retryAfterError = false
+		}
 		if i > 0 && sleepBeforeRetry > 0 {
-			time.Sleep(sleepBeforeRetry)
+			timer := time.NewTimer(sleepBeforeRetry)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		// Get with default options - don't want stale data to compare with
@@ -191,6 +236,11 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 		kvp, _, err := c.kv.Get(key, options.WithContext(ctx))
 		if err != nil {
 			level.Error(c.logger).Log("msg", "error getting key", "key", key, "err", err)
+			errorAttempts++
+			if maxErrorAttempts > 0 && errorAttempts >= maxErrorAttempts {
+				return fmt.Errorf("failed to CAS %s: %w", key, err)
+			}
+			retryAfterError = true
 			continue
 		}
 		var intermediate any
@@ -224,6 +274,9 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 			level.Error(c.logger).Log("msg", "error serialising value", "key", key, "err", err)
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ok, _, err := c.kv.CAS(&consul.KVPair{
 			Key:         key,
 			Value:       bytes,
@@ -231,6 +284,11 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 		}, writeOptions.WithContext(ctx))
 		if err != nil {
 			level.Error(c.logger).Log("msg", "error CASing", "key", key, "err", err)
+			errorAttempts++
+			if maxErrorAttempts > 0 && errorAttempts >= maxErrorAttempts {
+				return fmt.Errorf("failed to CAS %s: %w", key, err)
+			}
+			retryAfterError = true
 			continue
 		}
 		if !ok {
@@ -238,6 +296,9 @@ func (c *Client) cas(ctx context.Context, key string, f func(in any) (out any, r
 			continue
 		}
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return fmt.Errorf("failed to CAS %s", key)
 }

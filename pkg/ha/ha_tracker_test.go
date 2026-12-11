@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/weaveworks/common/user"
+	"go.uber.org/atomic"
 
 	"github.com/cortexproject/cortex/pkg/ring"
 	"github.com/cortexproject/cortex/pkg/ring/kv"
@@ -293,6 +296,41 @@ func TestWatchPrefixAssignment(t *testing.T) {
 
 	// Check to see if the value in the trackers cache is correct.
 	checkReplicaTimestamp(t, time.Second, c, "user", replicaGroup, replica, now)
+}
+
+// Test that the CAS on the push path stops after the first failed Consul
+// request instead of retrying through the CAS error backoff.
+func TestCheckReplicaFailsFastWhenConsulFails(t *testing.T) {
+	t.Parallel()
+	var casRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !r.URL.Query().Has("recurse") {
+			// Not the tracker's own WatchPrefix loop.
+			casRequests.Add(1)
+		}
+		http.Error(w, "unavailable", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+
+	kvStore, err := consul.NewClient(consul.Config{Host: server.URL, MaxCasRetries: 10}, GetReplicaDescCodec(), log.NewNopLogger(), nil)
+	require.NoError(t, err)
+
+	c, err := NewHATracker(HATrackerConfig{
+		EnableHATracker:        true,
+		KVStore:                kv.Config{Mock: kvStore},
+		UpdateTimeout:          time.Second,
+		UpdateTimeoutJitterMax: 0,
+	}, trackerLimits{maxReplicaGroups: 100, failoverTimeout: time.Second}, haTrackerStatusConfig, nil, "test-ha-tracker", log.NewNopLogger())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), c))
+	defer services.StopAndAwaitTerminated(context.Background(), c) //nolint:errcheck
+
+	// With the CAS error backoff, 10 failed attempts would wait at least 9.5s.
+	start := time.Now()
+	err = c.CheckReplica(context.Background(), "user", "c1", "r1", time.Now())
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Equal(t, int32(1), casRequests.Load())
 }
 
 func TestCheckReplicaOverwriteTimeout(t *testing.T) {

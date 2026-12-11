@@ -85,6 +85,7 @@ type MinimizeSpreadTokenGenerator struct {
 	// See NewMinimizeSpreadNoWaitTokenGenerator.
 	noWait            bool
 	orderByInstanceID bool
+	late              int64
 }
 
 func NewMinimizeSpreadTokenGenerator() TokenGenerator {
@@ -100,17 +101,26 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 // would get by joining one after the other, unless another zone takes one of those tokens in between.
 // With orderByInstanceID, the order is by ordinal instead of by registration (see newJoinOrder).
 //
-// This needs three things. The instances that join together use this generator with the same order and
-// the same number of tokens. An instance sees every instance ahead of it when it takes its tokens, for
-// which LifecyclerConfig.Validate requires a join-after period. And the instances of the zone that have
-// tokens are ahead of the ones that join and stay as they are until those have their tokens: none leaves
-// the ring, changes its tokens, or gets a new registration time, as a change from READONLY to ACTIVE
-// gives it.
-func NewMinimizeSpreadNoWaitTokenGenerator(orderByInstanceID bool) TokenGenerator {
+// An instance takes its tokens joinAfter after it registers, or later. With orderByInstanceID, an
+// instance whose registration time is half of joinAfter or more after that of a higher ordinal goes
+// behind it, because the higher ordinal may take its tokens before it sees that registration. The half
+// is in whole seconds, rounded down, as the registration times are. The registration of a lower ordinal
+// then has the other half of joinAfter or more to reach the higher one. With a joinAfter under 4s, only
+// the instances of the same second go in the order of the ordinal, and under 2s a registration has
+// joinAfter less 1s, as without orderByInstanceID.
+//
+// This needs three things. The instances that join together use this generator with the same order, the
+// same joinAfter and the same number of tokens. An instance sees every instance ahead of it when it
+// takes its tokens, for which LifecyclerConfig.Validate requires a join-after period. And the instances
+// of the zone that have tokens are ahead of the ones that join and stay as they are until those have
+// their tokens: none leaves the ring, changes its tokens, or gets a new registration time, as a change
+// from READONLY to ACTIVE gives it.
+func NewMinimizeSpreadNoWaitTokenGenerator(orderByInstanceID bool, joinAfter time.Duration) TokenGenerator {
 	return &MinimizeSpreadTokenGenerator{
 		innerGenerator:    &RandomTokenGenerator{seedFromID: true},
 		noWait:            true,
 		orderByInstanceID: orderByInstanceID,
+		late:              int64(joinAfter / (2 * time.Second)),
 	}
 }
 
@@ -127,7 +137,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 
 	// With noWait, first work out the tokens of the instances ahead of id that have none, in the join
 	// order. Each one takes all its tokens in one call, as it does when it joins.
-	order := newJoinOrder(ring, zone, g.orderByInstanceID)
+	order := newJoinOrder(ring, zone, g.orderByInstanceID, g.late)
 	var tokenless []string
 	for i, instance := range ring.Ingesters {
 		if instance.Zone == zone && len(instance.Tokens) == 0 && order.before(i, id) {
@@ -393,11 +403,6 @@ func findFirst(n int, f func(int) bool) int {
 	return n
 }
 
-// An instance that registers lateRegistration seconds or more after a higher ordinal goes behind it,
-// because the higher ordinal may have taken its tokens already. LifecyclerConfig.Validate requires a
-// longer join-after period, so a lower ordinal that registers sooner can go in front of it.
-const lateRegistration = int64(60)
-
 // joinOrder holds the sort key of each instance of a zone. The instances take their tokens in key order.
 type joinOrder map[string]orderKey
 
@@ -411,9 +416,9 @@ type orderKey struct {
 //
 // With byInstanceID, the instances whose IDs share a prefix and end in an ordinal, such as the pods of a
 // StatefulSet, go in the order of the ordinal. The time of an instance is the earliest registration among
-// its own and those of the higher ordinals that registered less than lateRegistration seconds before it.
-// The instances go in the order of this time, and of the ordinal within the same time.
-func newJoinOrder(ring *Desc, zone string, byInstanceID bool) joinOrder {
+// its own and those of the higher ordinals that registered less than late seconds before it. The
+// instances go in the order of this time, and of the ordinal within the same time.
+func newJoinOrder(ring *Desc, zone string, byInstanceID bool, late int64) joinOrder {
 	order := joinOrder{}
 	for id, instance := range ring.Ingesters {
 		if instance.Zone != zone {
@@ -432,7 +437,7 @@ func newJoinOrder(ring *Desc, zone string, byInstanceID bool) joinOrder {
 		registered := ring.Ingesters[id].RegisteredTimestamp
 		for other, higher := range order {
 			earlier := ring.Ingesters[other].RegisteredTimestamp
-			if higher.group == key.group && higher.num > key.num && registered-earlier < lateRegistration {
+			if higher.group == key.group && higher.num > key.num && registered-earlier < late {
 				key.time = min(key.time, earlier)
 			}
 		}

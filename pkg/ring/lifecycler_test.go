@@ -1739,11 +1739,11 @@ func TestLifecyclerConfig_ValidateTokensGeneratorOptions(t *testing.T) {
 		err                       error
 	}{
 		{strategy: "Minimize-Spread", noWait: true, joinAfter: 2 * time.Second},
-		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: 61 * time.Second},
+		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: time.Second + time.Millisecond},
 		{strategy: "random", noWait: true, joinAfter: 2 * time.Second, err: errNoWaitNeedsMinimizeSpread},
 		{strategy: "minimize-spread", noWait: true, joinAfter: time.Second, err: errNoWaitNeedsJoinAfter},
-		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: 60 * time.Second, err: errNoWaitNeedsJoinAfter},
-		{strategy: "minimize-spread", orderByInstanceID: true, joinAfter: 61 * time.Second, err: errOrderByInstanceIDNeedsNoWait},
+		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: time.Second, err: errNoWaitNeedsJoinAfter},
+		{strategy: "minimize-spread", orderByInstanceID: true, joinAfter: 2 * time.Second, err: errOrderByInstanceIDNeedsNoWait},
 	} {
 		cfg := LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: tc.strategy, TokensGeneratorNoWait: tc.noWait, TokensGeneratorOrderByInstanceID: tc.orderByInstanceID, JoinAfter: tc.joinAfter}
 		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
@@ -1751,18 +1751,20 @@ func TestLifecyclerConfig_ValidateTokensGeneratorOptions(t *testing.T) {
 }
 
 func TestNewLifecycler_TokensGenerator(t *testing.T) {
+	const joinAfter = 4 * time.Second
 	for _, tc := range []struct {
 		id                        string
 		noWait, orderByInstanceID bool
 		expected                  TokenGenerator
 	}{
 		{id: "ing", expected: NewMinimizeSpreadTokenGenerator()},
-		{id: "ing", noWait: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(false)},
-		{id: "ing-1", noWait: true, orderByInstanceID: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(true)},
+		{id: "ing", noWait: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(false, joinAfter)},
+		{id: "ing-1", noWait: true, orderByInstanceID: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(true, joinAfter)},
 		{id: "ing", noWait: true, orderByInstanceID: true}, // The ID does not end in an ordinal.
 	} {
 		cfg := testLifecyclerConfig(Config{}, tc.id)
 		cfg.RingConfig.KVStore.Store = "inmemory"
+		cfg.JoinAfter = joinAfter
 		cfg.TokensGeneratorStrategy = minimizeSpreadTokenStrategy
 		cfg.TokensGeneratorNoWait = tc.noWait
 		cfg.TokensGeneratorOrderByInstanceID = tc.orderByInstanceID

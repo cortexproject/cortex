@@ -13,6 +13,14 @@ import (
 
 const noWaitNumTokens = 512
 
+// The join-after period of the generators in these tests. With the order of the instance IDs, an
+// instance is late when it registers lateRegistration seconds or more after a higher ordinal: half of
+// the join-after period, rounded down.
+const (
+	noWaitJoinAfter  = 75 * time.Second
+	lateRegistration = int64(37)
+)
+
 var noWaitZones = []string{"zone-a", "zone-b", "zone-c"}
 
 func noWaitID(zone string, n int) string {
@@ -24,7 +32,7 @@ func noWaitID(zone string, n int) string {
 // a shuffled order, so the order of registration has ties and is not the order of the ordinals.
 func noWaitRing(old, batch int, seed int64) (*Desc, []string) {
 	d := NewDesc()
-	g := NewMinimizeSpreadNoWaitTokenGenerator(false)
+	g := NewMinimizeSpreadNoWaitTokenGenerator(false, noWaitJoinAfter)
 	registered := time.Unix(1_700_000_000, 0)
 	for n := range old {
 		for _, zone := range noWaitZones {
@@ -49,7 +57,7 @@ func noWaitRing(old, batch int, seed int64) (*Desc, []string) {
 
 // joinAll lets the instances take their tokens in the given order and returns the tokens of each.
 func joinAll(t *testing.T, d *Desc, ids []string, order []int, byInstanceID bool) map[string][]uint32 {
-	g := NewMinimizeSpreadNoWaitTokenGenerator(byInstanceID)
+	g := NewMinimizeSpreadNoWaitTokenGenerator(byInstanceID, noWaitJoinAfter)
 	tokens := map[string][]uint32{}
 	for _, n := range order {
 		id := ids[n]
@@ -96,7 +104,7 @@ func joinOneByOne(d *Desc, ids []string, byInstanceID bool) map[string][]uint32 
 	tokens := map[string][]uint32{}
 	for _, zone := range noWaitZones {
 		inZone := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return d.Ingesters[id].Zone != zone })
-		slices.SortFunc(inZone, newJoinOrder(d, zone, byInstanceID).compare)
+		slices.SortFunc(inZone, newJoinOrder(d, zone, byInstanceID, lateRegistration).compare)
 		for _, id := range inZone {
 			instance := d.Ingesters[id]
 			serial.Ingesters[id] = instance
@@ -136,7 +144,7 @@ func TestMinimizeSpreadNoWaitTokenGenerator_SameTokensAsJoiningOneByOne(t *testi
 func TestMinimizeSpreadNoWaitTokenGenerator_TakesMoreTokens(t *testing.T) {
 	const old, zone = 10, "zone-a"
 	d, _ := noWaitRing(old, 0, 1)
-	g := NewMinimizeSpreadNoWaitTokenGenerator(true)
+	g := NewMinimizeSpreadNoWaitTokenGenerator(true, noWaitJoinAfter)
 	ahead, me, behind := noWaitID(zone, old), noWaitID(zone, old+1), noWaitID(zone, old+2)
 	registered := time.Unix(1_700_001_000, 0)
 	d.AddIngester(ahead, ahead, zone, []uint32{}, PENDING, registered)
@@ -167,7 +175,7 @@ func TestMinimizeSpreadNoWaitTokenGenerator_TakesMoreTokens(t *testing.T) {
 // that it gave up, and it places the new ones against every instance of its zone.
 func TestMinimizeSpreadNoWaitTokenGenerator_RenewalTakesNewTokens(t *testing.T) {
 	const id, zone = "ingester-0", "zone-a"
-	g := NewMinimizeSpreadNoWaitTokenGenerator(false)
+	g := NewMinimizeSpreadNoWaitTokenGenerator(false, noWaitJoinAfter)
 	d := NewDesc()
 	d.AddIngester(id, id, zone, []uint32{}, ACTIVE, time.Now())
 	tokens := g.GenerateTokens(d, id, zone, 8, true, false)
@@ -191,7 +199,7 @@ func TestMinimizeSpreadNoWaitTokenGenerator_InstanceNotInRing(t *testing.T) {
 	const zone = "zone-a"
 	d, _ := noWaitRing(5, 0, 1)
 	id := noWaitID(zone, 5)
-	g := NewMinimizeSpreadNoWaitTokenGenerator(true)
+	g := NewMinimizeSpreadNoWaitTokenGenerator(true, noWaitJoinAfter)
 	require.NotEqual(t, g.GenerateTokens(NewDesc(), id, zone, 4, false, false), g.GenerateTokens(NewDesc(), id, zone, 4, false, false))
 
 	d.AddIngester(id, id, zone, g.GenerateTokens(d, id, zone, noWaitNumTokens, false, false), ACTIVE, time.Now())
@@ -255,7 +263,13 @@ func TestMinimizeSpreadNoWaitTokenGenerator_OrderByInstanceIDLateInstance(t *tes
 			d.Ingesters[id] = instance
 		}
 	}
-	require.Equal(t, joinAll(t, withoutLate, ids, onTime, true), joinAll(t, d, ids, onTime, true))
+	// With twice the join-after period the instance is not late, so the next ordinal takes other tokens.
+	next := ids[1]
+	longer := NewMinimizeSpreadNoWaitTokenGenerator(true, 2*noWaitJoinAfter).GenerateTokens(d, next, d.Ingesters[next].Zone, noWaitNumTokens, false, false)
+
+	got := joinAll(t, d, ids, onTime, true)
+	require.Equal(t, joinAll(t, withoutLate, ids, onTime, true), got)
+	require.NotEqual(t, got[next], longer)
 	joinAll(t, d, ids, []int{0, batch, 2 * batch}, true)
 	require.Less(t, maxShareError(d), 0.01)
 }
@@ -270,16 +284,24 @@ func TestJoinOrder(t *testing.T) {
 	add("ingester-06", 2) // Padded, so it has no ordinal.
 	add("ingester-5", 3)
 	add("ingester-10", 3)                 // The same second as ingester-5: the ID breaks the tie in the order of registration.
-	add("ingester-3", 3+lateRegistration) // Late for ingester-5 and ingester-7.
-	add("ingester-2", 4+lateRegistration) // Late for them too, but not for ingester-3.
+	add("ingester-4", 2+lateRegistration) // One second short of late for ingester-5 and ingester-10.
+	add("ingester-3", 3+lateRegistration) // Late for ingester-5, ingester-7 and ingester-10.
+	add("ingester-2", 4+lateRegistration) // Late for them too, but not for ingester-3 and ingester-4.
 
+	// The generator works out the late period from the join-after period.
+	late := NewMinimizeSpreadNoWaitTokenGenerator(true, noWaitJoinAfter).(*MinimizeSpreadTokenGenerator).late
 	sorted := func(byInstanceID bool) []string {
 		ids := slices.Collect(maps.Keys(d.Ingesters))
-		slices.SortFunc(ids, newJoinOrder(d, "zone-a", byInstanceID).compare)
+		slices.SortFunc(ids, newJoinOrder(d, "zone-a", byInstanceID, late).compare)
 		return ids
 	}
-	require.Equal(t, []string{"other-9", "ingester-7", "ingester-06", "ingester-10", "ingester-5", "ingester-3", "ingester-2"}, sorted(false))
-	require.Equal(t, []string{"other-9", "ingester-5", "ingester-7", "ingester-06", "ingester-10", "ingester-2", "ingester-3"}, sorted(true))
+	require.Equal(t, []string{"other-9", "ingester-7", "ingester-06", "ingester-10", "ingester-5", "ingester-4", "ingester-3", "ingester-2"}, sorted(false))
+	require.Equal(t, []string{"other-9", "ingester-5", "ingester-7", "ingester-06", "ingester-4", "ingester-10", "ingester-2", "ingester-3"}, sorted(true))
+
+	// With a join-after period of 3.9s the late period is 1s: only ingester-5 and ingester-10, in the same
+	// second, go in the order of the ordinal.
+	late = NewMinimizeSpreadNoWaitTokenGenerator(true, 3900*time.Millisecond).(*MinimizeSpreadTokenGenerator).late
+	require.Equal(t, []string{"other-9", "ingester-7", "ingester-06", "ingester-5", "ingester-10", "ingester-4", "ingester-3", "ingester-2"}, sorted(true))
 }
 
 func TestInstanceOrdinal(t *testing.T) {

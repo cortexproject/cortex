@@ -1731,30 +1731,31 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 	})
 }
 
-func TestLifecyclerConfig_ValidateTokensGeneratorNoWait(t *testing.T) {
+func TestLifecyclerConfig_ValidateMinimizeSpreadOrdinalStrategy(t *testing.T) {
 	for _, tc := range []struct {
 		strategy, id string
-		noWait       bool
 		err          error
 	}{
 		{strategy: "minimize-spread", id: "ingester"},
-		{strategy: "Minimize-Spread", id: "ingester-zone-a-12", noWait: true},
-		{strategy: "random", id: "ingester-zone-a-12", noWait: true, err: errNoWaitNeedsMinimizeSpread},
-		{strategy: "minimize-spread", id: "ingester", noWait: true, err: errNoWaitNeedsOrdinal},
+		{strategy: "Minimize-Spread-Ordinal", id: "ingester-zone-a-12"},
+		{strategy: "minimize-spread-ordinal", id: "ingester", err: errOrdinalStrategyNeedsOrdinal},
 	} {
-		cfg := LifecyclerConfig{ID: tc.id, NumTokens: 1, TokensGeneratorStrategy: tc.strategy, TokensGeneratorNoWait: tc.noWait}
+		cfg := LifecyclerConfig{ID: tc.id, NumTokens: 1, TokensGeneratorStrategy: tc.strategy}
 		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
 	}
 }
 
 func TestNewLifecycler_TokensGenerator(t *testing.T) {
-	for noWait, expected := range map[bool]TokenGenerator{false: NewMinimizeSpreadTokenGenerator(), true: NewMinimizeSpreadNoWaitTokenGenerator()} {
+	for strategy, expected := range map[string]TokenGenerator{
+		"random":                  NewRandomTokenGenerator(),
+		"Minimize-Spread":         NewMinimizeSpreadTokenGenerator(),
+		"Minimize-Spread-Ordinal": NewMinimizeSpreadOrdinalTokenGenerator(),
+	} {
 		cfg := testLifecyclerConfig(Config{}, "ing-1")
 		cfg.RingConfig.KVStore.Store = "inmemory"
-		cfg.TokensGeneratorStrategy = minimizeSpreadTokenStrategy
-		cfg.TokensGeneratorNoWait = noWait
+		cfg.TokensGeneratorStrategy = strategy
 		l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
 		require.NoError(t, err)
-		require.Equal(t, expected, l.tg)
+		require.Equal(t, expected, l.tg, strategy)
 	}
 }

@@ -16,12 +16,13 @@ import (
 const (
 	maxTokenValue = math.MaxUint32
 
-	minimizeSpreadTokenStrategy = "minimize-spread"
-	randomTokenStrategy         = "random"
+	minimizeSpreadTokenStrategy        = "minimize-spread"
+	minimizeSpreadOrdinalTokenStrategy = "minimize-spread-ordinal"
+	randomTokenStrategy                = "random"
 )
 
 var (
-	supportedTokenStrategy = []string{strings.ToLower(randomTokenStrategy), strings.ToLower(minimizeSpreadTokenStrategy)}
+	supportedTokenStrategy = []string{strings.ToLower(randomTokenStrategy), strings.ToLower(minimizeSpreadTokenStrategy), strings.ToLower(minimizeSpreadOrdinalTokenStrategy)}
 )
 
 type TokenGenerator interface {
@@ -81,8 +82,8 @@ func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numToken
 type MinimizeSpreadTokenGenerator struct {
 	innerGenerator TokenGenerator
 
-	// See NewMinimizeSpreadNoWaitTokenGenerator.
-	noWait bool
+	// See NewMinimizeSpreadOrdinalTokenGenerator.
+	byOrdinal bool
 }
 
 func NewMinimizeSpreadTokenGenerator() TokenGenerator {
@@ -91,7 +92,7 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 	}
 }
 
-// NewMinimizeSpreadNoWaitTokenGenerator returns a minimize spread generator that never asks an instance
+// NewMinimizeSpreadOrdinalTokenGenerator returns a minimize spread generator that never asks an instance
 // to wait. It is for instances whose IDs differ only in the ordinal at the end, such as the pods of a
 // StatefulSet. An instance that joins first works out the tokens of every lower ordinal that has none,
 // whether that instance is in the ring or not, and then its own. It places each of them against the
@@ -103,10 +104,10 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 // This needs three things. The instances of a zone differ only in the ordinal, and the ordinals start at
 // 0 and have no gaps: the others leave room for a lower ordinal that never joins. They all use this
 // generator with the same number of tokens. And an instance that has tokens keeps them while others join.
-func NewMinimizeSpreadNoWaitTokenGenerator() TokenGenerator {
+func NewMinimizeSpreadOrdinalTokenGenerator() TokenGenerator {
 	return &MinimizeSpreadTokenGenerator{
 		innerGenerator: &RandomTokenGenerator{seedFromID: true},
-		noWait:         true,
+		byOrdinal:      true,
 	}
 }
 
@@ -118,9 +119,9 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 		return []uint32{}
 	}
 
-	// With noWait, an instance without tokens joins. A renewal (ignoreReadOnly) and an instance that takes
-	// more tokens use the ring as it is.
-	join := g.noWait && !ignoreReadOnly && len(ring.Ingesters[id].Tokens) == 0
+	// With byOrdinal, an instance without tokens joins. A renewal (ignoreReadOnly) and an instance that
+	// takes more tokens use the ring as it is.
+	join := g.byOrdinal && !ignoreReadOnly && len(ring.Ingesters[id].Tokens) == 0
 	if prefix, ordinal, ok := instanceOrdinal(id); join && ok {
 		// Work out the tokens of each lower ordinal that has none, lowest first, on a copy of the ring.
 		ingesters := make(map[string]InstanceDesc, len(ring.Ingesters))
@@ -141,7 +142,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 }
 
 // generateTokens takes the tokens of id from the ring as it is. An instance that joins (see
-// NewMinimizeSpreadNoWaitTokenGenerator) places its tokens against the lower ordinals only, so its tokens
+// NewMinimizeSpreadOrdinalTokenGenerator) places its tokens against the lower ordinals only, so its tokens
 // do not depend on which higher ordinals have theirs already. Those tokens still count as used.
 func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool, join bool) []uint32 {
 	prefix, ordinal, _ := instanceOrdinal(id)
@@ -175,8 +176,8 @@ func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone strin
 		// Do not add the current instance on the tokensPerInstanceWithDistance map as it will be used to create the heap
 		// to calculate from what instance we should take ownership
 		if i != id {
-			// With noWait, no instance waits for one without tokens.
-			if g.noWait && len(instance.Tokens) == 0 {
+			// With byOrdinal, no instance waits for one without tokens.
+			if g.byOrdinal && len(instance.Tokens) == 0 {
 				continue
 			}
 

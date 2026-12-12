@@ -1,7 +1,6 @@
 package ring
 
 import (
-	"cmp"
 	"container/heap"
 	"hash/fnv"
 	"maps"
@@ -34,8 +33,8 @@ type TokenGenerator interface {
 }
 
 type RandomTokenGenerator struct {
-	// seedFromID makes the tokens of a registered instance a function of its ID and the tokens in the
-	// ring, so every instance works out the same tokens for it. A renewal (ignoreReadOnly) stays random.
+	// seedFromID makes the tokens of an instance a function of its ID and the tokens in the ring, so
+	// every instance works out the same tokens for it. A renewal (ignoreReadOnly) stays random.
 	seedFromID bool
 }
 
@@ -50,7 +49,7 @@ func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numToken
 
 	takenTokens := ring.GetTokens()
 	seed := time.Now().UnixNano()
-	if _, registered := ring.Ingesters[id]; g.seedFromID && registered && !ignoreReadOnly {
+	if g.seedFromID && !ignoreReadOnly {
 		h := fnv.New64a()
 		_, _ = h.Write([]byte(id))
 		seed = int64(h.Sum64())
@@ -83,9 +82,7 @@ type MinimizeSpreadTokenGenerator struct {
 	innerGenerator TokenGenerator
 
 	// See NewMinimizeSpreadNoWaitTokenGenerator.
-	noWait            bool
-	orderByInstanceID bool
-	late              int64
+	noWait bool
 }
 
 func NewMinimizeSpreadTokenGenerator() TokenGenerator {
@@ -95,32 +92,21 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 }
 
 // NewMinimizeSpreadNoWaitTokenGenerator returns a minimize spread generator that never asks an instance
-// to wait. An instance first works out the tokens of the instances of its zone that are ahead of it and
-// have none, and then its own, so taking tokens costs one generation for each of those instances. Every
-// instance works out the same tokens for the same instance, so the instances get the tokens that they
-// would get by joining one after the other, unless another zone takes one of those tokens in between.
-// With orderByInstanceID, the order is by ordinal instead of by registration (see newJoinOrder).
+// to wait. It is for instances whose IDs differ only in the ordinal at the end, such as the pods of a
+// StatefulSet. An instance that joins first works out the tokens of every lower ordinal that has none,
+// whether that instance is in the ring or not, and then its own. It places each of them against the
+// lower ordinals only. The tokens of an instance then do not depend on when it joins, and every instance
+// works out the same tokens for it. The instances can join at the same time and in any order, and they
+// get the tokens that they would get by joining one after the other in the order of the ordinals.
+// Taking tokens costs one generation for each lower ordinal without tokens.
 //
-// An instance takes its tokens joinAfter after it registers, or later. With orderByInstanceID, an
-// instance whose registration time is half of joinAfter or more after that of a higher ordinal goes
-// behind it, because the higher ordinal may take its tokens before it sees that registration. The half
-// is in whole seconds, rounded down, as the registration times are. The registration of a lower ordinal
-// then has the other half of joinAfter or more to reach the higher one. With a joinAfter under 4s, only
-// the instances of the same second go in the order of the ordinal, and under 2s a registration has
-// joinAfter less 1s, as without orderByInstanceID.
-//
-// This needs three things. The instances that join together use this generator with the same order, the
-// same joinAfter and the same number of tokens. An instance sees every instance ahead of it when it
-// takes its tokens, for which LifecyclerConfig.Validate requires a join-after period. And the instances
-// of the zone that have tokens are ahead of the ones that join and stay as they are until those have
-// their tokens: none leaves the ring, changes its tokens, or gets a new registration time, as a change
-// from READONLY to ACTIVE gives it.
-func NewMinimizeSpreadNoWaitTokenGenerator(orderByInstanceID bool, joinAfter time.Duration) TokenGenerator {
+// This needs three things. The instances of a zone differ only in the ordinal, and the ordinals start at
+// 0 and have no gaps: the others leave room for a lower ordinal that never joins. They all use this
+// generator with the same number of tokens. And an instance that has tokens keeps them while others join.
+func NewMinimizeSpreadNoWaitTokenGenerator() TokenGenerator {
 	return &MinimizeSpreadTokenGenerator{
-		innerGenerator:    &RandomTokenGenerator{seedFromID: true},
-		noWait:            true,
-		orderByInstanceID: orderByInstanceID,
-		late:              int64(joinAfter / (2 * time.Second)),
+		innerGenerator: &RandomTokenGenerator{seedFromID: true},
+		noWait:         true,
 	}
 }
 
@@ -131,37 +117,34 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 	if numTokens <= 0 {
 		return []uint32{}
 	}
-	if !g.noWait {
-		return g.generateTokens(ring, id, zone, numTokens, force, ignoreReadOnly, nil)
-	}
 
-	// With noWait, first work out the tokens of the instances ahead of id that have none, in the join
-	// order. Each one takes all its tokens in one call, as it does when it joins.
-	order := newJoinOrder(ring, zone, g.orderByInstanceID, g.late)
-	var tokenless []string
-	for i, instance := range ring.Ingesters {
-		if instance.Zone == zone && len(instance.Tokens) == 0 && order.before(i, id) {
-			tokenless = append(tokenless, i)
+	// With noWait, an instance without tokens joins. A renewal (ignoreReadOnly) and an instance that takes
+	// more tokens use the ring as it is.
+	join := g.noWait && !ignoreReadOnly && len(ring.Ingesters[id].Tokens) == 0
+	if prefix, ordinal, ok := instanceOrdinal(id); join && ok {
+		// Work out the tokens of each lower ordinal that has none, lowest first, on a copy of the ring.
+		ingesters := make(map[string]InstanceDesc, len(ring.Ingesters))
+		maps.Copy(ingesters, ring.Ingesters)
+		ring = &Desc{Ingesters: ingesters}
+		for n := range ordinal {
+			lower := prefix + strconv.Itoa(n)
+			instance := ingesters[lower]
+			if len(instance.Tokens) > 0 {
+				continue
+			}
+			instance.Zone = zone
+			instance.Tokens = g.generateTokens(ring, lower, zone, numTokens, false, false, true)
+			ingesters[lower] = instance
 		}
 	}
-	slices.SortFunc(tokenless, order.compare)
-	total := numTokens + len(ring.Ingesters[id].Tokens)
-	ring = &Desc{Ingesters: maps.Clone(ring.Ingesters)}
-	for _, a := range tokenless {
-		ahead := ring.Ingesters[a]
-		ahead.Tokens = g.generateTokens(ring, a, zone, total, false, false, order)
-		ring.Ingesters[a] = ahead
-	}
-	return g.generateTokens(ring, id, zone, numTokens, force, ignoreReadOnly, order)
+	return g.generateTokens(ring, id, zone, numTokens, force, ignoreReadOnly, join)
 }
 
-// generateTokens takes the tokens of id from the ring as it is. With noWait, an instance that joins
-// places its tokens against the instances ahead of it only, so its tokens do not depend on when it reads
-// the ring. The tokens of the instances behind it still count as used. A renewal (ignoreReadOnly) is not
-// a join.
-func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool, order joinOrder) []uint32 {
-	me, registered := ring.Ingesters[id]
-	first := g.noWait && !ignoreReadOnly && registered && len(me.Tokens) == 0
+// generateTokens takes the tokens of id from the ring as it is. An instance that joins (see
+// NewMinimizeSpreadNoWaitTokenGenerator) places its tokens against the lower ordinals only, so its tokens
+// do not depend on which higher ordinals have theirs already. Those tokens still count as used.
+func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool, join bool) []uint32 {
+	prefix, ordinal, _ := instanceOrdinal(id)
 
 	r := make([]uint32, 0, numTokens)
 	usedTokens := map[uint32]string{}
@@ -183,7 +166,7 @@ func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone strin
 			continue
 		}
 
-		if first && !order.before(i, id) {
+		if p, n, ok := instanceOrdinal(i); join && ok && p == prefix && n > ordinal {
 			continue
 		}
 
@@ -192,7 +175,7 @@ func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone strin
 		// Do not add the current instance on the tokensPerInstanceWithDistance map as it will be used to create the heap
 		// to calculate from what instance we should take ownership
 		if i != id {
-			// With noWait, the instances ahead have their tokens, so one without tokens is behind.
+			// With noWait, no instance waits for one without tokens.
 			if g.noWait && len(instance.Tokens) == 0 {
 				continue
 			}
@@ -401,59 +384,6 @@ func findFirst(n int, f func(int) bool) int {
 		}
 	}
 	return n
-}
-
-// joinOrder holds the sort key of each instance of a zone. The instances take their tokens in key order.
-type joinOrder map[string]orderKey
-
-type orderKey struct {
-	time  int64
-	group string
-	num   int
-}
-
-// newJoinOrder orders the instances of a zone by their registration, and the instance ID breaks a tie.
-//
-// With byInstanceID, the instances whose IDs share a prefix and end in an ordinal, such as the pods of a
-// StatefulSet, go in the order of the ordinal. The time of an instance is the earliest registration among
-// its own and those of the higher ordinals that registered less than late seconds before it. The
-// instances go in the order of this time, and of the ordinal within the same time.
-func newJoinOrder(ring *Desc, zone string, byInstanceID bool, late int64) joinOrder {
-	order := joinOrder{}
-	for id, instance := range ring.Ingesters {
-		if instance.Zone != zone {
-			continue
-		}
-		key := orderKey{time: instance.RegisteredTimestamp, group: id, num: -1}
-		if prefix, num, ok := instanceOrdinal(id); byInstanceID && ok {
-			key.group, key.num = prefix, num
-		}
-		order[id] = key
-	}
-	if !byInstanceID {
-		return order
-	}
-	for id, key := range order {
-		registered := ring.Ingesters[id].RegisteredTimestamp
-		for other, higher := range order {
-			earlier := ring.Ingesters[other].RegisteredTimestamp
-			if higher.group == key.group && higher.num > key.num && registered-earlier < late {
-				key.time = min(key.time, earlier)
-			}
-		}
-		order[id] = key
-	}
-	return order
-}
-
-func (o joinOrder) compare(a, b string) int {
-	ka, kb := o[a], o[b]
-	return cmp.Or(cmp.Compare(ka.time, kb.time), cmp.Compare(ka.group, kb.group), cmp.Compare(ka.num, kb.num))
-}
-
-// before returns true if the instance a takes its tokens before the instance b.
-func (o joinOrder) before(a, b string) bool {
-	return o.compare(a, b) < 0
 }
 
 // instanceOrdinal splits an ID such as "ingester-zone-a-12" into the prefix "ingester-zone-a-" and the

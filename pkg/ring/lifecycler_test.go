@@ -1731,49 +1731,30 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 	})
 }
 
-func TestLifecyclerConfig_ValidateTokensGeneratorOptions(t *testing.T) {
+func TestLifecyclerConfig_ValidateTokensGeneratorNoWait(t *testing.T) {
 	for _, tc := range []struct {
-		strategy                  string
-		noWait, orderByInstanceID bool
-		joinAfter                 time.Duration
-		err                       error
+		strategy, id string
+		noWait       bool
+		err          error
 	}{
-		{strategy: "Minimize-Spread", noWait: true, joinAfter: 2 * time.Second},
-		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: time.Second + time.Millisecond},
-		{strategy: "random", noWait: true, joinAfter: 2 * time.Second, err: errNoWaitNeedsMinimizeSpread},
-		{strategy: "minimize-spread", noWait: true, joinAfter: time.Second, err: errNoWaitNeedsJoinAfter},
-		{strategy: "minimize-spread", noWait: true, orderByInstanceID: true, joinAfter: time.Second, err: errNoWaitNeedsJoinAfter},
-		{strategy: "minimize-spread", orderByInstanceID: true, joinAfter: 2 * time.Second, err: errOrderByInstanceIDNeedsNoWait},
+		{strategy: "minimize-spread", id: "ingester"},
+		{strategy: "Minimize-Spread", id: "ingester-zone-a-12", noWait: true},
+		{strategy: "random", id: "ingester-zone-a-12", noWait: true, err: errNoWaitNeedsMinimizeSpread},
+		{strategy: "minimize-spread", id: "ingester", noWait: true, err: errNoWaitNeedsOrdinal},
 	} {
-		cfg := LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: tc.strategy, TokensGeneratorNoWait: tc.noWait, TokensGeneratorOrderByInstanceID: tc.orderByInstanceID, JoinAfter: tc.joinAfter}
+		cfg := LifecyclerConfig{ID: tc.id, NumTokens: 1, TokensGeneratorStrategy: tc.strategy, TokensGeneratorNoWait: tc.noWait}
 		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
 	}
 }
 
 func TestNewLifecycler_TokensGenerator(t *testing.T) {
-	const joinAfter = 4 * time.Second
-	for _, tc := range []struct {
-		id                        string
-		noWait, orderByInstanceID bool
-		expected                  TokenGenerator
-	}{
-		{id: "ing", expected: NewMinimizeSpreadTokenGenerator()},
-		{id: "ing", noWait: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(false, joinAfter)},
-		{id: "ing-1", noWait: true, orderByInstanceID: true, expected: NewMinimizeSpreadNoWaitTokenGenerator(true, joinAfter)},
-		{id: "ing", noWait: true, orderByInstanceID: true}, // The ID does not end in an ordinal.
-	} {
-		cfg := testLifecyclerConfig(Config{}, tc.id)
+	for noWait, expected := range map[bool]TokenGenerator{false: NewMinimizeSpreadTokenGenerator(), true: NewMinimizeSpreadNoWaitTokenGenerator()} {
+		cfg := testLifecyclerConfig(Config{}, "ing-1")
 		cfg.RingConfig.KVStore.Store = "inmemory"
-		cfg.JoinAfter = joinAfter
 		cfg.TokensGeneratorStrategy = minimizeSpreadTokenStrategy
-		cfg.TokensGeneratorNoWait = tc.noWait
-		cfg.TokensGeneratorOrderByInstanceID = tc.orderByInstanceID
+		cfg.TokensGeneratorNoWait = noWait
 		l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
-		if tc.expected == nil {
-			require.ErrorContains(t, err, "does not end in", "%+v", tc)
-			continue
-		}
 		require.NoError(t, err)
-		require.Equal(t, tc.expected, l.tg, "%+v", tc)
+		require.Equal(t, expected, l.tg)
 	}
 }

@@ -200,6 +200,11 @@ type Limits interface {
 	// in the Alertmanager receivers for the given user.
 	AlertmanagerReceiversBlockPrivateAddresses(user string) bool
 
+	// AlertmanagerReceiversTenantHeaderEnabled returns true if the user's webhooks carry the
+	// X-Scope-OrgID header set to the user ID, and no integration sends that header from the
+	// user's config. It is read for each notification.
+	AlertmanagerReceiversTenantHeaderEnabled(user string) bool
+
 	// NotificationRateLimit methods return limit used by rate-limiter for given integration.
 	// If set to 0, no notifications are allowed.
 	// rate.Inf = all notifications are allowed.

@@ -2,6 +2,7 @@ package ruler
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -60,8 +61,10 @@ func newRulerNotifier(o *notifier.Options, nameValidationScheme model.Validation
 func (rn *rulerNotifier) run() {
 	rn.wg.Add(2)
 	go func() {
-		if err := rn.sdManager.Run(); err != nil {
-			level.Error(rn.logger).Log("msg", "error starting notifier discovery manager", "err", err)
+		// Run returns only after stop() calls sdCancel(), and then always returns
+		// context.Canceled. That is a normal shutdown, not an error.
+		if err := rn.sdManager.Run(); err != nil && !errors.Is(err, context.Canceled) {
+			level.Error(rn.logger).Log("msg", "notifier discovery manager stopped with error", "err", err)
 		}
 		rn.wg.Done()
 	}()

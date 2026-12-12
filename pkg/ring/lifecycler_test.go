@@ -1730,3 +1730,32 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 		return check(instance)
 	})
 }
+
+func TestLifecyclerConfig_ValidateMinimizeSpreadOrdinalStrategy(t *testing.T) {
+	for _, tc := range []struct {
+		strategy, id string
+		err          error
+	}{
+		{strategy: "minimize-spread", id: "ingester"},
+		{strategy: "Minimize-Spread-Ordinal", id: "ingester-zone-a-12"},
+		{strategy: "minimize-spread-ordinal", id: "ingester", err: errOrdinalStrategyNeedsOrdinal},
+	} {
+		cfg := LifecyclerConfig{ID: tc.id, NumTokens: 1, TokensGeneratorStrategy: tc.strategy}
+		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
+	}
+}
+
+func TestNewLifecycler_TokensGenerator(t *testing.T) {
+	for strategy, expected := range map[string]TokenGenerator{
+		"random":                  NewRandomTokenGenerator(),
+		"Minimize-Spread":         NewMinimizeSpreadTokenGenerator(),
+		"Minimize-Spread-Ordinal": NewMinimizeSpreadOrdinalTokenGenerator(),
+	} {
+		cfg := testLifecyclerConfig(Config{}, "ing-1")
+		cfg.RingConfig.KVStore.Store = "inmemory"
+		cfg.TokensGeneratorStrategy = strategy
+		l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, l.tg, strategy)
+	}
+}

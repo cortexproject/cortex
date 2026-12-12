@@ -4134,7 +4134,21 @@ lifecycler:
   [num_tokens: <int> | default = 128]
 
   # EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values:
-  # random,minimize-spread
+  # random,minimize-spread,minimize-spread-ordinal. With minimize-spread, an
+  # instance waits until the instances of its zone that registered before it
+  # have tokens. With minimize-spread-ordinal, it does not wait. The instance ID
+  # must end in a '-' and an ordinal, as the pod name of a StatefulSet does
+  # (ingester-zone-a-12). An instance first works out the tokens of every lower
+  # ordinal that has no tokens, whether that instance is in the ring or not, and
+  # then its own. Every instance works out the same tokens for the same ordinal,
+  # so the instances can join at the same time and in any order, and they get
+  # the tokens of joining one after the other in the order of the ordinals. The
+  # instances of a zone must differ only in the ordinal, with ordinals that
+  # start at 0 and have no gaps, and must all use this strategy with the same
+  # num-tokens. An instance that has tokens must keep them while others join. An
+  # instance does this work inside its update of the ring, so with a KV store
+  # that retries an update when another instance changed the ring in between, a
+  # large batch can fail to join.
   # CLI flag: -ingester.tokens-generator-strategy
   [tokens_generator_strategy: <string> | default = "random"]
 

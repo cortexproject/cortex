@@ -59,12 +59,18 @@ type runtimeConfigLoader struct {
 func (l runtimeConfigLoader) load(r io.Reader) (any, error) {
 	var overrides = &RuntimeConfigValues{}
 
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
+	// The raw bytes are only needed to layer tenant overrides on top of the default tenant.
+	var data []byte
+	defaultTenantID := l.cfg.RuntimeConfig.DefaultTenantID
+	if defaultTenantID != "" {
+		var err error
+		if data, err = readAllExact(r); err != nil {
+			return nil, err
+		}
+		r = bytes.NewReader(data)
 	}
 
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder := yaml.NewDecoder(r)
 	decoder.SetStrict(true)
 
 	// Decode the first document. An empty document (EOF) is OK.
@@ -77,7 +83,7 @@ func (l runtimeConfigLoader) load(r io.Reader) (any, error) {
 		return nil, errMultipleDocuments
 	}
 
-	if err := layerOnDefaultTenant(data, overrides, l.cfg.RuntimeConfig.DefaultTenantID); err != nil {
+	if err := layerOnDefaultTenant(data, overrides, defaultTenantID); err != nil {
 		return nil, err
 	}
 
@@ -100,6 +106,21 @@ func (l runtimeConfigLoader) load(r io.Reader) (any, error) {
 	}
 
 	return overrides, nil
+}
+
+// readAllExact reads r fully. When r reports its remaining length, as the
+// *bytes.Reader passed by the runtime config manager does, it allocates the
+// buffer once with the exact size instead of growing it like io.ReadAll.
+func readAllExact(r io.Reader) ([]byte, error) {
+	lr, ok := r.(interface{ Len() int })
+	if !ok {
+		return io.ReadAll(r)
+	}
+	data := make([]byte, lr.Len())
+	if _, err := io.ReadFull(r, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // layerOnDefaultTenant re-decodes every per-tenant override on top of the

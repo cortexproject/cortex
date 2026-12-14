@@ -117,7 +117,7 @@ var (
 	errLabelsOutOfOrder = errors.New("labels out of order")
 	errTsdbShipping     = errors.New("tsdb is in state activeShipping")
 
-	errPartitionRingNeedsTokensFile = errors.New("the partition ring requires -ingester.tokens-file-path unless -ingester.partition-ring.partition-from-instance-id is set: the file is the only record of which partition an instance owns once the ring forgets it")
+	errPartitionRingNeedsTokensFile = errors.New("the partition ring requires -ingester.tokens-file-path unless -ingester.partition-ring.partition-id is set: the file is the only record of which partition an instance owns once the ring forgets it")
 
 	errPartitionRingNeedsKeepOnShutdown = errors.New("the partition ring requires -ingester.unregister-on-shutdown=false: a member removed on a clean stop takes its zone out of its partition, so restarting a whole zone leaves no partition taking writes")
 
@@ -133,14 +133,14 @@ var (
 // PartitionRingConfig configures whether this process uses the partition ring
 // in place of the ingester ring.
 type PartitionRingConfig struct {
-	Enabled                 bool `yaml:"enabled"`
-	PartitionFromInstanceID bool `yaml:"partition_from_instance_id"`
+	Enabled     bool   `yaml:"enabled"`
+	PartitionID string `yaml:"partition_id"`
 }
 
 // RegisterFlags adds the flags required to config this to the given FlagSet
 func (cfg *PartitionRingConfig) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.Enabled, "ingester.partition-ring.enabled", false, "Experimental: Make the distributor, querier and ingester use the partition ring, where tokens belong to partitions of one ingester per zone, instead of the ingester ring. The ingesters must run in exactly as many zones as the replication factor, and an ingester in an extra zone refuses to start. The partition ring's DynamoDB items never expire, whatever -dynamodb.ttl-time the ingester ring is given, so an ingester stopped without being forgotten stays in the partition ring.")
-	f.BoolVar(&cfg.PartitionFromInstanceID, "ingester.partition-ring.partition-from-instance-id", false, "Experimental: With -ingester.partition-ring.enabled, each ingester owns the partition numbered by the ordinal at the end of its instance ID, so ingester-zone-a-5 owns p-5, instead of the lowest free slot in its zone. Instance IDs must end in -<N>, with N from 0 to 9999 and no leading zeros, numbered the same way in every zone, as one StatefulSet per zone numbers its pods. An ingester refuses to start when the partition ring or its tokens file places it in another partition.")
+	f.StringVar(&cfg.PartitionID, "ingester.partition-ring.partition-id", "", "Experimental: With -ingester.partition-ring.enabled, the partition this ingester owns, written p-<N> with N from 0 to 9999, without leading zeros or a sign. Set it per ingester, giving one ingester in each zone the same partition, for example p-<ordinal> with one StatefulSet per zone. If empty, an ingester the ring does not already hold takes the lowest free slot in its zone. An ingester refuses to start when the partition ring or its tokens file places it in another partition.")
 }
 
 // Config for an Ingester.
@@ -963,9 +963,8 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		// Checked here rather than in Config.Validate, which runs for every
 		// target, so a distributor doesn't have to set an ingester path.
 		if cfg.LifecyclerConfig.TokensFilePath == "" {
-			// The instance ID names the partition, so the file is not needed to
-			// find it.
-			if !cfg.PartitionRing.PartitionFromInstanceID {
+			// The flag names the partition, so the file is not needed to find it.
+			if cfg.PartitionRing.PartitionID == "" {
 				return nil, errPartitionRingNeedsTokensFile
 			}
 			level.Warn(logger).Log("msg", "-ingester.tokens-file-path is not set: an ingester whose partition ring entry is lost comes back ACTIVE even if it was READONLY, and starts without checking which partition's series its disk holds")
@@ -981,7 +980,7 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 		// Passed on the lifecycler's own config, so the setting reaches it
 		// without every caller of NewPartitionLifecycler having to carry it too.
 		lifecyclerCfg := cfg.LifecyclerConfig
-		lifecyclerCfg.PartitionFromInstanceID = cfg.PartitionRing.PartitionFromInstanceID
+		lifecyclerCfg.PartitionID = cfg.PartitionRing.PartitionID
 
 		i.lifecycler, err = ring.NewPartitionLifecycler(lifecyclerCfg, i, "ingester", PartitionRingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, ringRegisterer)
 	} else {

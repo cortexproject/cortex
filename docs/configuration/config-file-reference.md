@@ -4202,15 +4202,15 @@ partition_ring:
   # CLI flag: -ingester.partition-ring.enabled
   [enabled: <boolean> | default = false]
 
-  # Experimental: With -ingester.partition-ring.enabled, each ingester owns the
-  # partition numbered by the ordinal at the end of its instance ID, so
-  # ingester-zone-a-5 owns p-5, instead of the lowest free slot in its zone.
-  # Instance IDs must end in -<N>, with N from 0 to 9999 and no leading zeros,
-  # numbered the same way in every zone, as one StatefulSet per zone numbers its
-  # pods. An ingester refuses to start when the partition ring or its tokens
+  # Experimental: With -ingester.partition-ring.enabled, the partition this
+  # ingester owns, written p-<N> with N from 0 to 9999, without leading zeros or
+  # a sign. Set it per ingester, giving one ingester in each zone the same
+  # partition, for example p-<ordinal> with one StatefulSet per zone. If empty,
+  # an ingester the ring does not already hold takes the lowest free slot in its
+  # zone. An ingester refuses to start when the partition ring or its tokens
   # file places it in another partition.
-  # CLI flag: -ingester.partition-ring.partition-from-instance-id
-  [partition_from_instance_id: <boolean> | default = false]
+  # CLI flag: -ingester.partition-ring.partition-id
+  [partition_id: <string> | default = ""]
 
 # Period at which metadata we have not seen will remain in memory before being
 # deleted.

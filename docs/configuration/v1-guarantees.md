@@ -168,18 +168,17 @@ Currently experimental features are:
   - Requires `-distributor.shard-by-all-labels`, and does not support the memberlist
     KV store
   - Requires `-ingester.tokens-file-path`, unless
-    `-ingester.partition-ring.partition-from-instance-id` is set, where it is
-    recommended: without it, an ingester whose partition ring entry is lost comes
-    back ACTIVE even if it was READONLY
+    `-ingester.partition-ring.partition-id` is set, where it is recommended:
+    without it, an ingester whose partition ring entry is lost comes back ACTIVE
+    even if it was READONLY
   - Recommends `-distributor.zone-awareness-enabled`: without it, queries fail once 2
     ingesters are unhealthy at a replication factor of 3, so they don't survive a zone
     outage
   - Requires `-ingester.unregister-on-shutdown=false`
   - Does not support `-ingester.use-ring-ownership-for-limits`
   - Requires the ingesters to run in exactly as many zones as the replication factor
-  - `-ingester.partition-ring.partition-from-instance-id=true` gives each ingester the
-    partition numbered by the ordinal at the end of its instance ID, rather than the
-    lowest free slot in its zone
+  - `-ingester.partition-ring.partition-id=p-<N>` gives the ingester partition N,
+    rather than the lowest free slot in its zone
   - Switching a running cluster onto or off the partition ring moves every series to
     other ingesters, and there is no migration path yet:
     - Writes can fail across the cluster while ingesters and distributors are on

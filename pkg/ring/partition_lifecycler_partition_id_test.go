@@ -24,11 +24,11 @@ func partitionOrdinalInstanceID(zone string, ordinal int) string {
 	return fmt.Sprintf("ingester-%s-%d", zone, ordinal)
 }
 
-// partitionOrdinalTestConfig returns a config for that pod, taking its partition from its
-// instance ID.
+// partitionOrdinalTestConfig returns a config for that pod, assigned p-<ordinal> as a
+// StatefulSet's pod template would set it from the pod name.
 func partitionOrdinalTestConfig(store kv.Client, zone string, ordinal int) LifecyclerConfig {
 	cfg := partitionLifecyclerTestConfig(store, partitionOrdinalInstanceID(zone, ordinal), zone)
-	cfg.PartitionFromInstanceID = true
+	cfg.PartitionID = fmt.Sprintf("p-%d", ordinal)
 	cfg.UnregisterOnShutdown = false
 	return cfg
 }
@@ -117,68 +117,76 @@ func assertPartitionHoldsOnlyATombstone(t *testing.T, store kv.Client, partition
 	assert.Equal(t, LEFT, p.Instances[instanceID].State)
 }
 
-// partitionOrdinalRefusedIDs are instance IDs that name no partition.
-var partitionOrdinalRefusedIDs = []string{"ingester", "ingester-", "ingester-x", "ingester-05", "ingester-10000", "ingester-+5"}
-
 // Both written out rather than taken from the production constants, so a change to either
 // fails here.
 const (
-	partitionOrdinalFlagText     = "-ingester.partition-ring.partition-from-instance-id"
-	partitionOrdinalMismatchText = "it cannot start while the partition ring or its token file places it in another partition"
+	partitionIDFlagText   = "-ingester.partition-ring.partition-id"
+	partitionMismatchText = "it cannot start while the partition ring or its token file places it in another partition"
 )
 
-func TestPartitionIDFromInstanceID(t *testing.T) {
-	accepted := map[string]string{
-		"ingester-zone-a-5": FormatPartitionID(5),
-		"ingester-0":        FormatPartitionID(0),
-		"ingester-9999":     FormatPartitionID(9999),
-	}
-
-	for id, want := range accepted {
-		t.Run(id, func(t *testing.T) {
-			got, err := partitionIDFromInstanceID(id)
-			require.NoError(t, err)
-			assert.Equal(t, want, got)
-		})
-	}
-
-	// Only the decimal index itself is an ordinal, so an ID that reads as another number
-	// is refused.
-	for _, id := range partitionOrdinalRefusedIDs {
-		t.Run("refused "+id, func(t *testing.T) {
-			_, err := partitionIDFromInstanceID(id)
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), id)
-		})
-	}
-}
-
-func TestNewPartitionLifecycler_RefusesAnInstanceIDThatNamesNoPartition(t *testing.T) {
+func TestNewPartitionLifecycler_AcceptsOnlyAPartitionIDInCanonicalForm(t *testing.T) {
 	store := partitionLifecyclerStore(t)
+	id := partitionOrdinalInstanceID(partitionLifecyclerZones[0], 5)
 
-	for _, id := range partitionOrdinalRefusedIDs {
-		t.Run(id, func(t *testing.T) {
+	for _, partitionID := range []string{"p-0", "p-5", "p-9999"} {
+		t.Run(partitionID, func(t *testing.T) {
 			cfg := partitionLifecyclerTestConfig(store, id, partitionLifecyclerZones[0])
-			cfg.PartitionFromInstanceID = true
+			cfg.PartitionID = partitionID
+
+			l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), nil)
+			require.NoError(t, err)
+			assert.NotNil(t, l)
+		})
+	}
+
+	// Only p-<N> as FormatPartitionID writes it is a partition, so a value that reads as
+	// another number, or as an ordinal alone, is refused.
+	refused := []string{"5", "p-", "p-x", "p-05", "p-10000", "p--1", "p-+5", "P-5", " p-5", "p-5 ", "ingester-5"}
+	for _, partitionID := range refused {
+		t.Run(fmt.Sprintf("refused %q", partitionID), func(t *testing.T) {
+			cfg := partitionLifecyclerTestConfig(store, id, partitionLifecyclerZones[0])
+			cfg.PartitionID = partitionID
 
 			// Refused at construction, so the instance never starts.
 			l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), nil)
 			require.Error(t, err)
 			assert.Nil(t, l)
-			assert.Contains(t, err.Error(), id)
+			assert.Contains(t, err.Error(), fmt.Sprintf("%q", partitionID))
 			// Followed by a space, so a longer flag name beginning with this one doesn't pass.
-			assert.Contains(t, err.Error(), partitionOrdinalFlagText+" ", "the refusal names the setting that refused the start")
-
-			// The same ID is fine without the mode, where the ring resolves the partition.
-			cfg.PartitionFromInstanceID = false
-			l, err = NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), nil)
-			require.NoError(t, err)
-			assert.NotNil(t, l)
+			assert.Contains(t, err.Error(), partitionIDFlagText+" ", "the refusal names the setting that refused the start")
 		})
 	}
 }
 
-func TestPartitionLifecycler_TakesThePartitionItsInstanceIDNames(t *testing.T) {
+// An assigned partition doesn't depend on the instance ID, which can end in any
+// ordinal or none.
+func TestPartitionLifecycler_TakesTheAssignedPartitionWhateverItsInstanceID(t *testing.T) {
+	cases := map[string]struct {
+		instanceID string
+		index      int
+	}{
+		"no ordinal":         {instanceID: "ingester", index: 2},
+		"a different number": {instanceID: partitionOrdinalInstanceID(partitionLifecyclerZones[0], 3), index: 7},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := partitionLifecyclerGuardedStore(t)
+
+			cfg := partitionLifecyclerTestConfig(store, tc.instanceID, partitionLifecyclerZones[0])
+			cfg.PartitionID = FormatPartitionID(tc.index)
+			cfg.UnregisterOnShutdown = false
+
+			l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
+			assert.Equal(t, FormatPartitionID(tc.index), l.PartitionID())
+			assert.Equal(t, FormatPartitionID(tc.index), partitionOfMember(t, store, tc.instanceID))
+			assert.Len(t, readPartitionRing(t, store).Partitions, 1)
+			assertPartitionTokens(t, store, tc.index)
+		})
+	}
+}
+
+func TestPartitionLifecycler_TakesThePartitionItIsAssigned(t *testing.T) {
 	// Started highest ordinal first, so a claim would put the first pods in the lowest partitions.
 	startOrder := []int{2, 1, 0}
 
@@ -221,7 +229,7 @@ func TestPartitionLifecycler_TakesThePartitionItsInstanceIDNames(t *testing.T) {
 	})
 }
 
-func TestPartitionLifecycler_CreatesThePartitionItsInstanceIDNamesAtThatIndex(t *testing.T) {
+func TestPartitionLifecycler_CreatesThePartitionItIsAssignedAtThatIndex(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 	const ordinal = 5
 
@@ -234,7 +242,7 @@ func TestPartitionLifecycler_CreatesThePartitionItsInstanceIDNamesAtThatIndex(t 
 	assertPartitionTokens(t, store, ordinal)
 }
 
-func TestPartitionLifecycler_RestartComesBackInThePartitionItsInstanceIDNames(t *testing.T) {
+func TestPartitionLifecycler_RestartComesBackInThePartitionItIsAssigned(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 	const ordinal = 5
 	partition := FormatPartitionID(ordinal)
@@ -258,13 +266,13 @@ func TestPartitionLifecycler_RestartComesBackInThePartitionItsInstanceIDNames(t 
 	assert.Equal(t, restarted.Addr, readPartitionRing(t, store).Partitions[partition].Instances[restarted.ID].Addr)
 }
 
-func TestPartitionLifecycler_RefusesToStartOutsideThePartitionItsInstanceIDNames(t *testing.T) {
+func TestPartitionLifecycler_RefusesToStartOutsideThePartitionItIsAssigned(t *testing.T) {
 	const ordinal = 5
 	zone := partitionLifecyclerZones[0]
 	id := partitionOrdinalInstanceID(zone, ordinal)
 	other := FormatPartitionID(3)
 
-	// The holder of the zone in the partition the instance ID names.
+	// The holder of the zone in the partition the instance is assigned.
 	holder := "other-" + zone
 
 	cases := map[string]struct {
@@ -288,18 +296,18 @@ func TestPartitionLifecycler_RefusesToStartOutsideThePartitionItsInstanceIDNames
 				})
 			},
 			expect: []string{
-				partitionFromInstanceIDFlag + " assigns instance " + id + " partition " + FormatPartitionID(ordinal),
+				partitionIDFlagText + " assigns instance " + id + " partition " + FormatPartitionID(ordinal),
 				"the partition ring holds it live in partition " + other + ", whose series its disk may hold",
 			},
-			endsWith: partitionOrdinalMismatchText,
+			endsWith: partitionMismatchText,
 		},
 		"the token file names another partition": {
 			fromFile: other,
 			expect: []string{
-				partitionFromInstanceIDFlag + " assigns instance " + id + " partition " + FormatPartitionID(ordinal),
+				partitionIDFlagText + " assigns instance " + id + " partition " + FormatPartitionID(ordinal),
 				"names partition " + other + ", whose series its disk may hold",
 			},
-			endsWith: partitionOrdinalMismatchText,
+			endsWith: partitionMismatchText,
 		},
 		"another instance holds its zone in that partition": {
 			seed: func(t *testing.T, store kv.Client) {
@@ -311,7 +319,7 @@ func TestPartitionLifecycler_RefusesToStartOutsideThePartitionItsInstanceIDNames
 			},
 			expect: []string{"instance " + holder + " already holds zone " + zone},
 			// The wrapped error names the holder, so the text after it names the assigned instance.
-			afterWrapped: []string{partitionFromInstanceIDFlag + " assigns instance " + id + " partition " + FormatPartitionID(ordinal) + ", so it cannot start while another instance holds its zone there"},
+			afterWrapped: []string{partitionIDFlagText + " assigns instance " + id + " partition " + FormatPartitionID(ordinal) + ", so it cannot start while another instance holds its zone there"},
 		},
 	}
 
@@ -365,8 +373,7 @@ func TestPartitionLifecycler_StartsOverAStrayEntryAndTheHeartbeatRemovesIt(t *te
 	id := partitionOrdinalInstanceID(zone, ordinal)
 
 	// The stray entry is stamped later, so the ring resolves the instance to it and the
-	// start has to settle on the partition its instance ID names without consulting that
-	// record.
+	// start has to settle on the partition it is assigned without consulting that record.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[partition] = seededPartition(t, ordinal, PARTITION_NON_READY, map[string]InstanceDesc{
 			id: seededMember(id, zone, ACTIVE),
@@ -393,7 +400,7 @@ func TestPartitionLifecycler_StartsOverAStrayEntryAndTheHeartbeatRemovesIt(t *te
 	assert.Equal(t, partition, partitionOfMember(t, store, id))
 }
 
-func TestPartitionLifecycler_StartRecreatesTheDeletedPartitionItsInstanceIDNames(t *testing.T) {
+func TestPartitionLifecycler_StartRecreatesTheDeletedPartitionItIsAssigned(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 	const ordinal = 5
 	partition := FormatPartitionID(ordinal)
@@ -466,13 +473,13 @@ func TestPartitionLifecycler_RefusesToStartOnATokenFileItCannotRead(t *testing.T
 	before := readPartitionRing(t, store)
 	err := services.StartAndAwaitRunning(context.Background(), newTestPartitionLifecycler(t, cfg, joinOnStartup))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), partitionFromInstanceIDFlag+" assigns instance "+cfg.ID+" partition "+FormatPartitionID(ordinal))
+	assert.Contains(t, err.Error(), partitionIDFlagText+" assigns instance "+cfg.ID+" partition "+FormatPartitionID(ordinal))
 	assert.Contains(t, err.Error(), path+" cannot be read, so nothing says which partition's series its disk holds")
 	assert.Contains(t, err.Error(), "remove "+path+" and start it again")
 	assert.True(t, before.Equal(readPartitionRing(t, store)), "the refused start wrote the ring")
 
 	// Without the mode the ring resolves the partition, so the same file is logged and passed over.
-	cfg.PartitionFromInstanceID = false
+	cfg.PartitionID = ""
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	assert.Equal(t, FormatPartitionID(0), l.PartitionID())
 }
@@ -668,7 +675,7 @@ func TestPartitionLifecycler_ComesBackDrainedIntoItsOwnDrainingPartition(t *test
 }
 
 // The zone limit holds in this mode too, so a zone beyond the replication factor is refused.
-func TestPartitionLifecycler_RefusesAZoneBeyondTheReplicationFactorByItsInstanceID(t *testing.T) {
+func TestPartitionLifecycler_RefusesAZoneBeyondTheReplicationFactorWithAnAssignedPartition(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 	const ordinal = 0
 	const extraZone = "zone-d"

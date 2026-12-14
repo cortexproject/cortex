@@ -3,6 +3,8 @@ package compactor
 import (
 	"context"
 	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +40,7 @@ const (
 
 type BlocksCleanerConfig struct {
 	DeletionDelay                      time.Duration
+	PartialBlockCleanupDelay           time.Duration // Age after which a partial block without a deletion mark is deleted. 0 disables it.
 	CleanupInterval                    time.Duration
 	CleanupConcurrency                 int
 	BlockDeletionMarksMigrationEnabled bool          // TODO Discuss whether we should remove it in Cortex 1.8.0 and document that upgrading to 1.7.0 before 1.8.0 is required.
@@ -766,8 +769,8 @@ func (c *BlocksCleaner) cleanUser(ctx context.Context, userLogger log.Logger, us
 	})
 	level.Info(userLogger).Log("msg", "finish deleting blocks", "duration", time.Since(begin), "duration_ms", time.Since(begin).Milliseconds())
 
-	// Partial blocks with a deletion mark can be cleaned up. This is a best effort, so we don't return
-	// error if the cleanup of partial blocks fail.
+	// Partial blocks with a deletion mark, with only a visit marker left or not modified for the cleanup
+	// delay can be cleaned up. This is a best effort, so we don't return error if the cleanup of partial blocks fail.
 	if len(partials) > 0 {
 		begin = time.Now()
 		c.cleanUserPartialBlocks(ctx, userID, partials, idx, userBucket, userLogger)
@@ -1010,37 +1013,38 @@ func (c *BlocksCleaner) cleanUserPartialBlocks(ctx context.Context, userID strin
 
 	_ = concurrency.ForEach(ctx, blocks, defaultDeleteBlocksConcurrency, func(ctx context.Context, job any) error {
 		blockID := job.(ulid.ULID)
-		// We can safely delete only partial blocks with a deletion mark.
+		// Delete partial blocks with a deletion mark, with only a visit marker left, or not modified for the cleanup delay.
+		reason := "marked for deletion"
 		err := metadata.ReadMarker(ctx, userLogger, userBucket, blockID.String(), &metadata.DeletionMark{})
 		if errors.Is(err, metadata.ErrorMarkerNotFound) {
-			// If only visit marker exists in the block, we can safely delete it.
-			isEmpty := true
-			hasNonVisitMarker := false
-			if iterErr := userBucket.Iter(ctx, blockID.String(), func(file string) error {
-				isEmpty = false
-				if !IsBlockVisitMarker(file) {
-					hasNonVisitMarker = true
-				}
-				return nil
-			}); iterErr != nil {
+			isEmpty, hasDataFiles, hasMeta, lastModified, iterErr := inspectPartialBlock(ctx, userBucket, blockID)
+			if iterErr != nil {
 				level.Warn(userLogger).Log("msg", "error iterating partial block directory", "block", blockID, "err", iterErr)
 				return nil
 			}
-			if isEmpty || hasNonVisitMarker {
-				// skip deleting partial block if block directory
-				// is empty or non visit marker file exists
+			if isEmpty {
 				return nil
+			}
+			reason = "only visit marker left"
+			if hasDataFiles {
+				// The upload may still be in progress (meta.json is uploaded last): delete only once no
+				// file has been modified for the cleanup delay. Keep it if the modification time is
+				// unknown (the ULID time isn't safe: old blocks can be uploaded late) or meta.json is there.
+				if c.cfg.PartialBlockCleanupDelay <= 0 || hasMeta || lastModified.IsZero() || time.Since(lastModified) <= c.cfg.PartialBlockCleanupDelay {
+					return nil
+				}
+				reason = "missing meta.json"
 			}
 		} else if err != nil {
 			level.Warn(userLogger).Log("msg", "error reading partial block deletion mark", "block", blockID, "err", err)
 			return nil
 		}
 
-		// Hard-delete partial blocks having a deletion mark, even if the deletion threshold has not
-		// been reached yet.
+		// Hard-delete the partial block. A deletion mark is honoured even if the deletion threshold
+		// has not been reached yet.
 		if err := block.Delete(ctx, userLogger, userBucket, blockID); err != nil {
 			c.blocksFailedTotal.Inc()
-			level.Warn(userLogger).Log("msg", "error deleting partial block marked for deletion", "block", blockID, "err", err)
+			level.Warn(userLogger).Log("msg", "error deleting partial block", "block", blockID, "reason", reason, "err", err)
 			return nil
 		}
 
@@ -1052,9 +1056,42 @@ func (c *BlocksCleaner) cleanUserPartialBlocks(ctx context.Context, userID strin
 
 		c.blocksCleanedTotal.Inc()
 		c.tenantBlocksCleanedTotal.WithLabelValues(userID).Inc()
-		level.Info(userLogger).Log("msg", "deleted partial block marked for deletion", "block", blockID)
+		level.Info(userLogger).Log("msg", "deleted partial block", "block", blockID, "reason", reason)
 		return nil
 	})
+}
+
+// inspectPartialBlock lists the files of a partial block. lastModified is the most recent modification
+// time of its files, or zero if the bucket doesn't report it for every file.
+func inspectPartialBlock(ctx context.Context, bkt objstore.Bucket, blockID ulid.ULID) (isEmpty, hasDataFiles, hasMeta bool, lastModified time.Time, err error) {
+	isEmpty = true
+	unknownModified := false
+	opts := []objstore.IterOption{objstore.WithRecursiveIter()}
+	if slices.Contains(bkt.SupportedIterOptions(), objstore.UpdatedAt) {
+		opts = append(opts, objstore.WithUpdatedAt())
+	}
+
+	err = bkt.IterWithAttributes(ctx, blockID.String(), func(attrs objstore.IterObjectAttributes) error {
+		isEmpty = false
+		if !IsBlockVisitMarker(attrs.Name) {
+			hasDataFiles = true
+		}
+		if path.Base(attrs.Name) == block.MetaFilename {
+			hasMeta = true
+		}
+		modified, ok := attrs.LastModified()
+		if !ok {
+			unknownModified = true
+		} else if modified.After(lastModified) {
+			lastModified = modified
+		}
+		return nil
+	}, opts...)
+
+	if unknownModified {
+		lastModified = time.Time{}
+	}
+	return isEmpty, hasDataFiles, hasMeta, lastModified, err
 }
 
 // applyUserRetentionPeriod marks blocks for deletion which have aged past the retention period.

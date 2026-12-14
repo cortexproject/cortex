@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -136,8 +137,13 @@ type limitTestResponse struct {
 }
 
 func doLimitTestQuery(t *testing.T, tw tripperware.Tripperware, downstream http.RoundTripper, path string) (limitTestResponse, error) {
+	return doLimitTestQueryWithHeader(t, tw, downstream, path, nil)
+}
+
+func doLimitTestQueryWithHeader(t *testing.T, tw tripperware.Tripperware, downstream http.RoundTripper, path string, header http.Header) (limitTestResponse, error) {
 	req, err := http.NewRequest(http.MethodPost, path, http.NoBody)
 	require.NoError(t, err)
+	maps.Copy(req.Header, header)
 	ctx := user.InjectOrgID(context.Background(), "1")
 	req = req.WithContext(ctx)
 	require.NoError(t, user.InjectOrgIDIntoHTTPRequest(ctx, req))
@@ -227,7 +233,7 @@ func TestRoundTripWithLimit(t *testing.T) {
 	}
 }
 
-func TestRoundTripWithLimitBypassesResultsCache(t *testing.T) {
+func TestRoundTripWithLimitAndResultsCache(t *testing.T) {
 	querier := &limitTestQuerier{requests: atomic.NewInt64(0)}
 	s := newLimitTestServer(t, querier)
 	defer s.Close()
@@ -241,26 +247,36 @@ func TestRoundTripWithLimitBypassesResultsCache(t *testing.T) {
 		CacheConfig:            cache.Config{Cache: cache.NewMockCache()},
 	})
 
-	resultLen := func(t *testing.T, path string) int {
-		resp, err := doLimitTestQuery(t, tw, downstream, path)
+	query := func(t *testing.T, path string, header http.Header) limitTestResponse {
+		resp, err := doLimitTestQueryWithHeader(t, tw, downstream, path, header)
 		require.NoError(t, err)
-		return len(resp.Data.Result)
+		return resp
 	}
 
-	// A limited request bypasses the cache, so its truncated results are not stored.
-	require.Equal(t, 1, resultLen(t, limitTestQueryPath+"&limit=1"))
+	// Cache miss: the limit is not forwarded, so the full results of both splits are cached, and the
+	// merged response is truncated.
+	resp := query(t, limitTestQueryPath+"&limit=1", nil)
+	require.Len(t, resp.Data.Result, 1)
+	require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+	require.Equal(t, int64(2), querier.requests.Load())
+	require.Equal(t, []string{"", ""}, querier.limits())
+
+	// Cache hit without limit: the cached results are complete.
+	resp = query(t, limitTestQueryPath, nil)
+	require.Len(t, resp.Data.Result, 3)
+	require.Empty(t, resp.Warnings)
 	require.Equal(t, int64(2), querier.requests.Load())
 
-	// The request without limit misses the cache and stores the full results.
-	require.Equal(t, 3, resultLen(t, limitTestQueryPath))
-	require.Equal(t, int64(4), querier.requests.Load())
+	// Cache hit with a different limit is truncated from the full cached results.
+	resp = query(t, limitTestQueryPath+"&limit=2", nil)
+	require.Len(t, resp.Data.Result, 2)
+	require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+	require.Equal(t, int64(2), querier.requests.Load())
 
-	// The request without limit is now served from the cache.
-	require.Equal(t, 3, resultLen(t, limitTestQueryPath))
+	// A request which disables the cache forwards the limit to queriers.
+	resp = query(t, limitTestQueryPath+"&limit=2", http.Header{"Cache-Control": []string{"no-store"}})
+	require.Len(t, resp.Data.Result, 2)
+	require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
 	require.Equal(t, int64(4), querier.requests.Load())
-
-	// A limited request still bypasses the cache and queries the queriers.
-	require.Equal(t, 2, resultLen(t, limitTestQueryPath+"&limit=2"))
-	require.Equal(t, int64(6), querier.requests.Load())
-	require.Equal(t, []string{"1", "1", "", "", "2", "2"}, querier.limits())
+	require.Equal(t, []string{"", "", "2", "2"}, querier.limits())
 }

@@ -241,18 +241,15 @@ func (s resultsCache) Do(ctx context.Context, r tripperware.Request) (tripperwar
 		r = r.WithStats("")
 	}
 
-	// Queriers return truncated results for requests with a limit. The cache key doesn't include the
-	// limit, and the cached extents of a limited request can't be reused for other time ranges, so
-	// these requests bypass the cache.
-	if tripperware.GetLimit(r) > 0 {
-		level.Debug(util_log.WithContext(ctx, s.logger)).Log("msg", "skipping results cache for request with limit", "start", r.GetStart(), "spanID", jaegerSpanID(ctx))
-		return s.next.Do(ctx, r)
-	}
-
 	if s.shouldCache != nil && !s.shouldCache(r) {
 		level.Debug(util_log.WithContext(ctx, s.logger)).Log("msg", "should not cache", "start", r.GetStart(), "spanID", jaegerSpanID(ctx))
 		return s.next.Do(ctx, r)
 	}
+
+	// Queriers truncate their results when the request has a limit. The cache must only store full
+	// results, since cached extents are reused for other limits and for sub-ranges, where a different
+	// set of series might come first. The limit is applied to the merged response by the round tripper.
+	r = tripperware.WithoutLimit(r)
 
 	// Build the user ID portion of the cache key.
 	// For regex-federation users the resolved tenant set is hashed and appended

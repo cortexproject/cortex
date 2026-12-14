@@ -1479,18 +1479,25 @@ func TestCloseIdleTSDBTimeout_OverridesAccessor(t *testing.T) {
 	assert.Equal(t, time.Duration(0), ov.CloseIdleTSDBTimeout("unknown-tenant"))
 }
 
-func TestUnmarshalLimitsYAMLWithBase(t *testing.T) {
+func TestUnmarshalLimitsWithBase(t *testing.T) {
 	base := &Limits{
 		IngestionRate:                       25000,
 		MaxGlobalSeriesPerUser:              200000,
 		NotificationRateLimitPerIntegration: NotificationRateLimitMap{"email": 5},
 	}
 
-	l, err := UnmarshalLimitsYAMLWithBase([]byte(`
+	decode := func(data string) (*Limits, error) {
+		var c limitsWithBase
+		c.base = base
+		err := yaml.UnmarshalStrict([]byte(data), &c)
+		return c.limits, err
+	}
+
+	l, err := decode(`
 max_global_series_per_user: 2000000
 alertmanager_notification_rate_limit_per_integration:
   slack: 7
-`), base)
+`)
 	require.NoError(t, err)
 	require.Equal(t, 2000000, l.MaxGlobalSeriesPerUser)
 	require.Equal(t, float64(25000), l.IngestionRate)
@@ -1500,6 +1507,18 @@ alertmanager_notification_rate_limit_per_integration:
 	require.Equal(t, 200000, base.MaxGlobalSeriesPerUser)
 	require.Equal(t, NotificationRateLimitMap{"email": 5}, base.NotificationRateLimitPerIntegration)
 
-	_, err = UnmarshalLimitsYAMLWithBase([]byte(`unknown_field: 1`), base)
+	_, err = decode(`unknown_field: 1`)
 	require.Error(t, err)
+}
+
+// limitsWithBase decodes Limits starting from base, for TestUnmarshalLimitsWithBase.
+type limitsWithBase struct {
+	base   *Limits
+	limits *Limits
+}
+
+func (c *limitsWithBase) UnmarshalYAML(unmarshal func(any) error) error {
+	var err error
+	c.limits, err = UnmarshalLimitsWithBase(unmarshal, c.base)
+	return err
 }

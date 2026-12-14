@@ -1,7 +1,6 @@
 package cortex
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -59,32 +58,28 @@ type runtimeConfigLoader struct {
 func (l runtimeConfigLoader) load(r io.Reader) (any, error) {
 	var overrides = &RuntimeConfigValues{}
 
-	// The raw bytes are only needed to layer tenant overrides on top of the default tenant.
-	var data []byte
 	defaultTenantID := l.cfg.RuntimeConfig.DefaultTenantID
-	if defaultTenantID != "" {
-		var err error
-		if data, err = readAllExact(r); err != nil {
-			return nil, err
-		}
-		r = bytes.NewReader(data)
-	}
 
 	decoder := yaml.NewDecoder(r)
 	decoder.SetStrict(true)
 
 	// Decode the first document. An empty document (EOF) is OK.
-	if err := decoder.Decode(&overrides); err != nil && !errors.Is(err, io.EOF) {
+	var doc any = &overrides
+	withDefault := &runtimeConfigWithDefaultTenant{values: overrides, defaultTenantID: defaultTenantID}
+	if defaultTenantID != "" {
+		doc = withDefault
+	}
+	if err := decoder.Decode(doc); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
+	}
+	if defaultTenantID != "" && !withDefault.decoded {
+		// A null or empty document leaves the config unset, as it does without a default tenant.
+		overrides = nil
 	}
 
 	// Ensure the provided YAML config is not composed of multiple documents,
 	if err := decoder.Decode(&RuntimeConfigValues{}); !errors.Is(err, io.EOF) {
 		return nil, errMultipleDocuments
-	}
-
-	if err := layerOnDefaultTenant(data, overrides, defaultTenantID); err != nil {
-		return nil, err
 	}
 
 	targetStr := l.cfg.Target.String()
@@ -108,63 +103,67 @@ func (l runtimeConfigLoader) load(r io.Reader) (any, error) {
 	return overrides, nil
 }
 
-// readAllExact reads r fully. When r reports its remaining length, as the
-// *bytes.Reader passed by the runtime config manager does, it allocates the
-// buffer once with the exact size instead of growing it like io.ReadAll.
-func readAllExact(r io.Reader) ([]byte, error) {
-	lr, ok := r.(interface{ Len() int })
-	if !ok {
-		return io.ReadAll(r)
-	}
-	data := make([]byte, lr.Len())
-	if _, err := io.ReadFull(r, data); err != nil {
-		return nil, err
-	}
-	return data, nil
+// runtimeConfigWithDefaultTenant decodes a runtime config document and layers
+// every per-tenant override on top of the default tenant, so that a field a
+// tenant does not set falls back to the default tenant's value before the CLI
+// flag default. Each tenant is decoded a second time from the same parsed YAML
+// node, starting from the default tenant's limits, so the text is parsed once
+// and every field type keeps the decoding behavior of Limits.UnmarshalYAML.
+type runtimeConfigWithDefaultTenant struct {
+	values          *RuntimeConfigValues
+	defaultTenantID string
+	decoded         bool
 }
 
-// layerOnDefaultTenant re-decodes every per-tenant override on top of the
-// default tenant's limits, so that a field a tenant does not set falls back to
-// the default tenant's value before the CLI flag default. The first decoding
-// pass starts every tenant from the CLI flag defaults, which loses which fields
-// were set explicitly, so the raw YAML of each tenant is decoded again here.
-// It is a no-op when the default tenant ID is empty or has no entry.
-func layerOnDefaultTenant(data []byte, overrides *RuntimeConfigValues, defaultTenantID string) error {
-	if defaultTenantID == "" || overrides == nil {
-		return nil
+func (c *runtimeConfigWithDefaultTenant) UnmarshalYAML(unmarshal func(any) error) error {
+	if err := unmarshal(c.values); err != nil {
+		return err
 	}
-	defaultLimits := overrides.TenantLimits[defaultTenantID]
+	c.decoded = true
+
+	defaultLimits := c.values.TenantLimits[c.defaultTenantID]
 	if defaultLimits == nil {
 		return nil
 	}
 
-	// The document was already decoded strictly, so other top-level fields can be ignored here.
-	// Use plain maps rather than yaml.MapSlice: yaml.v2 drops "<<" merge keys when decoding
-	// into a MapSlice, which would lose fields shared through YAML anchors.
-	var raw struct {
-		Overrides map[string]map[string]any `yaml:"overrides"`
+	var nodes struct {
+		Overrides map[string]*tenantOverrideNode `yaml:"overrides"`
+		// Other top-level fields, kept only so the strict decoder accepts them.
+		Others map[string]ignoredNode `yaml:",inline"`
 	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
+	if err := unmarshal(&nodes); err != nil {
 		return err
 	}
 
-	for userID, tenantYAML := range raw.Overrides {
-		if userID == defaultTenantID || overrides.TenantLimits[userID] == nil {
+	for userID, node := range nodes.Overrides {
+		if userID == c.defaultTenantID || node == nil || c.values.TenantLimits[userID] == nil {
 			// A nil entry has no override, so the default tenant already applies to it at lookup time.
 			continue
 		}
-		tenantData, err := yaml.Marshal(tenantYAML)
+		layered, err := validation.UnmarshalLimitsWithBase(node.unmarshal, defaultLimits)
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to apply default tenant %q limits to tenant %q: %w", c.defaultTenantID, userID, err)
 		}
-		layered, err := validation.UnmarshalLimitsYAMLWithBase(tenantData, defaultLimits)
-		if err != nil {
-			return fmt.Errorf("failed to apply default tenant %q limits to tenant %q: %w", defaultTenantID, userID, err)
-		}
-		overrides.TenantLimits[userID] = layered
+		c.values.TenantLimits[userID] = layered
 	}
 	return nil
 }
+
+// tenantOverrideNode keeps the callback that decodes one tenant's override, so
+// it can be decoded again from the same parsed node while the document is decoded.
+type tenantOverrideNode struct {
+	unmarshal func(any) error
+}
+
+func (n *tenantOverrideNode) UnmarshalYAML(unmarshal func(any) error) error {
+	n.unmarshal = unmarshal
+	return nil
+}
+
+// ignoredNode accepts any YAML node without decoding it.
+type ignoredNode struct{}
+
+func (ignoredNode) UnmarshalYAML(func(any) error) error { return nil }
 
 func multiClientRuntimeConfigChannel(manager *runtimeconfig.Manager) func() <-chan kv.MultiRuntimeConfig {
 	if manager == nil {

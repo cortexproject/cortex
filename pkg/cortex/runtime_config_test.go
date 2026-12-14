@@ -1,8 +1,6 @@
 package cortex
 
 import (
-	"bytes"
-	"io"
 	"strings"
 	"testing"
 
@@ -344,17 +342,3 @@ type staticTenantLimits map[string]*validation.Limits
 func (s staticTenantLimits) ByUserID(userID string) *validation.Limits { return s[userID] }
 
 func (s staticTenantLimits) AllByUserID() map[string]*validation.Limits { return s }
-
-func TestReadAllExact(t *testing.T) {
-	const content = "overrides:\n  user-1:\n    ingestion_rate: 1\n"
-
-	data, err := readAllExact(bytes.NewReader([]byte(content)))
-	require.NoError(t, err)
-	assert.Equal(t, content, string(data))
-	assert.Equal(t, len(content), cap(data))
-
-	// A reader that does not report its length falls back to io.ReadAll.
-	data, err = readAllExact(io.LimitReader(strings.NewReader(content), int64(len(content))))
-	require.NoError(t, err)
-	assert.Equal(t, content, string(data))
-}

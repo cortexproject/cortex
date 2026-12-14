@@ -20,7 +20,6 @@ import (
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/segmentio/fasthash/fnv1a"
 	"golang.org/x/time/rate"
-	"gopkg.in/yaml.v2"
 
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	util_log "github.com/cortexproject/cortex/pkg/util/log"
@@ -516,15 +515,15 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 	return l.afterUnmarshal()
 }
 
-// UnmarshalLimitsYAMLWithBase unmarshals a single tenant's limits from YAML,
-// starting from a copy of base instead of the global defaults used by
-// UnmarshalYAML. Fields that are not set in data keep the value from base.
-// The YAML is decoded strictly, so unknown fields are rejected.
-func UnmarshalLimitsYAMLWithBase(data []byte, base *Limits) (*Limits, error) {
+// UnmarshalLimitsWithBase decodes a single tenant's limits with unmarshal, the
+// callback a yaml.Unmarshaler receives, starting from a copy of base instead of
+// the global defaults used by UnmarshalYAML. Fields that are not set keep the
+// value from base, exactly as UnmarshalYAML keeps the value from the defaults.
+func UnmarshalLimitsWithBase(unmarshal func(any) error, base *Limits) (*Limits, error) {
 	l := &Limits{}
 	l.resetTo(base)
 	type plain Limits
-	if err := yaml.UnmarshalStrict(data, (*plain)(l)); err != nil {
+	if err := unmarshal((*plain)(l)); err != nil {
 		return nil, err
 	}
 	if err := l.afterUnmarshal(); err != nil {

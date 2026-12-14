@@ -370,7 +370,7 @@ GET,POST <legacy-http-prefix>/api/v1/query
 Prometheus-compatible instant query endpoint.
 PromQL engine can be selected using `X-PromQL-EngineType` header with values `prometheus` (default) and `thanos`.
 
-The `limit` parameter limits the maximum number of returned series. When the request is sent through the query-frontend, the limit is applied to the merged result of the sharded queries. When the result is truncated, the `results truncated due to limit` warning is returned. A value of `0` or no value means no limit.
+The `limit` parameter limits the maximum number of returned series. When the request is sent through the query-frontend, the limit is forwarded to queriers, unless the query is vertically sharded, and applied again to the merged result. When the result is truncated, the `results truncated due to limit` warning is returned. A value of `0` or no value means no limit.
 
 _For more information, please check out the Prometheus [instant query](https://prometheus.io/docs/prometheus/latest/querying/api/#instant-queries) documentation._
 
@@ -388,7 +388,7 @@ GET,POST <legacy-http-prefix>/api/v1/query_range
 Prometheus-compatible range query endpoint. When the request is sent through the query-frontend, the query will be accelerated by query-frontend (results caching and execution parallelisation).
 PromQL engine can be selected using `X-PromQL-EngineType` header with values `prometheus` (default) and `thanos`.
 
-The `limit` parameter limits the maximum number of returned series. When the request is sent through the query-frontend, the limit is applied to the merged result of the split and sharded queries. When the result is truncated, the `results truncated due to limit` warning is returned. A value of `0` or no value means no limit.
+The `limit` parameter limits the maximum number of returned series. When the request is sent through the query-frontend, the limit is forwarded to queriers and applied again to the merged result of the split and sharded queries. Requests with a limit are not served from or stored in the results cache. When the result is truncated, the `results truncated due to limit` warning is returned. A value of `0` or no value means no limit.
 
 _For more information, please check out the Prometheus [range query](https://prometheus.io/docs/prometheus/latest/querying/api/#range-queries) documentation._
 

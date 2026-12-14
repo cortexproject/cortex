@@ -6,6 +6,29 @@ import (
 	"github.com/cortexproject/cortex/pkg/util"
 )
 
+type limitedRequest interface {
+	GetLimit() int
+	WithLimit(limit int) Request
+}
+
+// GetLimit returns the maximum number of series requested by the limit parameter, or 0 if the
+// request has no limit or doesn't support it.
+func GetLimit(r Request) int {
+	if lr, ok := r.(limitedRequest); ok {
+		return lr.GetLimit()
+	}
+	return 0
+}
+
+// WithoutLimit returns a copy of the request without the limit, or the request itself if it has
+// no limit or doesn't support it.
+func WithoutLimit(r Request) Request {
+	if lr, ok := r.(limitedRequest); ok && lr.GetLimit() > 0 {
+		return lr.WithLimit(0)
+	}
+	return r
+}
+
 // TruncateResponse truncates the vector or matrix result of a Prometheus response to at most
 // limit series, keeping the first ones in the result order, and adds a warning when the result
 // is truncated. It matches the behavior of the limit parameter of the Prometheus query APIs.

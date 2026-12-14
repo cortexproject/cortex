@@ -83,3 +83,20 @@ func TestTruncateResponse(t *testing.T) {
 		require.Len(t, resp.Data.Result.GetVector().Samples, 1)
 	})
 }
+
+func TestGetLimitAndWithoutLimit(t *testing.T) {
+	req := &PrometheusRequest{Query: "up", Limit: 5}
+	require.Equal(t, 5, GetLimit(req))
+
+	withoutLimit := WithoutLimit(req)
+	require.Equal(t, 0, GetLimit(withoutLimit))
+	require.Equal(t, "up", withoutLimit.GetQuery())
+	// The original request is not modified.
+	require.Equal(t, 5, req.Limit)
+
+	noLimit := &PrometheusRequest{Query: "up"}
+	require.Same(t, noLimit, WithoutLimit(noLimit))
+
+	require.Equal(t, 0, GetLimit(mockRequest{}))
+	require.Equal(t, mockRequest{}, WithoutLimit(mockRequest{}))
+}

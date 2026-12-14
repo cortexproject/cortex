@@ -241,6 +241,14 @@ func (s resultsCache) Do(ctx context.Context, r tripperware.Request) (tripperwar
 		r = r.WithStats("")
 	}
 
+	// Queriers return truncated results for requests with a limit. The cache key doesn't include the
+	// limit, and the cached extents of a limited request can't be reused for other time ranges, so
+	// these requests bypass the cache.
+	if tripperware.GetLimit(r) > 0 {
+		level.Debug(util_log.WithContext(ctx, s.logger)).Log("msg", "skipping results cache for request with limit", "start", r.GetStart(), "spanID", jaegerSpanID(ctx))
+		return s.next.Do(ctx, r)
+	}
+
 	if s.shouldCache != nil && !s.shouldCache(r) {
 		level.Debug(util_log.WithContext(ctx, s.logger)).Log("msg", "should not cache", "start", r.GetStart(), "spanID", jaegerSpanID(ctx))
 		return s.next.Do(ctx, r)

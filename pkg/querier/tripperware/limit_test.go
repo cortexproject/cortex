@@ -3,8 +3,10 @@ package tripperware
 import (
 	"testing"
 
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/util"
 )
 
@@ -99,4 +101,22 @@ func TestGetLimitAndWithoutLimit(t *testing.T) {
 
 	require.Equal(t, 0, GetLimit(mockRequest{}))
 	require.Equal(t, mockRequest{}, WithoutLimit(mockRequest{}))
+}
+
+func TestTruncateResponseSortsMatrixWithLabelsCompare(t *testing.T) {
+	ab := SampleStream{Labels: cortexpb.FromLabelsToLabelAdapters(labels.FromStrings("job", "ab", "pod", "x"))}
+	a := SampleStream{Labels: cortexpb.FromLabelsToLabelAdapters(labels.FromStrings("job", "a", "pod", "x"))}
+	// Merged order, sorted by the labels byte encoding.
+	streams := []SampleStream{ab, a}
+	resp := &PrometheusResponse{
+		Status: StatusSuccess,
+		Data:   PrometheusData{ResultType: "matrix", Result: PrometheusQueryResult{Result: &PrometheusQueryResult_Matrix{Matrix: &Matrix{SampleStreams: streams}}}},
+	}
+
+	TruncateResponse(resp, 1)
+
+	require.Equal(t, []SampleStream{a}, resp.Data.Result.GetMatrix().SampleStreams)
+	require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+	// The merged slice is not reordered in place.
+	require.Equal(t, []SampleStream{ab, a}, streams)
 }

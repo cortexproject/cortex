@@ -3,6 +3,9 @@ package tripperware
 import (
 	"slices"
 
+	"github.com/prometheus/prometheus/model/labels"
+
+	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/util"
 )
 
@@ -53,7 +56,15 @@ func TruncateResponse(resp Response, limit int) {
 		}
 	case *PrometheusQueryResult_Matrix:
 		if v.Matrix != nil && len(v.Matrix.SampleStreams) > limit {
-			promResp.Data.Result.Result = &PrometheusQueryResult_Matrix{Matrix: &Matrix{SampleStreams: v.Matrix.SampleStreams[:limit]}}
+			// The merge sorts series by their labels byte encoding, which differs from labels.Compare,
+			// the order queriers sort matrices in, for example {job="a",pod="x"} and {job="ab",pod="x"}.
+			// Sort with labels.Compare first, so the kept series are the ones Prometheus returns and,
+			// when the limit was forwarded to queriers, the ones every split and shard kept.
+			streams := slices.Clone(v.Matrix.SampleStreams)
+			slices.SortStableFunc(streams, func(a, b SampleStream) int {
+				return labels.Compare(cortexpb.FromLabelAdaptersToLabels(a.Labels), cortexpb.FromLabelAdaptersToLabels(b.Labels))
+			})
+			promResp.Data.Result.Result = &PrometheusQueryResult_Matrix{Matrix: &Matrix{SampleStreams: streams[:limit]}}
 			truncated = true
 		}
 	}

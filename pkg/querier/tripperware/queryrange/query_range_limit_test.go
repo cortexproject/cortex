@@ -280,3 +280,61 @@ func TestRoundTripWithLimitAndResultsCache(t *testing.T) {
 	require.Equal(t, int64(4), querier.requests.Load())
 	require.Equal(t, []string{"", "", "2", "2"}, querier.limits())
 }
+
+// TestRoundTripWithLimitLabelsOrder covers series whose order differs between labels.Compare, used
+// by queriers to sort matrices, and their byte encoding: {job="a",pod="x"} comes before
+// {job="ab",pod="x"} with labels.Compare, but after it when comparing labels.Bytes.
+func TestRoundTripWithLimitLabelsOrder(t *testing.T) {
+	// Series a only has samples on the first day, series ab on both days.
+	dayResponses := []string{
+		`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"a","pod":"x"},"values":[[0,"1"]]},{"metric":{"job":"ab","pod":"x"},"values":[[0,"2"]]}]}}`,
+		`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"ab","pod":"x"},"values":[[86400,"3"]]}]}}`,
+	}
+
+	s := httptest.NewServer(
+		middleware.AuthenticateUser.Wrap(
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				start, err := util.ParseTime(r.FormValue("start"))
+				require.NoError(t, err)
+				day := 0
+				if start >= limitTestDay.Milliseconds() {
+					day = 1
+				}
+
+				resp := dayResponses[day]
+				// Behave like the querier: keep the first series of its labels.Compare sorted matrix.
+				if r.FormValue(util.QueryLimitParam) == "1" && day == 0 {
+					resp = fmt.Sprintf(`{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"job":"a","pod":"x"},"values":[[0,"1"]]}]},"warnings":[%q]}`, util.QueryResultsTruncatedWarning)
+				}
+				_, _ = w.Write([]byte(resp))
+			}),
+		),
+	)
+	defer s.Close()
+	u, err := url.Parse(s.URL)
+	require.NoError(t, err)
+	downstream := singleHostRoundTripper{host: u.Host, next: http.DefaultTransport}
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "limit forwarded to queriers", cfg: Config{SplitQueriesByInterval: limitTestDay}},
+		{
+			name: "results cache, limit applied to the merged response",
+			cfg:  Config{SplitQueriesByInterval: limitTestDay, CacheResults: true, CacheConfig: cache.Config{Cache: cache.NewMockCache()}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tw := newLimitTestTripperware(t, tc.cfg)
+			resp, err := doLimitTestQuery(t, tw, downstream, limitTestQueryPath+"&limit=1")
+			require.NoError(t, err)
+
+			// Prometheus returns the first series in labels.Compare order, with all its samples.
+			require.Len(t, resp.Data.Result, 1)
+			require.Equal(t, map[string]string{"job": "a", "pod": "x"}, resp.Data.Result[0].Metric)
+			require.Len(t, resp.Data.Result[0].Values, 1)
+			require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+		})
+	}
+}

@@ -316,7 +316,7 @@ func Test_ErrorResponseIsNotCompressed(t *testing.T) {
 	require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest)
 
 	// The error must be readable as is, for example when the response body is logged.
-	require.Empty(t, rec.Header().Get(contentEncodingHeader))
+	require.Empty(t, rec.Result().Header.Get(contentEncodingHeader))
 	require.Contains(t, rec.Body.String(), `"status":"error"`)
 	require.Contains(t, rec.Body.String(), `invalid parameter \"time\"`)
 }

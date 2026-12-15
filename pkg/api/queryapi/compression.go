@@ -23,7 +23,7 @@ const (
 // Wrapper around http.Handler which adds suitable response compression based
 // on the client's Accept-Encoding headers. Error responses (status code 400 or
 // above) are not compressed, so they stay readable wherever the response body
-// is logged.
+// is logged, and neither are responses which must not have a body.
 type compressedResponseWriter struct {
 	http.ResponseWriter
 	writer      io.Writer
@@ -32,11 +32,11 @@ type compressedResponseWriter struct {
 }
 
 // Sends an HTTP response header with the provided status code, and enables
-// the compression unless the response is an error.
+// the compression unless the response is an error or has no body.
 func (c *compressedResponseWriter) WriteHeader(statusCode int) {
 	if !c.wroteHeader {
 		c.wroteHeader = true
-		if statusCode < http.StatusBadRequest {
+		if statusCode < http.StatusBadRequest && statusCode != http.StatusNoContent && statusCode != http.StatusNotModified {
 			c.startCompression()
 		}
 	}

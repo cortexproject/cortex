@@ -678,6 +678,8 @@ func (s *Scheduler) starting(ctx context.Context) error {
 	s.subservicesWatcher.WatchManager(s.subservices)
 
 	if err := services.StartManagerAndAwaitHealthy(ctx, s.subservices); err != nil {
+		// stopping() is not called when starting fails, so stop the cleanup goroutine here.
+		s.fragmentTable.Close()
 		return errors.Wrap(err, "unable to start scheduler subservices")
 	}
 

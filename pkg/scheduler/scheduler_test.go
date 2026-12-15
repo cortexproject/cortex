@@ -19,6 +19,7 @@ import (
 	"github.com/thanos-io/promql-engine/logicalplan"
 	"github.com/uber/jaeger-client-go/config"
 	"github.com/weaveworks/common/httpgrpc"
+	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -73,6 +74,25 @@ func setupSchedulerWithTenantResolver(t *testing.T, reg prometheus.Registerer, d
 	})
 
 	return s, schedulerpb.NewSchedulerForFrontendClient(c), schedulerpb.NewSchedulerForQuerierClient(c)
+}
+
+func TestSchedulerStartFailureStopsFragmentTable(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+
+	cfg := Config{}
+	flagext.DefaultValues(&cfg)
+	s, err := NewScheduler(cfg, frontendv1.MockLimits{}, nil, log.NewNopLogger(), nil, false)
+	require.NoError(t, err)
+
+	// Subservices cannot become healthy with a canceled context, so starting fails
+	// and the service never reaches stopping.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, s.StartAsync(ctx))
+	require.Error(t, s.AwaitRunning(context.Background()))
+	require.Equal(t, services.Failed, s.State())
+
+	goleak.VerifyNone(t, ignoreCurrent)
 }
 
 func TestSchedulerBasicEnqueue(t *testing.T) {

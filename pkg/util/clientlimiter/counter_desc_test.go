@@ -139,7 +139,8 @@ func TestRemoveTombstones_DropsStaleReplicas(t *testing.T) {
 	}}
 
 	total, removed := d.RemoveTombstones(time.Unix(0, int64(time.Second/2)))
-	require.Equal(t, 1, total)
+	// total is memberlist's tombstone count; this type keeps no tombstones.
+	require.Equal(t, 0, total)
 	require.Equal(t, 1, removed)
 	require.Contains(t, d.Clients, "fresh-client")
 	require.NotContains(t, d.Clients, "stale-client")

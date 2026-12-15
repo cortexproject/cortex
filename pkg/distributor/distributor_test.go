@@ -5416,3 +5416,72 @@ func TestDistributor_PushClientIdentityRateLimiter_RejectedClientDoesNotSpendTen
 	_, err := distributors[0].Push(clientid.InjectIntoContext(base, "client-b"), makeWriteRequest(0, 10, 0, 0))
 	require.NoError(t, err)
 }
+
+func TestDistributor_PushClientIdentityRateLimiter_TenantRejectionRefundsClient(t *testing.T) {
+	t.Parallel()
+
+	limits := &validation.Limits{}
+	flagext.DefaultValues(limits)
+	limits.ClientIdentityIngestionRateLimit = 10
+	limits.ClientIdentityIngestionBurstSize = 0
+	limits.IngestionRateStrategy = validation.LocalIngestionRateStrategy
+	limits.IngestionRate = 5 // tenant-level ceiling below the client's own budget.
+	limits.IngestionBurstSize = 5
+
+	distributors, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     3,
+		happyIngesters:   3,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           limits,
+	})
+
+	clientA := clientid.InjectIntoContext(user.InjectOrgID(context.Background(), "user"), "client-a")
+
+	// Passes the client check (10 <= 10) but not the tenant check (10 > 5).
+	_, err := distributors[0].Push(clientA, makeWriteRequest(0, 10, 0, 0))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ingestion rate limit (5) exceeded")
+	assert.NotContains(t, err.Error(), "client identity")
+
+	// The rejected request was never accepted, so it must not have used the
+	// client's budget: a request that fits both limits still goes through.
+	_, err = distributors[0].Push(clientA, makeWriteRequest(0, 5, 0, 0))
+	require.NoError(t, err)
+}
+
+// The token the distributor routes a series with must be the one the ingester
+// computes from the labels it receives, after sorting and dropping labels.
+func TestSeriesTokenMatchesIngesterToken(t *testing.T) {
+	t.Parallel()
+	const userID = "user"
+	var limits validation.Limits
+	flagext.DefaultValues(&limits)
+	limits.DropLabels = []string{"dropped"}
+	ds, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     2,
+		happyIngesters:   2,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           &limits,
+	})
+	req := &cortexpb.WriteRequest{Timeseries: []cortexpb.PreallocTimeseries{
+		{TimeSeries: &cortexpb.TimeSeries{
+			Labels: []cortexpb.LabelAdapter{
+				{Name: "zone", Value: "z"},
+				{Name: "__name__", Value: "foo"},
+				{Name: "empty", Value: ""},
+				{Name: "dropped", Value: "x"},
+				{Name: "bar", Value: "baz"},
+			},
+			Samples: []cortexpb.Sample{{Value: 1, TimestampMs: time.Now().UnixMilli()}},
+		}},
+	}}
+	ctx := user.InjectOrgID(context.Background(), userID)
+	keys, _, series, _, _, _, _, _, _, err := ds[0].prepareSeriesKeys(ctx, req, userID, &limits, false)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	received := cortexpb.FromLabelAdaptersToLabels(series[0].Labels)
+	assert.Equal(t, labels.FromStrings("__name__", "foo", "bar", "baz", "zone", "z"), received)
+	assert.Equal(t, keys[0], client.ShardByAllLabels(userID, received))
+}

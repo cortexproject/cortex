@@ -18,15 +18,15 @@ A request is subject to the per-client check only when **both** conditions hold:
 
 If either is false, the request is handled exactly as before. A missing header is never an error.
 
-The per-client check runs *in addition to* the existing checks, never instead of them. The tenant-level ingestion rate limit is evaluated first and remains the hard ceiling for the tenant as a whole.
+The per-client check runs *in addition to* the existing checks, never instead of them. The per-client limit is evaluated first, so a client that exceeds its own limit gets the 429 without consuming any of the tenant's budget. The tenant-level ingestion rate limit is evaluated next and remains the hard ceiling for the tenant as a whole. If a request passes the per-client check but is then rejected by the tenant limit, the client's count is refunded, so it is only charged for requests that are accepted.
 
 ### Distributed enforcement
 
-Each distributor counts requests per `(tenant, client)` over a short fixed window (`-distributor.client-identity-rate-limit.window`, default `1s`) and gossips its own counts through a memberlist-backed KV store. Every replica merges the other replicas' counts and admits a request only if `own count + latest known count of every other replica` stays within the window's capacity, `limit * window + burst`.
+Each distributor counts requests per `(tenant, client)` over a short fixed window (`-distributor.client-identity-rate-limit.window`, default `1s`) and gossips its own counts through a memberlist-backed KV store. Every replica merges the other replicas' counts and admits a request only if `own count + the latest known count of every other replica for the current window` stays within the window's capacity, `limit * window + burst`.
 
 Counts are never fetched synchronously on the request path, and no ring or per-request RPC is involved. As a result:
 
-- A replica's view of its peers lags by up to one window, so a client spread evenly across many replicas can briefly exceed the limit by about one window's worth of requests.
+- A peer's count only counts for the window it was recorded in, so a replica that stops receiving a client's traffic stops contributing at the next window. A replica's view of its peers lags by up to one window, so a client spread evenly across many replicas can briefly exceed the limit by about one window's worth of requests.
 - If the KV store is unavailable, enforcement continues on local and last-known peer state. It fails open and never blocks traffic because of a gossip failure.
 
 ### Bounded memory

@@ -167,8 +167,11 @@ A second rate limiter instance is added to the distributor, keyed by tenant and 
 together rather than by tenant alone. It enforces against a cluster-wide per-tenant, per-client
 counter maintained via memberlist gossip — see "Distributed enforcement via memberlist gossip"
 below. This check runs as an *additional* step alongside, not instead of, the existing tenant-level
-limiter: a request must pass both. A tenant's aggregate throughput is still capped by the existing
-tenant-level rate limit; this only prevents one client from consuming the entire budget.
+limiter: a request must pass both. The per-client check runs first, so a client rejected on its own
+limit gets the 429 without spending tenant tokens that other writers could use; if the request then
+fails the tenant check, the client's count is refunded so it is only charged for accepted requests.
+A tenant's aggregate throughput is still capped by the existing tenant-level rate limit; this only
+prevents one client from consuming the entire budget.
 
 The per-tenant limit and burst are looked up the same way every other tenant limit is: the
 enforcement point resolves the tenant from the combined key and reads the configured value from

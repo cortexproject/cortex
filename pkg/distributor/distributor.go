@@ -891,9 +891,12 @@ func (d *Distributor) Push(ctx context.Context, req *cortexpb.WriteRequest) (*co
 	// both a non-zero per-tenant limit and a non-empty X-Scope-ClientID --
 	// either being false means this is a no-op and behavior is identical to
 	// today, exactly as the proposal requires.
+	var chargedClientID string // set once the client limiter has been charged totalN.
 	if clientLimit := limits.ClientIdentityIngestionRateLimit; clientLimit > 0 {
 		if clientID := clientid.FromContext(ctx); clientID != "" {
-			if !d.clientIdentityLimiter.AllowN(now, userID, clientID, totalN) {
+			if d.clientIdentityLimiter.AllowN(now, userID, clientID, totalN) {
+				chargedClientID = clientID
+			} else {
 				d.validateMetrics.DiscardedSamples.WithLabelValues(validation.ClientIdentityRateLimited, userID).Add(float64(totalSamples))
 				d.validateMetrics.DiscardedExemplars.WithLabelValues(validation.ClientIdentityRateLimited, userID).Add(float64(validatedExemplars))
 				d.validateMetrics.DiscardedMetadata.WithLabelValues(validation.ClientIdentityRateLimited, userID).Add(float64(len(validatedMetadata)))
@@ -903,6 +906,11 @@ func (d *Distributor) Push(ctx context.Context, req *cortexpb.WriteRequest) (*co
 	}
 
 	if !d.ingestionRateLimiter.AllowN(now, userID, totalN) {
+		// The request is not accepted, so the client must not stay charged for
+		// it (the count is also gossiped to the other distributors).
+		if chargedClientID != "" {
+			d.clientIdentityLimiter.RefundN(now, userID, chargedClientID, totalN)
+		}
 		d.validateMetrics.DiscardedSamples.WithLabelValues(validation.RateLimited, userID).Add(float64(totalSamples))
 		d.validateMetrics.DiscardedExemplars.WithLabelValues(validation.RateLimited, userID).Add(float64(validatedExemplars))
 		d.validateMetrics.DiscardedMetadata.WithLabelValues(validation.RateLimited, userID).Add(float64(len(validatedMetadata)))

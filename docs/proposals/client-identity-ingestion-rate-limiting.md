@@ -142,25 +142,25 @@ any cost for this feature.
 Push request
      │
      v
-┌──────────────────────┐          fail          ┌──────────────┐
-│ Tenant IngestionRate │───────────────────────>│ 429 Too Many │
-│ check (existing)     │                        │ Requests     │
-└──────────────────────┘                        └──────────────┘
-     │ pass
-     v
-┌──────────────────────────────┐    no (either gate)    ┌─────────────┐
-│ X-Scope-ClientID present AND │───────────────────────>│ Continue to │
-│ tenant limit configured?     │                        │ ingestion   │
-└──────────────────────────────┘                        └─────────────┘
-     │ yes
-     v
-┌───────────────────────────┐          fail          ┌──────────────┐
-│ Per-(tenant, client) rate │───────────────────────>│ 429 Too Many │
-│ limit check (new)         │                        │ Requests     │
-└───────────────────────────┘                        └──────────────┘
-     │ pass
-     v
-Continue to ingestion
+┌──────────────────────────────┐    no (either gate)
+│ X-Scope-ClientID present AND │─────────────────────────────┐
+│ tenant limit configured?     │                             │
+└──────────────────────────────┘                             │
+     │ yes                                                   │
+     v                                                       │
+┌───────────────────────────┐   fail     ┌──────────────┐    │
+│ Per-(tenant, client) rate │───────────>│ 429 Too Many │    │
+│ limit check (new)         │            │ Requests     │    │
+└───────────────────────────┘            └──────────────┘    │
+     │ pass (client count charged)       (no tenant tokens   │
+     v                                    are spent)         │
+┌──────────────────────┐<────────────────────────────────────┘
+│ Tenant IngestionRate │   fail         ┌──────────────┐
+│ check (existing)     │───────────────>│ 429 Too Many │
+└──────────────────────┘                │ Requests     │
+     │ pass                             └──────────────┘
+     v                                  (the client's charge
+Continue to ingestion                    is refunded first)
 ```
 
 A second rate limiter instance is added to the distributor, keyed by tenant and client identity

@@ -57,8 +57,9 @@ var (
 	supportedShardingStrategies = []string{util.ShardingStrategyDefault, util.ShardingStrategyShuffle}
 
 	// Validation errors.
-	errInvalidShardingStrategy = errors.New("invalid sharding strategy")
-	errInvalidTenantShardSize  = errors.New("invalid tenant shard size. The value must be greater than or equal to 0")
+	errInvalidShardingStrategy       = errors.New("invalid sharding strategy")
+	errInvalidTenantShardSize        = errors.New("invalid tenant shard size. The value must be greater than or equal to 0")
+	errInvalidClientRateLimitKVStore = errors.New("invalid client-identity rate limit KV store type, must be one of consul, etcd, memberlist or multi")
 )
 
 const (
@@ -270,6 +271,10 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 }
 
 // Validate config and returns error on failure
+// supportedClientRateLimitKVStores lists the KV stores the client-identity
+// limiter can gossip through (same set the HA tracker supports).
+var supportedClientRateLimitKVStores = []string{"consul", "etcd", "memberlist", "multi"}
+
 func (cfg *Config) Validate(limits validation.Limits) error {
 	if !slices.Contains(supportedShardingStrategies, cfg.ShardingStrategy) {
 		return errInvalidShardingStrategy
@@ -281,6 +286,14 @@ func (cfg *Config) Validate(limits validation.Limits) error {
 
 	if err := cfg.HATrackerConfig.Validate(); err != nil {
 		return err
+	}
+
+	// The client-identity limiter gossips its counters through a KV store, so
+	// only stores that support CAS + watch are usable. This is checked here
+	// even though the feature is opted into per tenant at runtime, so a typo
+	// fails at startup rather than silently degrading to local-only counting.
+	if !slices.Contains(supportedClientRateLimitKVStores, cfg.ClientRateLimitKVStore.Store) {
+		return fmt.Errorf("%w: %q", errInvalidClientRateLimitKVStore, cfg.ClientRateLimitKVStore.Store)
 	}
 
 	return nil
@@ -352,7 +365,16 @@ func New(cfg Config, clientConfig ingester_client.Config, limits *validation.Ove
 		// Built lazily on first use so deployments where no tenant opts in
 		// never start a KV client or watch.
 		func() (kv.Client, error) {
-			return kv.NewClient(cfg.ClientRateLimitKVStore, clientlimiter.GetClientCounterDescCodec(), kv.RegistererWithKVName(regWithPrefix, "distributor-client-identity"), log)
+			client, err := kv.NewClient(cfg.ClientRateLimitKVStore, clientlimiter.GetClientCounterDescCodec(), kv.RegistererWithKVName(regWithPrefix, "distributor-client-identity"), log)
+			if err != nil {
+				return nil, err
+			}
+			// Logged on success only: a failing factory is retried on a backoff
+			// and already warns. Makes it visible which backend counts are
+			// shared through; with the default consul store and no consul
+			// deployed, gossip silently degrades to per-replica counting.
+			level.Info(log).Log("msg", "client-identity rate limiting is in use, sharing counters through KV store", "store", cfg.ClientRateLimitKVStore.Store)
+			return client, nil
 		},
 		clientlimiter.NewReplicaID(),
 		cfg.ClientRateLimitWindow,

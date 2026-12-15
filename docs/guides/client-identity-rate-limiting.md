@@ -43,13 +43,17 @@ The value is an opaque string. What it represents (API key ID, service account, 
 
 ## Configuration
 
-Enable gossip through memberlist first. The KV store defaults to `consul` like every other Cortex KV config, so set it to `memberlist` and configure `memberlist` as you would for the ring (see [Gossip Ring Getting Started](./gossip-ring-getting-started.md)):
+> **Warning: the KV store is required, and the default is not enough.** The per-client counters are shared between distributors through a KV store (`-distributor.client-identity-rate-limit.store`), which defaults to `consul` like every other Cortex KV config. If you only set the limit and leave the store at its default without a reachable consul, nothing stops the feature from running: each distributor silently counts only its own requests (it fails open), so a client spread across N distributors can send up to N times its limit. Set the store explicitly, and alert on `cortex_distributor_client_identity_gossip_cas_failures_total` increasing: it is the signal that counters are not being shared.
+
+Use `memberlist` unless you already run consul or etcd for this. Set it and configure `memberlist` as you would for the ring (see [Gossip Ring Getting Started](./gossip-ring-getting-started.md)):
 
 ```yaml
 distributor:
   client_rate_limit_kvstore:
     store: memberlist
 ```
+
+Supported stores are `consul`, `etcd`, `memberlist` and `multi`; any other value fails at startup. When the first request from an opted-in tenant arrives, each distributor logs `client-identity rate limiting is in use, sharing counters through KV store` with the store it picked, so check that line after enabling the feature.
 
 The KV client is created lazily, the first time a tenant actually exercises the feature, so deployments that never opt in start no KV client or watch. On the write path, `X-Scope-ClientID` is read from the HTTP headers (remote write, OTLP over HTTP) or the gRPC metadata (OTLP over gRPC).
 

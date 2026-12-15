@@ -609,22 +609,33 @@ func (i *Lifecycler) loop(ctx context.Context) error {
 		setAutoJoinAfter(i.cfg.JoinAfter)
 	}
 
-	var heartbeatTickerChan <-chan time.Time
+	// The first heartbeat is jittered by its own timer. Both the timer and the ticker are only read
+	// by the select below, so no heartbeat can run once the loop has returned.
+	var firstHeartbeatTimer *time.Timer
+	var heartbeatTicker *time.Ticker
+	var firstHeartbeatChan, heartbeatTickerChan <-chan time.Time
 	startHeartbeat := func() {
+		// With an observe period this is called twice if the instance was not added in the ring at startup.
+		if heartbeatTicker != nil {
+			return
+		}
 		if uint64(i.cfg.HeartbeatPeriod) > 0 {
-			heartbeatTicker := time.NewTicker(i.cfg.HeartbeatPeriod)
+			heartbeatTicker = time.NewTicker(i.cfg.HeartbeatPeriod)
 			heartbeatTicker.Stop()
+			heartbeatTickerChan = heartbeatTicker.C
+
 			// We are jittering for at least half of the time and max the time of the heartbeat.
 			// If we jitter too soon, we can have problems of concurrency with autoJoin leaving the instance on ACTIVE without tokens
-			time.AfterFunc(time.Duration(uint64(i.cfg.HeartbeatPeriod/2)+uint64(mathrand.Int63())%uint64(i.cfg.HeartbeatPeriod/2)), func() {
-				i.heartbeat(ctx)
-				heartbeatTicker.Reset(i.cfg.HeartbeatPeriod)
-			})
-			defer heartbeatTicker.Stop()
-
-			heartbeatTickerChan = heartbeatTicker.C
+			firstHeartbeatTimer = time.NewTimer(time.Duration(uint64(i.cfg.HeartbeatPeriod/2) + uint64(mathrand.Int63())%uint64(i.cfg.HeartbeatPeriod/2)))
+			firstHeartbeatChan = firstHeartbeatTimer.C
 		}
 	}
+	defer func() {
+		utiltimer.StopAndDrainTimer(firstHeartbeatTimer)
+		if heartbeatTicker != nil {
+			heartbeatTicker.Stop()
+		}
+	}()
 	if addedInRing {
 		startHeartbeat()
 	}
@@ -690,6 +701,10 @@ func (i *Lifecycler) loop(ctx context.Context) error {
 				// keep observing
 				setObserveAfter(i.cfg.ObservePeriod)
 			}
+
+		case <-firstHeartbeatChan:
+			i.heartbeat(ctx)
+			heartbeatTicker.Reset(i.cfg.HeartbeatPeriod)
 
 		case <-heartbeatTickerChan:
 			i.heartbeat(ctx)

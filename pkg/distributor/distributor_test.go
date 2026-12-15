@@ -72,6 +72,18 @@ func init() {
 	randomStrings = util.GenerateRandomStrings()
 }
 
+func TestConfig_Validate_InvalidClientRateLimitKVStore(t *testing.T) {
+	t.Parallel()
+	cfg := Config{}
+	limits := validation.Limits{}
+	flagext.DefaultValues(&cfg, &limits)
+	cfg.ClientRateLimitKVStore.Store = "memberlsit"
+
+	err := cfg.Validate(limits)
+	require.ErrorIs(t, err, errInvalidClientRateLimitKVStore)
+	assert.Contains(t, err.Error(), "memberlsit")
+}
+
 func TestConfig_Validate(t *testing.T) {
 	t.Parallel()
 	tests := map[string]struct {
@@ -117,6 +129,13 @@ func TestConfig_Validate(t *testing.T) {
 				limits.IngestionTenantShardSize = -1
 			},
 			expected: errInvalidTenantShardSize,
+		},
+		"should pass with memberlist as the client-identity rate limit KV store": {
+			initConfig: func(cfg *Config) {
+				cfg.ClientRateLimitKVStore.Store = "memberlist"
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   nil,
 		},
 	}
 

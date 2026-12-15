@@ -31,11 +31,13 @@ type RemoteReadLimits interface {
 // The replica label is removed by the distributor when HA deduplication is enabled, so it is
 // never present on the stored series. For a federated request it is only returned when every
 // tenant has HA deduplication enabled with the same label, since other tenants store it.
-func haReplicaLabel(ctx context.Context, limits RemoteReadLimits) string {
+// If resolver is not nil, it is used to resolve the tenants of the request, so a regex org ID
+// is expanded to the tenants it matches, as done by the federated queryable.
+func haReplicaLabel(ctx context.Context, limits RemoteReadLimits, resolver users.Resolver) string {
 	if limits == nil {
 		return ""
 	}
-	tenantIDs, err := users.TenantIDs(ctx)
+	tenantIDs, err := users.TenantIDs(users.InjectResolver(ctx, resolver))
 	if err != nil {
 		return ""
 	}
@@ -75,8 +77,9 @@ func removeHAReplicaMatchers(matchers []*labels.Matcher, name string) []*labels.
 }
 
 // RemoteReadHandler handles Prometheus remote read requests. If limits is not nil, matchers on
-// the HA replica label are ignored for tenants having HA deduplication enabled.
-func RemoteReadHandler(q storage.Queryable, limits RemoteReadLimits, logger log.Logger) http.Handler {
+// the HA replica label are ignored for tenants having HA deduplication enabled. The tenants are
+// resolved with tenantResolver, or with the default resolver when it is nil.
+func RemoteReadHandler(q storage.Queryable, limits RemoteReadLimits, tenantResolver users.Resolver, logger log.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		var req client.ReadRequest
@@ -87,7 +90,7 @@ func RemoteReadHandler(q storage.Queryable, limits RemoteReadLimits, logger log.
 			return
 		}
 
-		replicaLabel := haReplicaLabel(ctx, limits)
+		replicaLabel := haReplicaLabel(ctx, limits, tenantResolver)
 
 		// Fetch samples for all queries in parallel.
 		resp := client.ReadResponse{

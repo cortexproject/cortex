@@ -5426,6 +5426,39 @@ func TestDistributor_PushClientIdentityRateLimiter_RejectedClientDoesNotSpendTen
 	require.NoError(t, err)
 }
 
+func TestDistributor_PushClientIdentityRateLimiter_TenantRejectionRefundsClient(t *testing.T) {
+	t.Parallel()
+
+	limits := &validation.Limits{}
+	flagext.DefaultValues(limits)
+	limits.ClientIdentityIngestionRateLimit = 10
+	limits.ClientIdentityIngestionBurstSize = 0
+	limits.IngestionRateStrategy = validation.LocalIngestionRateStrategy
+	limits.IngestionRate = 5 // tenant-level ceiling below the client's own budget.
+	limits.IngestionBurstSize = 5
+
+	distributors, _, _, _ := prepare(t, prepConfig{
+		numIngesters:     3,
+		happyIngesters:   3,
+		numDistributors:  1,
+		shardByAllLabels: true,
+		limits:           limits,
+	})
+
+	clientA := clientid.InjectIntoContext(user.InjectOrgID(context.Background(), "user"), "client-a")
+
+	// Passes the client check (10 <= 10) but not the tenant check (10 > 5).
+	_, err := distributors[0].Push(clientA, makeWriteRequest(0, 10, 0, 0))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ingestion rate limit (5) exceeded")
+	assert.NotContains(t, err.Error(), "client identity")
+
+	// The rejected request was never accepted, so it must not have used the
+	// client's budget: a request that fits both limits still goes through.
+	_, err = distributors[0].Push(clientA, makeWriteRequest(0, 5, 0, 0))
+	require.NoError(t, err)
+}
+
 // The token the distributor routes a series with must be the one the ingester
 // computes from the labels it receives, after sorting and dropping labels.
 func TestSeriesTokenMatchesIngesterToken(t *testing.T) {

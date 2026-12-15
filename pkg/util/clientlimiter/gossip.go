@@ -74,19 +74,23 @@ type clientCounterState struct {
 	windowStart int64 // unix nano, truncated to windowDuration
 	localCount  int64
 	// peers is the latest gossiped counter of every other replica. It is
-	// summed at admission time, skipping entries whose LastUpdateUnixNano is
-	// older than the retention, so a peer that goes quiet (or dies) stops
-	// counting without needing another gossip callback to say so.
+	// summed at admission time, counting only entries for the current window
+	// (see peerSum), so a peer that goes quiet (or dies) stops counting as
+	// soon as the window rolls over, without needing another gossip callback
+	// to say so. Stale entries are dropped from the gossiped state by
+	// pruneStaleReplicas / RemoveTombstones, using the retention.
 	peers map[string]*ReplicaCounter
 	dirty bool
 }
 
-// peerSum returns the sum of peer counts last updated at or after staleBefore.
-// Caller must hold cs.mu.
-func (cs *clientCounterState) peerSum(staleBefore int64) int64 {
+// peerSum returns the sum of peer counts recorded for the window starting at
+// windowStart. A peer's count for an older window must not be added again:
+// capacity covers a single window, and a replica that stops receiving traffic
+// never publishes a zero for the new window. Caller must hold cs.mu.
+func (cs *clientCounterState) peerSum(windowStart int64) int64 {
 	var sum int64
 	for _, c := range cs.peers {
-		if c != nil && c.LastUpdateUnixNano >= staleBefore {
+		if c != nil && c.WindowStartUnixNano == windowStart {
 			sum += c.Count
 		}
 	}
@@ -173,13 +177,42 @@ func (g *GossipLimiter) AllowN(now time.Time, tenantID, clientID string, n int) 
 	}
 
 	capacity := int64(limit*g.windowDuration.Seconds()) + int64(burst)
-	staleBefore := now.Add(-g.retention).UnixNano()
-	if cs.localCount+cs.peerSum(staleBefore)+int64(n) > capacity {
+	if cs.localCount+cs.peerSum(windowStart)+int64(n) > capacity {
 		return false
 	}
 	cs.localCount += int64(n)
 	cs.dirty = true
 	return true
+}
+
+// RefundN gives back n tokens previously consumed by a successful AllowN for
+// (tenantID, clientID), for when the request is then rejected by a later check
+// and so never accepted. It only has an effect if the client's current window
+// is still the one AllowN charged; a window that has rolled over since is
+// already reset, so there is nothing to give back.
+func (g *GossipLimiter) RefundN(now time.Time, tenantID, clientID string, n int) {
+	g.tenantsMu.RLock()
+	ts, ok := g.tenants[tenantID]
+	g.tenantsMu.RUnlock()
+	if !ok {
+		return
+	}
+
+	ts.mu.Lock()
+	cs, ok := ts.cache.Peek(clientID)
+	ts.mu.Unlock()
+	if !ok {
+		return
+	}
+
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+
+	if cs.windowStart != now.Truncate(g.windowDuration).UnixNano() {
+		return
+	}
+	cs.localCount = max(cs.localCount-int64(n), 0)
+	cs.dirty = true // gossip the corrected count.
 }
 
 func (g *GossipLimiter) getTenantState(now time.Time, tenantID string) *gossipTenantState {
@@ -327,15 +360,15 @@ func (g *GossipLimiter) applyPeerView(tenantID string, desc *ClientCounterDesc) 
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	// Merge already keeps only each source replica's most recent
-	// window/count (see ClientCounterDesc.Merge), so every entry here is that
-	// replica's latest known state -- no need to also filter by window here.
-	// Filtering on an exact window match would be actively wrong: flush+gossip
-	// latency is comparable to the window length itself, so a peer's report
-	// for "the current window" almost always arrives after this replica has
-	// already rolled over. Using the latest known count even when it's a
-	// window old is the deliberate approximation this design documents;
-	// staleness is handled at read time in AllowN via the retention cutoff.
+	// Merge keeps only each source replica's most recent window/count (see
+	// ClientCounterDesc.Merge), so every entry here is that replica's latest
+	// known state, possibly for an older window. We store it as-is and let
+	// AllowN (via peerSum) count only entries for its current window. The
+	// cost is that a peer's report for the current window is ignored until
+	// it has gossiped, so the global view lags by up to one gossip interval
+	// and a client can briefly exceed the limit; that is the documented
+	// approximation, and the alternative (re-adding a quiet peer's old
+	// window) would reject clients that are well under their limit.
 	for _, clientID := range ts.cache.Keys() {
 		cs, ok := ts.cache.Peek(clientID) // Peek: don't perturb LRU recency for a peer-driven update.
 		if !ok {

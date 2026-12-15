@@ -133,6 +133,10 @@ func (d *ClientCounterDesc) MergeContent() []string {
 // (e.g. after a rolling restart) would stay in the merged state forever.
 // GossipLimiter additionally ignores stale counters at read time, so
 // correctness doesn't depend on how often memberlist calls this.
+//
+// It returns total=0: memberlist reports total as the number of tombstones
+// left in the value (cortex_memberlist_client_kv_store_value_tombstones), and
+// this type keeps no tombstones, only live counters.
 func (d *ClientCounterDesc) RemoveTombstones(limit time.Time) (total, removed int) {
 	if limit.IsZero() {
 		return 0, 0
@@ -147,9 +151,7 @@ func (d *ClientCounterDesc) RemoveTombstones(limit time.Time) (total, removed in
 			if counter == nil || counter.LastUpdateUnixNano < staleBefore {
 				delete(entry.Replicas, replicaID)
 				removed++
-				continue
 			}
-			total++
 		}
 		if len(entry.Replicas) == 0 {
 			delete(d.Clients, clientID)

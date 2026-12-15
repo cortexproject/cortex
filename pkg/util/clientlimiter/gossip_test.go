@@ -68,12 +68,12 @@ func TestGossipLimiter_ConvergesAcrossReplicas(t *testing.T) {
 		}
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
-		return cs.peerSum(0)
+		return cs.peerSum(now.Truncate(testWindow).UnixNano())
 	})
 
 	// replicaB now sees replicaA's contribution and must combine it with its
 	// own before admitting further requests against the shared budget.
-	require.False(t, replicaB.AllowN(time.Now(), "tenant-1", "client-1", 1))
+	require.False(t, replicaB.AllowN(now, "tenant-1", "client-1", 1))
 }
 
 func TestGossipLimiter_WithoutPeers_EnforcesLocalWindow(t *testing.T) {
@@ -154,30 +154,65 @@ func TestGossipLimiter_KVClientFailureFailsOpen(t *testing.T) {
 	require.Equal(t, int32(1), builds.Load())
 }
 
-func TestGossipLimiter_StalePeerStopsCounting(t *testing.T) {
+func TestGossipLimiter_QuietPeerStopsCountingNextWindow(t *testing.T) {
 	kvClient, closer := consul.NewInMemoryClient(GetClientCounterDescCodec(), log.NewNopLogger(), nil)
 	t.Cleanup(func() { _ = closer.Close() })
 
 	strategy := fixedStrategy{limit: 50, burst: 0, trackedClientsLimit: 100} // capacity = 5 tokens/window
 	limiter := NewGossipLimiter(prometheus.NewRegistry(), "test", strategy, StaticKVClient(kvClient), "me", testWindow, time.Minute, log.NewNopLogger())
 
-	now := time.Now()
+	now := time.Now().Truncate(testWindow)
 	require.True(t, limiter.AllowN(now, "tenant-1", "client-1", 0))
 	limiter.applyPeerView("tenant-1", &ClientCounterDesc{Clients: map[string]*ClientEntry{
 		"client-1": {Replicas: map[string]*ReplicaCounter{
-			"dead-peer": {Count: 5, WindowStartUnixNano: now.Truncate(testWindow).UnixNano(), LastUpdateUnixNano: now.UnixNano()},
+			"quiet-peer": {Count: 5, WindowStartUnixNano: now.UnixNano(), LastUpdateUnixNano: now.UnixNano()},
 		}},
 	}})
 	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
 
-	// Once the peer has been silent past retention it no longer counts,
-	// with no further gossip callback needed.
-	later := now.Add(limiter.retention + testWindow)
-	require.True(t, limiter.AllowN(later, "tenant-1", "client-1", 1))
+	// The peer is well inside the retention but never published a count for
+	// later windows, so its old window must not be added again: the full
+	// per-window budget is available to this replica.
+	later := now.Add(2 * testWindow)
+	require.Less(t, 2*testWindow, limiter.retention)
+	require.True(t, limiter.AllowN(later, "tenant-1", "client-1", 5))
+	require.False(t, limiter.AllowN(later, "tenant-1", "client-1", 1))
 
 	// A client missing from the latest view loses its peer counters too.
 	limiter.applyPeerView("tenant-1", NewClientCounterDesc())
 	ts := limiter.getTenantState(now, "tenant-1")
 	cs, _ := ts.cache.Peek("client-1")
 	require.Empty(t, cs.peers)
+}
+
+func TestGossipLimiter_RefundN(t *testing.T) {
+	kvClient, closer := consul.NewInMemoryClient(GetClientCounterDescCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { _ = closer.Close() })
+
+	strategy := fixedStrategy{limit: 50, burst: 0, trackedClientsLimit: 100} // capacity = 5 tokens/window
+	limiter := NewGossipLimiter(prometheus.NewRegistry(), "test", strategy, StaticKVClient(kvClient), "me", testWindow, time.Minute, log.NewNopLogger())
+
+	now := time.Now().Truncate(testWindow)
+	require.True(t, limiter.AllowN(now, "tenant-1", "client-1", 5))
+	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
+
+	limiter.RefundN(now, "tenant-1", "client-1", 3)
+	require.True(t, limiter.AllowN(now, "tenant-1", "client-1", 3))
+	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
+
+	// Refunding more than was charged never takes the count below zero.
+	limiter.RefundN(now, "tenant-1", "client-1", 100)
+	require.True(t, limiter.AllowN(now, "tenant-1", "client-1", 5))
+	require.False(t, limiter.AllowN(now, "tenant-1", "client-1", 1))
+
+	// A refund for a window that has since rolled over must not touch the new
+	// window's count.
+	later := now.Add(2 * testWindow)
+	require.True(t, limiter.AllowN(later, "tenant-1", "client-1", 5))
+	limiter.RefundN(now, "tenant-1", "client-1", 5)
+	require.False(t, limiter.AllowN(later, "tenant-1", "client-1", 1))
+
+	// Unknown tenants/clients are a no-op.
+	limiter.RefundN(now, "nobody", "client-1", 1)
+	limiter.RefundN(now, "tenant-1", "nobody", 1)
 }

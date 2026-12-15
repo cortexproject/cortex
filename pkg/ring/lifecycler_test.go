@@ -1731,18 +1731,16 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 	})
 }
 
-func TestLifecyclerConfig_ValidateMinimizeSpreadOrdinalStrategy(t *testing.T) {
-	for _, tc := range []struct {
-		strategy, id string
-		err          error
-	}{
-		{strategy: "minimize-spread", id: "ingester"},
-		{strategy: "Minimize-Spread-Ordinal", id: "ingester-zone-a-12"},
-		{strategy: "minimize-spread-ordinal", id: "ingester", err: errOrdinalStrategyNeedsOrdinal},
-	} {
-		cfg := LifecyclerConfig{ID: tc.id, NumTokens: 1, TokensGeneratorStrategy: tc.strategy}
-		require.Equal(t, tc.err, cfg.Validate(), "%+v", tc)
-	}
+func TestNewLifecycler_MinimizeSpreadOrdinalStrategyNeedsOrdinal(t *testing.T) {
+	// No KV store is set: the instance ID is checked before the KV client is created.
+	cfg := testLifecyclerConfig(Config{}, "ingester")
+	cfg.TokensGeneratorStrategy = "minimize-spread-ordinal"
+
+	// A component that does not create this lifecycler validates the config too.
+	require.NoError(t, cfg.Validate())
+
+	_, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.Equal(t, errOrdinalStrategyNeedsOrdinal, err)
 }
 
 func TestNewLifecycler_TokensGenerator(t *testing.T) {

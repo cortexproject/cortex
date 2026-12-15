@@ -111,12 +111,6 @@ func (cfg *LifecyclerConfig) Validate() error {
 		return errInvalidTokensGeneratorStrategy
 	}
 
-	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
-		if _, _, ok := instanceOrdinal(cfg.ID); !ok {
-			return errOrdinalStrategyNeedsOrdinal
-		}
-	}
-
 	return nil
 }
 
@@ -195,6 +189,19 @@ func NewLifecycler(
 	logger log.Logger,
 	reg prometheus.Registerer,
 ) (*Lifecycler, error) {
+	tg := NewRandomTokenGenerator()
+
+	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
+		tg = NewMinimizeSpreadTokenGenerator()
+	} else if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
+		// Not in Validate: every component validates this config, but only the one that creates this
+		// lifecycler needs an instance ID with an ordinal.
+		if _, _, ok := instanceOrdinal(cfg.ID); !ok {
+			return nil, errOrdinalStrategyNeedsOrdinal
+		}
+		tg = NewMinimizeSpreadOrdinalTokenGenerator()
+	}
+
 	addr, err := GetInstanceAddr(cfg.Addr, cfg.InfNames, logger)
 	if err != nil {
 		return nil, err
@@ -218,14 +225,6 @@ func NewLifecycler(
 	// it's always set, so we use a noop FlushTransferer
 	if flushTransferer == nil {
 		flushTransferer = NewNoopFlushTransferer()
-	}
-
-	tg := NewRandomTokenGenerator()
-
-	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
-		tg = NewMinimizeSpreadTokenGenerator()
-	} else if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
-		tg = NewMinimizeSpreadOrdinalTokenGenerator()
 	}
 
 	l := &Lifecycler{

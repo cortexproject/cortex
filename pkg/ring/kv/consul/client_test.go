@@ -424,6 +424,31 @@ func TestCASMaxErrorAttempts(t *testing.T) {
 	require.Equal(t, int32(1), requests.Load())
 }
 
+func TestCASMaxErrorAttemptsAfterFailedWrite(t *testing.T) {
+	// Any error backoff would make the test exceed its deadline.
+	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})
+
+	server, writes := casTestServer(t, func(w http.ResponseWriter, _ int) {
+		http.Error(w, "unavailable", http.StatusTooManyRequests)
+	})
+
+	c, err := NewClient(Config{Host: server.URL, MaxCasRetries: 3}, codec.String{}, testLogger{}, prometheus.NewPedanticRegistry())
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	calls := 0
+	err = c.CAS(WithCASMaxErrorAttempts(ctx, 1), "test", func(in any) (any, bool, error) {
+		calls++
+		require.Equal(t, "value", in)
+		return "updated", false, nil
+	})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "failed to CAS test:")
+	require.Equal(t, 1, calls)
+	require.Len(t, writes(), 1)
+}
+
 func TestCASMaxErrorAttemptsRetriesConflicts(t *testing.T) {
 	// Any error backoff would make the test exceed its deadline.
 	setCASBackoff(t, backoff.Config{MinBackoff: time.Minute, MaxBackoff: time.Minute})

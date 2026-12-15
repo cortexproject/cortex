@@ -1058,9 +1058,20 @@ func (i *Lifecycler) autoJoin(ctx context.Context, targetState InstanceState, al
 
 		// At this point, we should not have any tokens, and we should be in PENDING state.
 		// Need to make sure we didn't change the num of tokens configured
-		myTokens, _ := ringDesc.TokensFor(i.ID)
+		myTokens, ringTokens := ringDesc.TokensFor(i.ID)
 		if !alreadyInRing {
 			myTokens = i.getTokens()
+			if strings.EqualFold(i.cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
+				// The strategy works out the same tokens for an instance that has none in the ring. Add
+				// the restored tokens to the ring first, so that it does not return them again. Leave out
+				// a token that another instance took while this one was out of the ring, or during an
+				// update that failed.
+				myTokens = slices.DeleteFunc(slices.Clone(myTokens), func(token uint32) bool {
+					_, taken := slices.BinarySearch(ringTokens, token)
+					return taken && !slices.Contains(ringDesc.Ingesters[i.ID].Tokens, token)
+				})
+				i.addToRing(ringDesc, myTokens)
+			}
 		}
 		needTokens := i.cfg.NumTokens - len(myTokens)
 

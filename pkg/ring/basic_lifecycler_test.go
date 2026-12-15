@@ -254,6 +254,23 @@ func TestBasicLifecycler_HeartbeatWhileRunning(t *testing.T) {
 	assert.Greater(t, testutil.ToFloat64(lifecycler.metrics.heartbeats), float64(0))
 }
 
+func TestBasicLifecycler_NoHeartbeatAfterStop(t *testing.T) {
+	ctx := context.Background()
+	cfg := prepareBasicLifecyclerConfig()
+	// The first heartbeat fires at a random time within this period, so most likely after the lifecycler has stopped.
+	cfg.HeartbeatPeriod = 500 * time.Millisecond
+
+	lifecycler, _, store, err := prepareBasicLifecycler(t, cfg)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, lifecycler))
+	require.NoError(t, services.StopAndAwaitTerminated(ctx, lifecycler))
+
+	require.Never(t, func() bool {
+		_, ok := getInstanceFromStore(t, store, testInstanceID)
+		return ok
+	}, 2*cfg.HeartbeatPeriod, 20*time.Millisecond, "the stopped instance must not be added back to the ring")
+}
+
 func TestBasicLifecycler_HeartbeatWhileStopping(t *testing.T) {
 	ctx := context.Background()
 	cfg := prepareBasicLifecyclerConfig()

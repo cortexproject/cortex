@@ -1222,6 +1222,30 @@ func TestRestartIngester_READONLY(t *testing.T) {
 	assert.Equal(t, READONLY, ingesters["ing2"].State)
 }
 
+func TestLifecycler_NoHeartbeatAfterStop(t *testing.T) {
+	ctx := context.Background()
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	cfg := testLifecyclerConfig(ringConfig, "ing1")
+	// The first heartbeat fires between 250ms and 500ms, so after the lifecycler has stopped.
+	cfg.HeartbeatPeriod = 500 * time.Millisecond
+
+	l, err := NewLifecycler(cfg, &noopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(ctx, l))
+	require.NoError(t, services.StopAndAwaitTerminated(ctx, l))
+
+	require.Never(t, func() bool {
+		d, err := ringStore.Get(ctx, ringKey)
+		return err != nil || len(GetOrCreateRingDesc(d).Ingesters) > 0
+	}, 2*cfg.HeartbeatPeriod, 20*time.Millisecond, "the stopped instance must not be added back to the ring")
+}
+
 func TestTokenFileOnDisk(t *testing.T) {
 	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
 	t.Cleanup(func() { assert.NoError(t, closer.Close()) })

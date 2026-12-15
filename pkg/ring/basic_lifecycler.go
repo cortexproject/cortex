@@ -198,21 +198,27 @@ func (l *BasicLifecycler) starting(ctx context.Context) error {
 }
 
 func (l *BasicLifecycler) running(ctx context.Context) error {
-	var heartbeatTickerChan <-chan time.Time
+	// The first heartbeat is jittered by its own timer. Both the timer and the ticker are only read
+	// by the select below, so no heartbeat can run once this function has returned.
+	var heartbeatTicker *time.Ticker
+	var firstHeartbeatChan, heartbeatTickerChan <-chan time.Time
 	if uint64(l.cfg.HeartbeatPeriod) > 0 {
-		heartbeatTicker := time.NewTicker(l.cfg.HeartbeatPeriod)
+		heartbeatTicker = time.NewTicker(l.cfg.HeartbeatPeriod)
 		heartbeatTicker.Stop()
-		time.AfterFunc(time.Duration(uint64(mathrand.Int63())%uint64(l.cfg.HeartbeatPeriod)), func() {
-			l.heartbeat(ctx)
-			heartbeatTicker.Reset(l.cfg.HeartbeatPeriod)
-		})
 		defer heartbeatTicker.Stop()
-
 		heartbeatTickerChan = heartbeatTicker.C
+
+		firstHeartbeatTimer := time.NewTimer(time.Duration(uint64(mathrand.Int63()) % uint64(l.cfg.HeartbeatPeriod)))
+		defer firstHeartbeatTimer.Stop()
+		firstHeartbeatChan = firstHeartbeatTimer.C
 	}
 
 	for {
 		select {
+		case <-firstHeartbeatChan:
+			l.heartbeat(ctx)
+			heartbeatTicker.Reset(l.cfg.HeartbeatPeriod)
+
 		case <-heartbeatTickerChan:
 			l.heartbeat(ctx)
 

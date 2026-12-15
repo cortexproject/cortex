@@ -237,7 +237,7 @@ func (t *Cortex) initOverridesExporter() (services.Service, error) {
 		return nil, errors.New("overrides-exporter has been enabled, but no runtime configuration file was configured")
 	}
 
-	exporter := validation.NewOverridesExporter(t.TenantLimits)
+	exporter := validation.NewOverridesExporter(t.TenantLimits, t.Cfg.RuntimeConfig.DefaultTenantID)
 	prometheus.MustRegister(exporter)
 
 	// the overrides exporter has no state and reads overrides for runtime configuration each time it

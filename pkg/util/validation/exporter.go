@@ -10,15 +10,19 @@ import (
 
 // OverridesExporter exposes per-tenant resource limit overrides as Prometheus metrics
 type OverridesExporter struct {
-	tenantLimits TenantLimits
-	description  *prometheus.Desc
+	tenantLimits    TenantLimits
+	defaultTenantID string
+	description     *prometheus.Desc
 }
 
 // NewOverridesExporter creates an OverridesExporter that reads updates to per-tenant
-// limits using the provided function.
-func NewOverridesExporter(tenantLimits TenantLimits) *OverridesExporter {
+// limits using the provided function. The overrides of defaultTenantID, the synthetic
+// tenant set by -runtime-config.default-tenant-id, are not exported because they do not
+// belong to a real tenant. An empty defaultTenantID exports every entry.
+func NewOverridesExporter(tenantLimits TenantLimits, defaultTenantID string) *OverridesExporter {
 	return &OverridesExporter{
-		tenantLimits: tenantLimits,
+		tenantLimits:    tenantLimits,
+		defaultTenantID: defaultTenantID,
 		description: prometheus.NewDesc(
 			"cortex_overrides",
 			"Resource limit overrides applied to tenants",
@@ -35,6 +39,9 @@ func (oe *OverridesExporter) Describe(ch chan<- *prometheus.Desc) {
 func (oe *OverridesExporter) Collect(ch chan<- prometheus.Metric) {
 	allLimits := oe.tenantLimits.AllByUserID()
 	for tenant, limits := range allLimits {
+		if oe.defaultTenantID != "" && tenant == oe.defaultTenantID {
+			continue
+		}
 		for metricName, value := range ExtractNumericalValues(limits) {
 			ch <- prometheus.MustNewConstMetric(oe.description, prometheus.GaugeValue, value, metricName, tenant)
 		}

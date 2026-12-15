@@ -96,3 +96,15 @@ func TestHeapLimit_LogsTypeAndBytes(t *testing.T) {
 		require.Contains(t, buf.String(), `msg="resource monitor heap limit" `+expected)
 	}
 }
+
+// The warning is how an operator learns that heap-based rejection and eviction are off.
+func TestHeapLimit_LogsWarningWhenContainerLimitIsUnreadable(t *testing.T) {
+	origContainer, origGo := containerMemoryLimit, goMemoryLimit
+	t.Cleanup(func() { containerMemoryLimit, goMemoryLimit = origContainer, origGo })
+	goMemoryLimit = func() int64 { return 1000 }
+	containerMemoryLimit = func() (uint64, error) { return 0, errors.New("permission denied") }
+
+	var buf bytes.Buffer
+	require.Equal(t, float64(0), HeapLimit(true, log.NewLogfmtLogger(&buf)))
+	require.Contains(t, buf.String(), `level=warn msg="resource monitor could not read the container memory limit, heap-based rejection and eviction are disabled" type=container err="permission denied"`)
+}

@@ -180,8 +180,9 @@ Cortex limit; only the token bucket enforcing it is split per client.
 
 ### Distributed enforcement via memberlist gossip
 
-Per-client limits are enforced by gossiping counters across distributors via a memberlist-backed
-KV client, following the same store/merge pattern the HA tracker uses for elected-replica state
+Per-client limits are enforced by gossiping counters across distributors via a KV client
+(`memberlist` is the intended backend; `consul`, `etcd` and `multi` also work, and the store is
+validated at startup), following the same store/merge pattern the HA tracker uses for elected-replica state
 (`pkg/ring/kv` with a `Merge`/`MergeContent`/`RemoveTombstones` proto type). Each distributor keeps
 its own local count of requests per `(tenant, client)` for a short fixed window (default 1s) and
 periodically gossips it; every distributor merges every other distributor's counts for the same key
@@ -190,12 +191,15 @@ and sums them to get the cluster-wide count.
 Concretely, for a `(tenant, client)` pair:
 
 - Each request increments this replica's own local counter for the current window and is admitted
-  or rejected against `local count + last-known sum of every other replica's count` versus the
-  tenant's configured limit (converted to a per-window capacity) plus burst.
+  or rejected against `local count + the last-known count of every other replica for the current
+  window` versus the tenant's configured limit (converted to a per-window capacity) plus burst. A
+  peer's count recorded for an older window is not added again: capacity covers one window, and a
+  replica that stops receiving a client's traffic never publishes a zero for the new window.
 - Once per window, each distributor writes its own count for every client it has locally seen
   activity for into the KV store (keyed by tenant), merging with whatever the other replicas have
   already written; stale replica entries (e.g. from a distributor that's shut down) are pruned in
-  the same operation.
+  the same operation, using a retention of several windows. Retention only decides when an entry is
+  removed from the shared state, never whether it counts toward admission.
 - Every distributor also watches the same KV prefix, so it learns other replicas' latest counts as
   they arrive and folds them into its own admission decisions.
 
@@ -207,12 +211,18 @@ This approach:
   not participating in any ring today.
 - **Fails open, by design.** A KV write/read failure means enforcement continues using whatever
   local/peer state is already known rather than blocking traffic; a per-client protection mechanism
-  should never itself become an availability incident.
+  should never itself become an availability incident. The flip side is that a misconfigured store
+  (for example the default `consul` with no consul deployed) degrades to per-replica counting
+  without blocking anything, so operators should set the store explicitly and alert on
+  `cortex_distributor_client_identity_gossip_cas_failures_total`; the distributor also logs which
+  store it uses when the limiter first starts.
 - **Trades ring-based exactness for approximation.** Because every replica publishes and merges its
   own counter rather than a single shard owner enforcing one authoritative count, the cluster-wide
   view any individual replica acts on lags peers by up to one gossip window, and a client spread
   evenly across all replicas can transiently exceed the configured limit by roughly one window's
-  worth of requests before the rest of the cluster catches up. For the "protect a shared tenant
+  worth of requests before the rest of the cluster catches up. Because only the current window's
+  peer counts are summed, the error is always an under-count, never a false rejection of a client
+  that is under its limit. For the "protect a shared tenant
   budget from one noisy client" use case this proposal targets, that's an acceptable trade for
   removing the ring/RPC dependency entirely; a strictly authoritative limit (never over by even one
   window) would need to go back to ring-based shard ownership, at the cost of the per-request RPC

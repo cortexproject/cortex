@@ -42,7 +42,7 @@ func TestRemoteReadHandler(t *testing.T) {
 			},
 		}, nil
 	})
-	handler := RemoteReadHandler(q, nil, log.NewNopLogger())
+	handler := RemoteReadHandler(q, nil, nil, log.NewNopLogger())
 
 	requestBody, err := proto.Marshal(&client.ReadRequest{
 		Queries: []*client.QueryRequest{
@@ -116,10 +116,23 @@ func (mockQuerier) Close() error {
 type mockRemoteReadLimits struct {
 	haEnabled map[string]bool
 	label     string
+	// labels overrides label for the given tenants.
+	labels map[string]string
 }
 
 func (m mockRemoteReadLimits) AcceptHASamples(userID string) bool { return m.haEnabled[userID] }
-func (m mockRemoteReadLimits) HAReplicaLabel(string) string       { return m.label }
+func (m mockRemoteReadLimits) HAReplicaLabel(userID string) string {
+	if l, ok := m.labels[userID]; ok {
+		return l
+	}
+	return m.label
+}
+
+// staticResolver resolves every request to the same tenants, like a regex resolver would.
+type staticResolver []string
+
+func (r staticResolver) TenantID(context.Context) (string, error)    { return r[0], nil }
+func (r staticResolver) TenantIDs(context.Context) ([]string, error) { return r, nil }
 
 type matcherCapturingQuerier struct {
 	mockQuerier
@@ -142,6 +155,7 @@ func TestRemoteReadHandler_HAReplicaLabel(t *testing.T) {
 
 	for name, tc := range map[string]struct {
 		limits   RemoteReadLimits
+		resolver users.Resolver
 		userID   string
 		matchers []*client.LabelMatcher
 		expected []string
@@ -182,6 +196,30 @@ func TestRemoteReadHandler_HAReplicaLabel(t *testing.T) {
 			matchers: queryMatchers,
 			expected: []string{`__name__="up"`, `cluster="prom-team1"`, `__replica__="replica1"`},
 		},
+		"federated request with HA tenants using different replica labels keeps the replica matcher": {
+			limits: mockRemoteReadLimits{
+				haEnabled: map[string]bool{"user-1": true, "user-2": true},
+				labels:    map[string]string{"user-1": "__replica__", "user-2": "replica"},
+			},
+			userID:   "user-1|user-2",
+			matchers: queryMatchers,
+			expected: []string{`__name__="up"`, `cluster="prom-team1"`, `__replica__="replica1"`},
+		},
+		"regex org ID with every matched tenant on HA removes the replica matcher": {
+			limits:   mockRemoteReadLimits{haEnabled: map[string]bool{"team-a": true, "team-b": true}, label: "__replica__"},
+			resolver: staticResolver{"team-a", "team-b"},
+			userID:   "team-.*",
+			matchers: queryMatchers,
+			expected: []string{`__name__="up"`, `cluster="prom-team1"`},
+		},
+		"regex org ID with a matched tenant without HA keeps the replica matcher": {
+			// The literal regex org ID gets the defaults, which have HA enabled here.
+			limits:   mockRemoteReadLimits{haEnabled: map[string]bool{"team-.*": true, "team-a": true}, label: "__replica__"},
+			resolver: staticResolver{"team-a", "team-b"},
+			userID:   "team-.*",
+			matchers: queryMatchers,
+			expected: []string{`__name__="up"`, `cluster="prom-team1"`, `__replica__="replica1"`},
+		},
 		"a non-equality matcher on the replica label is kept": {
 			limits: mockRemoteReadLimits{haEnabled: map[string]bool{"user-1": true}, label: "__replica__"},
 			userID: "user-1",
@@ -205,7 +243,7 @@ func TestRemoteReadHandler_HAReplicaLabel(t *testing.T) {
 			q := storage.QueryableFunc(func(mint, maxt int64) (storage.Querier, error) {
 				return matcherCapturingQuerier{mockQuerier: mockQuerier{}, got: &got}, nil
 			})
-			handler := RemoteReadHandler(q, tc.limits, log.NewNopLogger())
+			handler := RemoteReadHandler(q, tc.limits, tc.resolver, log.NewNopLogger())
 
 			requestBody, err := proto.Marshal(&client.ReadRequest{
 				Queries: []*client.QueryRequest{

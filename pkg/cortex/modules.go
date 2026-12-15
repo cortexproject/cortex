@@ -409,6 +409,13 @@ func (t *Cortex) initTenantFederation() (serv services.Service, err error) {
 //	                                          │                  │
 //	                                          └──────────────────┘
 func (t *Cortex) initQuerier() (serv services.Service, err error) {
+	// Resolve the tenants of remote read requests like the federated queryable does, so a regex
+	// org ID is expanded to the matched tenants.
+	var remoteReadResolver users.Resolver
+	if t.RegexResolver != nil {
+		remoteReadResolver = t.RegexResolver
+	}
+
 	// Create a internal HTTP handler that is configured with the Prometheus API routes and points
 	// to a Prometheus API struct instantiated with the Cortex Queryable.
 	internalQuerierRouter := api.NewQuerierHandler(
@@ -419,6 +426,7 @@ func (t *Cortex) initQuerier() (serv services.Service, err error) {
 		t.QuerierEngine,
 		t.MetadataQuerier,
 		t.OverridesConfig,
+		remoteReadResolver,
 		prometheus.DefaultRegisterer,
 		util_log.Logger,
 	)

@@ -246,11 +246,6 @@ func (s resultsCache) Do(ctx context.Context, r tripperware.Request) (tripperwar
 		return s.next.Do(ctx, r)
 	}
 
-	// Queriers truncate their results when the request has a limit. The cache must only store full
-	// results, since cached extents are reused for other limits and for sub-ranges, where a different
-	// set of series might come first. The limit is applied to the merged response by the round tripper.
-	r = tripperware.WithoutLimit(r)
-
 	// Build the user ID portion of the cache key.
 	// For regex-federation users the resolved tenant set is hashed and appended
 	// so that adding or removing a tenant invalidates cached entries automatically.
@@ -278,6 +273,12 @@ func (s resultsCache) Do(ctx context.Context, r tripperware.Request) (tripperwar
 		level.Debug(util_log.WithContext(ctx, s.logger)).Log("msg", "cache miss", "start", r.GetStart(), "spanID", jaegerSpanID(ctx))
 		return s.next.Do(ctx, r)
 	}
+
+	// Queriers truncate their results when the request has a limit. The cache must only store full
+	// results, since cached extents are reused for other limits and for sub-ranges, where a different
+	// set of series might come first. The limit is applied to the merged response by the round tripper.
+	// Requests which are too recent to be cached returned above and keep their limit.
+	r = tripperware.WithoutLimit(r)
 
 	ttl := s.getTTLForExtents(tenantIDs, []tripperware.Extent{{Start: r.GetStart(), End: r.GetEnd()}})
 	cached, ok := s.get(ctx, key, ttl)

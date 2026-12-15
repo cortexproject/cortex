@@ -104,10 +104,14 @@ func newLimitTestServer(t *testing.T, q *limitTestQuerier) *httptest.Server {
 }
 
 func newLimitTestTripperware(t *testing.T, cfg Config) tripperware.Tripperware {
+	return newLimitTestTripperwareWithLimits(t, cfg, mockLimits{})
+}
+
+func newLimitTestTripperwareWithLimits(t *testing.T, cfg Config, limits mockLimits) tripperware.Tripperware {
 	qa := querysharding.NewQueryAnalyzer()
 	queryRangeMiddlewares, _, err := Middlewares(cfg,
 		log.NewNopLogger(),
-		mockLimits{},
+		limits,
 		PrometheusResponseExtractor{},
 		nil,
 		qa,
@@ -337,4 +341,102 @@ func TestRoundTripWithLimitLabelsOrder(t *testing.T) {
 			require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
 		})
 	}
+}
+
+// TestRoundTripWithLimitAndRecentSplit covers a split range query whose older split goes through the
+// results cache, while its most recent split is too recent to be cached.
+func TestRoundTripWithLimitAndRecentSplit(t *testing.T) {
+	const step = time.Hour
+	now := time.Now()
+	todayStart := now.Truncate(limitTestDay)
+	start := todayStart.Add(-limitTestDay)
+
+	// The older split returns series b and c. The recent split returns series a, b and c, and a only
+	// exists in the recent split.
+	olderSeries := []string{"b", "c"}
+	recentSeries := []string{"a", "b", "c"}
+
+	querier := &limitTestQuerier{requests: atomic.NewInt64(0)}
+	s := httptest.NewServer(
+		middleware.AuthenticateUser.Wrap(
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				querier.requests.Inc()
+				splitStart, err := util.ParseTime(r.FormValue("start"))
+				require.NoError(t, err)
+				series := olderSeries
+				if splitStart >= todayStart.UnixMilli() {
+					series = recentSeries
+				}
+
+				limitParam := r.FormValue(util.QueryLimitParam)
+				querier.mu.Lock()
+				querier.forwardedLimits = append(querier.forwardedLimits, limitParam)
+				querier.mu.Unlock()
+				truncated := false
+				if limitParam != "" {
+					limit, err := strconv.Atoi(limitParam)
+					require.NoError(t, err)
+					if len(series) > limit {
+						series = series[:limit]
+						truncated = true
+					}
+				}
+
+				streams := make([]string, 0, len(series))
+				for _, job := range series {
+					streams = append(streams, fmt.Sprintf(`{"metric":{"job":%q},"values":[[%d,"1"]]}`, job, splitStart/1000))
+				}
+				warnings := ""
+				if truncated {
+					warnings = fmt.Sprintf(`,"warnings":[%q]`, util.QueryResultsTruncatedWarning)
+				}
+				_, _ = fmt.Fprintf(w, `{"status":"success","data":{"resultType":"matrix","result":[%s]}%s}`, strings.Join(streams, ","), warnings)
+			}),
+		),
+	)
+	defer s.Close()
+	u, err := url.Parse(s.URL)
+	require.NoError(t, err)
+	downstream := singleHostRoundTripper{host: u.Host, next: http.DefaultTransport}
+
+	// Requests starting today are too recent to be cached, older ones are cached.
+	tw := newLimitTestTripperwareWithLimits(t, Config{
+		SplitQueriesByInterval: limitTestDay,
+		CacheResults:           true,
+		CacheConfig:            cache.Config{Cache: cache.NewMockCache()},
+	}, mockLimits{maxCacheFreshness: now.Sub(todayStart) + step})
+
+	path := fmt.Sprintf("/api/v1/query_range?start=%d&end=%d&step=%d&query=up", start.Unix(), now.Unix(), int(step.Seconds()))
+
+	// The limit is only forwarded to the recent split, which bypasses the cache. The older split
+	// returns its full results, which are cached.
+	resp, err := doLimitTestQuery(t, tw, downstream, path+"&limit=2")
+	require.NoError(t, err)
+	require.Equal(t, []string{"", "2"}, sortedLimits(querier.limits()))
+	require.Equal(t, []string{util.QueryResultsTruncatedWarning}, resp.Warnings)
+
+	// The merged result keeps the first 2 series in labels order: a from the recent split, and b with
+	// its samples from both splits.
+	series := map[string]int{}
+	order := make([]string, 0, len(resp.Data.Result))
+	for _, r := range resp.Data.Result {
+		order = append(order, r.Metric["job"])
+		series[r.Metric["job"]] = len(r.Values)
+	}
+	require.Equal(t, []string{"a", "b"}, order)
+	require.Equal(t, map[string]int{"a": 1, "b": 2}, series)
+
+	// The older split was cached with its full results.
+	querier.reset()
+	resp, err = doLimitTestQuery(t, tw, downstream, path)
+	require.NoError(t, err)
+	require.Len(t, resp.Data.Result, 3)
+	require.Empty(t, resp.Warnings)
+	require.Equal(t, int64(1), querier.requests.Load())
+	require.Equal(t, []string{""}, querier.limits())
+}
+
+func sortedLimits(limits []string) []string {
+	slices.Sort(limits)
+	return limits
 }

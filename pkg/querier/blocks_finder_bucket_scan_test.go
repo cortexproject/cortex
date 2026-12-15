@@ -919,9 +919,11 @@ func TestBucketScanBlocksFinder_PruningDoesNotRaceWithConcurrentGetBlocks(t *tes
 		}
 	})
 
-	require.Error(t, s.scanBucket(ctx))
+	// Stop the reader before asserting, so it does not leak if the assertion fails.
+	err = s.scanBucket(ctx)
 	close(stop)
 	wg.Wait()
+	require.Error(t, err)
 
 	s.userMx.RLock()
 	_, hasUser1 := s.userMetas["user-1"]

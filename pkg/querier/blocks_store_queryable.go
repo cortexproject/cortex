@@ -75,10 +75,10 @@ type BlocksStoreSet interface {
 	services.Service
 
 	// GetClientsFor returns the store gateway clients that should be used to
-	// query the set of blocks in input. blockMaxTimes is used to pick each block's
-	// replication factor tier. The exclude parameter is the map of
+	// query the set of blocks in input. blockMaxTimes and now are used to pick each
+	// block's replication factor tier. The exclude parameter is the map of
 	// blocks -> store-gateway addresses that should be excluded.
-	GetClientsFor(userID string, blockIDs []ulid.ULID, blockMaxTimes map[ulid.ULID]int64, exclude map[ulid.ULID][]string, attemptedBlocksZones map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error)
+	GetClientsFor(userID string, blockIDs []ulid.ULID, blockMaxTimes map[ulid.ULID]int64, now time.Time, exclude map[ulid.ULID][]string, attemptedBlocksZones map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error)
 }
 
 // BlocksFinder is the interface used to find blocks for a given user and time range.
@@ -152,6 +152,7 @@ type BlocksStoreQueryable struct {
 	storeGatewayQueryStatsEnabled           bool
 	storeGatewayConsistencyCheckMaxAttempts int
 	storeGatewaySeriesBatchSize             int64
+	replicationFactorTiersEnabled           bool
 
 	// Subservices manager.
 	subservices        *services.Manager
@@ -269,7 +270,12 @@ func NewBlocksStoreQueryableFromConfig(querierCfg Config, gatewayCfg storegatewa
 		reg,
 	)
 
-	return NewBlocksStoreQueryable(stores, finder, consistency, limits, querierCfg, logger, reg)
+	queryable, err := NewBlocksStoreQueryable(stores, finder, consistency, limits, querierCfg, logger, reg)
+	if err != nil {
+		return nil, err
+	}
+	queryable.replicationFactorTiersEnabled = gatewayCfg.ShardingEnabled && gatewayCfg.ShardingRing.ToReplicationFactorTiers().Enabled()
+	return queryable, nil
 }
 
 func (q *BlocksStoreQueryable) starting(ctx context.Context) error {
@@ -315,6 +321,7 @@ func (q *BlocksStoreQueryable) Querier(mint, maxt int64) (storage.Querier, error
 		storeGatewayQueryStatsEnabled:           q.storeGatewayQueryStatsEnabled,
 		storeGatewayConsistencyCheckMaxAttempts: q.storeGatewayConsistencyCheckMaxAttempts,
 		storeGatewaySeriesBatchSize:             q.storeGatewaySeriesBatchSize,
+		replicationFactorTiersEnabled:           q.replicationFactorTiersEnabled,
 		nowFn:                                   time.Now,
 	}, nil
 }
@@ -337,6 +344,9 @@ type blocksStoreQuerier struct {
 
 	// The maximum number of series to be batched in a single gRPC response message from Store Gateways.
 	storeGatewaySeriesBatchSize int64
+
+	// Whether store-gateway replication factor tiers are configured.
+	replicationFactorTiersEnabled bool
 
 	nowFn func() time.Time
 }
@@ -540,7 +550,6 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(ctx context.Context, logg
 	var (
 		// At the beginning the list of blocks to query are all known blocks.
 		remainingBlocks = knownBlocks.GetULIDs()
-		blockMaxTimes   = make(map[ulid.ULID]int64, len(knownBlocks))
 		attemptedBlocks = map[ulid.ULID][]string{}
 		touchedStores   = map[string]struct{}{}
 
@@ -551,14 +560,22 @@ func (q *blocksStoreQuerier) queryWithConsistencyCheck(ctx context.Context, logg
 		retryableError error
 	)
 
-	for _, b := range knownBlocks {
-		blockMaxTimes[b.ID] = b.MaxTime
+	// Only needed to pick replication factor tiers. A nil map uses the default replication factor.
+	var blockMaxTimes map[ulid.ULID]int64
+	if q.replicationFactorTiersEnabled {
+		blockMaxTimes = make(map[ulid.ULID]int64, len(knownBlocks))
+		for _, b := range knownBlocks {
+			blockMaxTimes[b.ID] = b.MaxTime
+		}
 	}
+
+	// Fixed for all attempts, so a block can't change tier between retries.
+	now := time.Now()
 
 	for attempt := 1; attempt <= q.storeGatewayConsistencyCheckMaxAttempts; attempt++ {
 		// Find the set of store-gateway instances having the blocks. The exclude parameter is the
 		// map of blocks queried so far, with the list of store-gateway addresses for each block.
-		clients, err := q.stores.GetClientsFor(userID, remainingBlocks, blockMaxTimes, attemptedBlocks, attemptedBlocksZones)
+		clients, err := q.stores.GetClientsFor(userID, remainingBlocks, blockMaxTimes, now, attemptedBlocks, attemptedBlocksZones)
 		if err != nil {
 			// If it's a retry and we get an error, it means there are no more store-gateways left
 			// from which running another attempt, so we're just stopping retrying.

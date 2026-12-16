@@ -95,11 +95,26 @@ func TestReplicationFactorTiers_Validate(t *testing.T) {
 			tiers:    ReplicationFactorTiers{RecentMaxAge: 30 * 24 * time.Hour, RecentReplicationFactor: 18, MidMaxAge: 30 * 24 * time.Hour, MidReplicationFactor: 9},
 			expected: errInvalidReplicationFactorTiersOrder,
 		},
+		"tiers equal to the default replication factor": {
+			tiers: ReplicationFactorTiers{RecentMaxAge: 7 * 24 * time.Hour, RecentReplicationFactor: 3, MidMaxAge: 30 * 24 * time.Hour, MidReplicationFactor: 3},
+		},
+		"recent tier lower than mid tier": {
+			tiers:    ReplicationFactorTiers{RecentMaxAge: 7 * 24 * time.Hour, RecentReplicationFactor: 6, MidMaxAge: 30 * 24 * time.Hour, MidReplicationFactor: 9},
+			expected: errIncreasingReplicationFactorTiers,
+		},
+		"recent tier lower than the default replication factor": {
+			tiers:    ReplicationFactorTiers{RecentMaxAge: 7 * 24 * time.Hour, RecentReplicationFactor: 1},
+			expected: errIncreasingReplicationFactorTiers,
+		},
+		"mid tier lower than the default replication factor": {
+			tiers:    ReplicationFactorTiers{RecentMaxAge: 7 * 24 * time.Hour, RecentReplicationFactor: 9, MidMaxAge: 30 * 24 * time.Hour, MidReplicationFactor: 2},
+			expected: errIncreasingReplicationFactorTiers,
+		},
 	}
 
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
-			assert.Equal(t, testData.expected, testData.tiers.Validate())
+			assert.Equal(t, testData.expected, testData.tiers.Validate(3))
 		})
 	}
 }

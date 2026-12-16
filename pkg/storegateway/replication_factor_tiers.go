@@ -9,6 +9,7 @@ var (
 	errInvalidRecentReplicationFactorTier = errors.New("invalid store-gateway recent blocks replication factor tier: when recent-max-age is set, recent-replication-factor must be greater than 0")
 	errInvalidMidReplicationFactorTier    = errors.New("invalid store-gateway mid blocks replication factor tier: when mid-max-age is set, mid-replication-factor must be greater than 0")
 	errInvalidReplicationFactorTiersOrder = errors.New("invalid store-gateway replication factor tiers: recent-max-age must be lower than mid-max-age")
+	errIncreasingReplicationFactorTiers   = errors.New("invalid store-gateway replication factor tiers: the replication factor must not increase with block age (recent-replication-factor >= mid-replication-factor >= replication-factor)")
 )
 
 // ReplicationFactorTiers sets a block's replication factor from its age (now - MaxTime),
@@ -43,8 +44,9 @@ func (t ReplicationFactorTiers) ReplicationFactorFor(blockMaxTime int64, now tim
 	return 0
 }
 
-// Validate the tiers.
-func (t ReplicationFactorTiers) Validate() error {
+// Validate the tiers. The replication factor must not increase with age, because the
+// grace period only covers a block moving to a lower replication factor.
+func (t ReplicationFactorTiers) Validate(defaultReplicationFactor int) error {
 	if t.RecentMaxAge > 0 && t.RecentReplicationFactor <= 0 {
 		return errInvalidRecentReplicationFactorTier
 	}
@@ -53,6 +55,18 @@ func (t ReplicationFactorTiers) Validate() error {
 	}
 	if t.RecentMaxAge > 0 && t.MidMaxAge > 0 && t.RecentMaxAge >= t.MidMaxAge {
 		return errInvalidReplicationFactorTiersOrder
+	}
+
+	// Walk the enabled tiers from oldest to youngest.
+	prev := defaultReplicationFactor
+	if t.MidMaxAge > 0 {
+		if t.MidReplicationFactor < prev {
+			return errIncreasingReplicationFactorTiers
+		}
+		prev = t.MidReplicationFactor
+	}
+	if t.RecentMaxAge > 0 && t.RecentReplicationFactor < prev {
+		return errIncreasingReplicationFactorTiers
 	}
 	return nil
 }

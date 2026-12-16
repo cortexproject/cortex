@@ -596,7 +596,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor(t *testing.T) {
 				return err == nil && len(all.Instances) > 0
 			})
 
-			clients, err := s.GetClientsFor(userID, testData.queryBlocks, nil, testData.exclude, testData.attemptedBlocksZones)
+			clients, err := s.GetClientsFor(userID, testData.queryBlocks, nil, time.Time{}, testData.exclude, testData.attemptedBlocksZones)
 			assert.Equal(t, testData.expectedErr, err)
 
 			if testData.expectedErr == nil {
@@ -663,7 +663,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ShouldSupportRandomLoadBalancin
 	distribution := map[string]int{}
 
 	for range numRuns {
-		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, nil, nil)
+		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, time.Time{}, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, clients, 1)
 
@@ -756,7 +756,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ShouldUseReplicationFactorTiers
 		// Random load balancing, so enough runs reach every candidate.
 		candidates := map[string]struct{}{}
 		for range numRuns {
-			clients, err := s.GetClientsFor(userID, []ulid.ULID{blockID}, blockMaxTimes, nil, nil)
+			clients, err := s.GetClientsFor(userID, []ulid.ULID{blockID}, blockMaxTimes, now, nil, nil)
 			require.NoError(t, err)
 			for addr := range getStoreGatewayClientAddrs(clients) {
 				candidates[addr] = struct{}{}
@@ -831,7 +831,7 @@ func TestBlocksStoreReplicationSet_GetClientsFor_ZoneAwareness(t *testing.T) {
 		attemptedBlocksZone := map[ulid.ULID]map[string]int{
 			block1: blocksMap[i%3],
 		}
-		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, nil, attemptedBlocksZone)
+		clients, err := s.GetClientsFor(userID, []ulid.ULID{block1}, nil, time.Time{}, nil, attemptedBlocksZone)
 		require.NoError(t, err)
 		require.Len(t, clients, 1)
 		for c := range clients {

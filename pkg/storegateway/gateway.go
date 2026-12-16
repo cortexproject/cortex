@@ -98,7 +98,7 @@ func (cfg *Config) Validate(limits validation.Limits, monitoredResources flagext
 			return errInvalidTenantShardSize
 		}
 
-		if err := cfg.ShardingRing.ToReplicationFactorTiers().Validate(); err != nil {
+		if err := cfg.ShardingRing.ToReplicationFactorTiers().Validate(cfg.ShardingRing.ReplicationFactor); err != nil {
 			return err
 		}
 	}

@@ -1,6 +1,7 @@
 package queryapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/querier"
 	"github.com/cortexproject/cortex/pkg/querier/series"
 	"github.com/cortexproject/cortex/pkg/querier/stats"
+	"github.com/cortexproject/cortex/pkg/util/validation"
 )
 
 type mockSampleAndChunkQueryable struct {
@@ -536,4 +538,127 @@ func createTestLogicalPlan(t *testing.T, start, end int64, stepDuration int64) [
 	require.NoError(t, err)
 
 	return byteval
+}
+
+type selectFuncQuerier struct {
+	mockQuerier
+	selectFn func(ctx context.Context) storage.SeriesSet
+}
+
+func (m selectFuncQuerier) Select(ctx context.Context, _ bool, _ *storage.SelectHints, _ ...*labels.Matcher) storage.SeriesSet {
+	return m.selectFn(ctx)
+}
+
+func Test_TimeoutClassification(t *testing.T) {
+	const classificationLog = "query shard timed out with classification"
+
+	waitForContext := func(ctx context.Context) storage.SeriesSet {
+		<-ctx.Done()
+		return storage.ErrSeriesSet(ctx.Err())
+	}
+
+	tests := map[string]struct {
+		cfg stats.PhaseTrackerConfig
+		// cancelRequest cancels the request context while the query is running.
+		cancelRequest bool
+		selectFn      func(ctx context.Context) storage.SeriesSet
+		// The Prometheus engine reports the cancellation instead of the original error.
+		expectedCode       int
+		expectedThanosCode int
+		expectedLog        bool
+	}{
+		"canceled query, classification disabled": {
+			cfg:                stats.PhaseTrackerConfig{TotalTimeout: time.Minute, EvalTimeThreshold: time.Minute},
+			cancelRequest:      true,
+			selectFn:           waitForContext,
+			expectedCode:       statusClientClosedConnection,
+			expectedThanosCode: statusClientClosedConnection,
+		},
+		"canceled query, classification enabled": {
+			cfg:                stats.PhaseTrackerConfig{Enabled: true, TotalTimeout: time.Minute, EvalTimeThreshold: time.Minute},
+			cancelRequest:      true,
+			selectFn:           waitForContext,
+			expectedCode:       statusClientClosedConnection,
+			expectedThanosCode: statusClientClosedConnection,
+		},
+		"canceled query above the eval time threshold, classification enabled": {
+			cfg:                stats.PhaseTrackerConfig{Enabled: true, TotalTimeout: time.Minute, EvalTimeThreshold: time.Nanosecond},
+			cancelRequest:      true,
+			selectFn:           waitForContext,
+			expectedCode:       statusClientClosedConnection,
+			expectedThanosCode: statusClientClosedConnection,
+		},
+		"query failed with a user error after being canceled, classification enabled": {
+			cfg:           stats.PhaseTrackerConfig{Enabled: true, TotalTimeout: time.Minute, EvalTimeThreshold: time.Minute},
+			cancelRequest: true,
+			selectFn: func(context.Context) storage.SeriesSet {
+				return storage.ErrSeriesSet(validation.LimitError("limit exceeded"))
+			},
+			expectedCode:       statusClientClosedConnection,
+			expectedThanosCode: http.StatusUnprocessableEntity,
+		},
+		"deadline exceeded below the eval time threshold, classification enabled": {
+			cfg:                stats.PhaseTrackerConfig{Enabled: true, TotalTimeout: 50 * time.Millisecond, EvalTimeThreshold: time.Minute},
+			selectFn:           waitForContext,
+			expectedCode:       http.StatusGatewayTimeout,
+			expectedThanosCode: http.StatusGatewayTimeout,
+			expectedLog:        true,
+		},
+		"deadline exceeded above the eval time threshold, classification enabled": {
+			cfg:                stats.PhaseTrackerConfig{Enabled: true, TotalTimeout: 50 * time.Millisecond, EvalTimeThreshold: time.Millisecond},
+			selectFn:           waitForContext,
+			expectedCode:       http.StatusUnprocessableEntity,
+			expectedThanosCode: http.StatusUnprocessableEntity,
+			expectedLog:        true,
+		},
+	}
+
+	for name, tc := range tests {
+		for _, thanosEngine := range []bool{false, true} {
+			for _, path := range []string{
+				"/api/v1/query?query=test&time=1536673670",
+				"/api/v1/query_range?query=test&start=1536673665&end=1536673670&step=5",
+			} {
+				t.Run(fmt.Sprintf("%s/thanos=%t%s", name, thanosEngine, strings.SplitN(path, "?", 2)[0]), func(t *testing.T) {
+					_, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), "user-1"))
+					ctx, cancel := context.WithCancel(ctx)
+					defer cancel()
+
+					queryable := &mockSampleAndChunkQueryable{
+						queryableFn: func(_, _ int64) (storage.Querier, error) {
+							return selectFuncQuerier{selectFn: func(ctx context.Context) storage.SeriesSet {
+								if tc.cancelRequest {
+									cancel()
+								}
+								return tc.selectFn(ctx)
+							}}, nil
+						},
+					}
+
+					engine := engine2.New(
+						promql.EngineOpts{MaxSamples: 100, Timeout: time.Minute},
+						engine2.ThanosEngineConfig{Enabled: thanosEngine},
+						prometheus.NewRegistry())
+
+					var logs bytes.Buffer
+					logger := log.NewLogfmtLogger(log.NewSyncWriter(&logs))
+					c := NewQueryAPI(engine, querier.NewErrorTranslateSampleAndChunkQueryable(queryable), querier.StatsRenderer, logger, []v1.Codec{v1.JSONCodec{}}, regexp.MustCompile(".*"), tc.cfg)
+
+					router := mux.NewRouter()
+					router.Path("/api/v1/query").Methods("GET").Handler(c.Wrap(c.InstantQueryHandler))
+					router.Path("/api/v1/query_range").Methods("GET").Handler(c.Wrap(c.RangeQueryHandler))
+
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
+
+					expectedCode := tc.expectedCode
+					if thanosEngine {
+						expectedCode = tc.expectedThanosCode
+					}
+					require.Equal(t, expectedCode, rec.Code, rec.Body.String())
+					require.Equal(t, tc.expectedLog, strings.Contains(logs.String(), classificationLog), logs.String())
+				})
+			}
+		}
+	}
 }

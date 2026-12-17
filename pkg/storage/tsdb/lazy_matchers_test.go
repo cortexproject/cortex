@@ -770,7 +770,7 @@ func TestFetchWithLazyMatchers_PresenceMatchersMatchEager(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, head.Close()) })
 
 	app := head.Appender(ctx)
-	for i := 0; i < selectedSeries; i++ {
+	for i := range selectedSeries {
 		b := labels.NewScratchBuilder(5)
 		b.Add(labels.MetricName, "m")
 		b.Add("id", strconv.Itoa(i))
@@ -791,7 +791,7 @@ func TestFetchWithLazyMatchers_PresenceMatchersMatchEager(t *testing.T) {
 		require.NoError(t, err)
 	}
 	// Raise the cardinality of pod and container well above the selected set.
-	for i := 0; i < otherSeries; i++ {
+	for i := range otherSeries {
 		_, err := app.Append(0, labels.FromStrings(labels.MetricName, "other", "pod", "other-"+strconv.Itoa(i), "container", "c-"+strconv.Itoa(i)), 0, 0)
 		require.NoError(t, err)
 	}

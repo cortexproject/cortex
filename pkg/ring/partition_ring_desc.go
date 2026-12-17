@@ -323,6 +323,24 @@ func errMemberZone(instanceID, live, want string) error {
 	return fmt.Errorf("member %s is live in zone %s, not %s", instanceID, live, want)
 }
 
+// refreshMember writes the live member's address and state into the partition it
+// already holds.
+func (d *PartitionRingDesc) refreshMember(partitionID string, m PartitionMember, requiredZones int, now time.Time) error {
+	p := d.Partitions[partitionID]
+	inst := p.Instances[m.ID]
+
+	if inst.Zone != m.Zone {
+		return fmt.Errorf("partition %s does not take member %s: %w", partitionID, m.ID, errMemberZone(m.ID, inst.Zone, m.Zone))
+	}
+	if memberIsUnchanged(p, m) {
+		d.reconcilePartition(partitionID, p, requiredZones, now)
+		return nil
+	}
+
+	d.putMember(partitionID, p, m, requiredZones, now)
+	return nil
+}
+
 // memberIsUnchanged reports whether the partition already holds the member live
 // and exactly as given. Rewriting it would advance the timestamp a merge
 // resolves member conflicts on for a write that says nothing new.

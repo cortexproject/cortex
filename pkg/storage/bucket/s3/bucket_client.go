@@ -15,6 +15,7 @@ import (
 	"github.com/thanos-io/objstore/providers/s3"
 
 	"github.com/cortexproject/cortex/pkg/util/backoff"
+	cortex_errors "github.com/cortexproject/cortex/pkg/util/errors"
 )
 
 var defaultOperationRetries = 5
@@ -140,6 +141,11 @@ func (b *BucketWithRetries) retry(ctx context.Context, f func() error, operation
 			return lastErr
 		}
 		if b.bucket.IsObjNotFoundErr(lastErr) || b.bucket.IsAccessDeniedErr(lastErr) {
+			return lastErr
+		}
+		// The caller asked for this error to be returned as is, for example a sentinel
+		// an Iter callback uses to stop the iteration early.
+		if cortex_errors.IsNonRetryableError(lastErr) {
 			return lastErr
 		}
 		retries.Wait()

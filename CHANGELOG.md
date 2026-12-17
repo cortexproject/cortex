@@ -64,6 +64,7 @@
 * [BUGFIX] Ingester: Fix the expanded postings cache returning the postings of a different query when two matcher sets encoded to the same cache key, for example `a="~x"` and `a=~"x"`, or `a="x|b=y"` and `a="x", b="y"`. The key now length-prefixes each name and value. #8012
 * [BUGFIX] Ruler: Stop logging `error starting notifier discovery manager` with `err="context canceled"` when a tenant's notifier is stopped, which happens whenever a tenant no longer has rule groups on a ruler (for example after rule groups are resharded) and for every tenant on ruler shutdown. #8013
 * [BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing `msg` key or an unpaired value. #8030
+* [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
 
 ## 1.22.0 2026-11-19
 

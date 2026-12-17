@@ -3,7 +3,6 @@ package ring
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,71 +105,11 @@ func (d *PartitionRingDesc) PartitionForMember(instanceID string) (string, error
 	return winner, nil
 }
 
-// ClaimPartition gives the instance a partition to own, and reports the
-// partition ID and whether the partition had to be created. An instance already
-// a live member keeps that partition, with the given address and state written
-// through, so the caller passes the state the ring should hold. requiredZones
-// is how many distinct zones a partition needs before it is writable.
-func (d *PartitionRingDesc) ClaimPartition(m PartitionMember, requiredZones int, now time.Time) (string, bool, error) {
-	if err := m.validate(); err != nil {
-		return "", false, err
-	}
-	if requiredZones <= 0 {
-		return "", false, fmt.Errorf("required zones must be positive, got %d", requiredZones)
-	}
-
-	switch id, err := d.PartitionForMember(m.ID); {
-	case err == nil:
-		if err := d.refreshMember(id, m, requiredZones, now); err != nil {
-			return "", false, err
-		}
-		return id, false, nil
-	case !errors.Is(err, ErrPartitionMemberNotFound):
-		return "", false, err
-	}
-
-	// An ID that cannot be placed by index is passed over when joining, and fails
-	// creation, where the lowest free index is not sound without the whole ring.
-	indexes, unplaceable := d.partitionIndexes()
-
-	for _, index := range indexes {
-		id := FormatPartitionID(index)
-		p := d.Partitions[id]
-		// A claim is a new owner arriving, and a drained partition takes no
-		// writes, so the new owner could not serve the token range handed to it.
-		if partitionHasReadOnlyMember(p) {
-			continue
-		}
-		if d.validateMemberInPartition(p, m, requiredZones) == nil {
-			d.putMember(id, p, m, requiredZones, now)
-			return id, false, nil
-		}
-	}
-
-	if len(unplaceable) > 0 {
-		slices.Sort(unplaceable)
-		return "", false, fmt.Errorf("cannot create a partition: %d partition ID(s) are not canonical, including %q", len(unplaceable), unplaceable[0])
-	}
-
-	// Creating is only worth trying if the member could join the new partition.
-	if err := d.validateMemberInPartition(PartitionDesc{State: PARTITION_NON_READY}, m, requiredZones); err != nil {
-		return "", false, err
-	}
-
-	id, err := d.createPartition(lowestFreePartitionIndex(d.Partitions, indexes), now)
-	if err != nil {
-		return "", false, err
-	}
-	d.putMember(id, d.Partitions[id], m, requiredZones, now)
-	return id, true, nil
-}
-
 // AddMember adds the instance to an existing partition, and moves the partition
-// to ACTIVE if that completes its required zones. An instance rejoins the
-// partition it owns this way, a READONLY one included; a new one gets its
-// partition from ClaimPartition. Nothing here checks whether the instance is
-// live in another partition: the caller resolves its own with
-// PartitionForMember, and removes a stray entry elsewhere in a separate write.
+// to ACTIVE if that completes its required zones. An instance joins, or rejoins,
+// the partition it owns this way, a READONLY one included. Nothing here checks
+// whether the instance is live in another partition: the caller resolves its own
+// with PartitionForMember, and removes a stray entry elsewhere in a separate write.
 func (d *PartitionRingDesc) AddMember(partitionID string, m PartitionMember, requiredZones int, now time.Time) error {
 	if err := m.validate(); err != nil {
 		return err
@@ -466,42 +405,6 @@ func (d *PartitionRingDesc) member(partitionID, instanceID string) (PartitionDes
 		return PartitionDesc{}, InstanceDesc{}, fmt.Errorf("%w: %s in partition %s", ErrPartitionMemberNotFound, instanceID, partitionID)
 	}
 	return p, inst, nil
-}
-
-// partitionIndexes returns the indexes of every partition whose ID is in
-// canonical form, ascending, along with the IDs that are not.
-func (d *PartitionRingDesc) partitionIndexes() ([]int, []string) {
-	indexes := make([]int, 0, len(d.Partitions))
-	var unplaceable []string
-
-	for id := range d.Partitions {
-		index, err := ParsePartitionID(id)
-		if err != nil {
-			unplaceable = append(unplaceable, id)
-			continue
-		}
-		indexes = append(indexes, index)
-	}
-
-	slices.Sort(indexes)
-	return indexes, unplaceable
-}
-
-// lowestFreePartitionIndex returns the lowest index that is absent from the ring
-// or holds a DELETED partition. Indexes are kept dense because the token scheme
-// only spreads evenly when every lower index exists.
-func lowestFreePartitionIndex(partitions map[string]PartitionDesc, sortedIndexes []int) int {
-	next := 0
-	for _, index := range sortedIndexes {
-		if index > next {
-			break
-		}
-		if partitions[FormatPartitionID(index)].State == PARTITION_DELETED {
-			return index
-		}
-		next = index + 1
-	}
-	return next
 }
 
 // partitionTargetState returns the state the partition belongs in. DELETED is

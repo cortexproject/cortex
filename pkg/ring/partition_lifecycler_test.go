@@ -43,7 +43,7 @@ const (
 var partitionLifecyclerZones = []string{"zone-a", "zone-b", "zone-c"}
 
 // partitionLifecyclerStore returns an in-memory consul client holding the
-// partition ring, with a raised CAS retry allowance to survive colliding claims.
+// partition ring, with a raised CAS retry allowance to survive colliding joins.
 func partitionLifecyclerStore(t *testing.T) kv.Client {
 	t.Helper()
 
@@ -67,7 +67,7 @@ func partitionLifecyclerDynamoDBStore(t *testing.T) kv.Client {
 }
 
 // partitionLifecyclerBackends are the KV backends the tests run over. They
-// serialise a claim differently: consul per ring key, DynamoDB per partition row.
+// serialise a join differently: consul per ring key, DynamoDB per partition row.
 var partitionLifecyclerBackends = []struct {
 	name  string
 	store func(*testing.T) kv.Client
@@ -235,14 +235,15 @@ func startTestPartitionLifecycler(t *testing.T, cfg LifecyclerConfig, join parti
 }
 
 // startTestPartitionLifecyclerSet starts one lifecycler per zone for each of
-// groups and waits until every member is ACTIVE, ordered by group then zone.
+// groups, as pod <group> of one StatefulSet per zone, and waits until every
+// member is ACTIVE, ordered by group then zone.
 func startTestPartitionLifecyclerSet(t *testing.T, store kv.Client, groups int, join partitionLifecyclerJoin, concurrent bool, tokenDir string) []*PartitionLifecycler {
 	t.Helper()
 
 	ls := make([]*PartitionLifecycler, 0, groups*len(partitionLifecyclerZones))
 	for group := range groups {
 		for _, zone := range partitionLifecyclerZones {
-			cfg := partitionLifecyclerTestConfig(store, fmt.Sprintf("ingester-%d-%s", group, zone), zone)
+			cfg := partitionLifecyclerTestConfig(store, fmt.Sprintf("ingester-%s-%d", zone, group), zone)
 			if tokenDir != "" {
 				cfg.TokensFilePath = filepath.Join(tokenDir, cfg.ID+".json")
 			}
@@ -517,6 +518,8 @@ func TestPartitionLifecycler_StartBuildsOnePartitionPerSetOfZones(t *testing.T) 
 	}
 }
 
+// TestPartitionLifecycler_ConcurrentStartFillsEachZoneSlotOnce checks concurrent starts
+// over each backend end in the layout the ordinals decide.
 func TestPartitionLifecycler_ConcurrentStartFillsEachZoneSlotOnce(t *testing.T) {
 	for _, backend := range partitionLifecyclerBackends {
 		t.Run(backend.name, func(t *testing.T) {
@@ -525,10 +528,15 @@ func TestPartitionLifecycler_ConcurrentStartFillsEachZoneSlotOnce(t *testing.T) 
 
 			ls := startTestPartitionLifecyclerSet(t, store, groups, joinOnRequest, true, "")
 
-			// The claims were serialised rather than racing.
+			// The joins were serialised rather than racing.
 			desc := readPartitionRing(t, store)
 			assert.Len(t, assertPartitionZonesUnique(t, desc), len(ls))
 			assert.Len(t, desc.Partitions, groups)
+
+			// The set is ordered by ordinal, then zone, and pod N of each zone owns p-N.
+			for idx, l := range ls {
+				assert.Equalf(t, FormatPartitionID(idx/len(partitionLifecyclerZones)), l.PartitionID(), "partition of %s", l.ID)
+			}
 		})
 	}
 }
@@ -572,10 +580,10 @@ func TestPartitionLifecycler_RefusesAnExtraZoneNamedInItsTokenFile(t *testing.T)
 
 	store := partitionLifecyclerStore(t)
 	for _, zone := range partitionLifecyclerZones {
-		startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+zone, zone), joinOnStartup, ACTIVE)
+		startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+zone+"-0", zone), joinOnStartup, ACTIVE)
 	}
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-zone-d", "zone-d")
+	cfg := partitionLifecyclerTestConfig(store, "ingester-zone-d-0", "zone-d")
 	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(lostIndex)}.StoreToFile(cfg.TokensFilePath))
 
@@ -593,15 +601,15 @@ func TestPartitionLifecycler_AStaleMemberStillHoldsItsZone(t *testing.T) {
 
 	members := map[string]InstanceDesc{}
 	for _, zone := range partitionLifecyclerZones {
-		m := seededMember("ingester-"+zone, zone, ACTIVE)
+		m := seededMember("ingester-"+zone+"-0", zone, ACTIVE)
 		m.Timestamp = time.Now().Add(-time.Hour).Unix()
-		members["ingester-"+zone] = m
+		members["ingester-"+zone+"-0"] = m
 	}
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_ACTIVE, members)
 	})
 
-	l := newTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-zone-d", "zone-d"), joinOnStartup)
+	l := newTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-zone-d-0", "zone-d"), joinOnStartup)
 	require.Error(t, services.StartAndAwaitRunning(context.Background(), l))
 }
 
@@ -612,16 +620,16 @@ func TestPartitionLifecycler_ADeletedPartitionHoldsNoZone(t *testing.T) {
 
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-			"ingester-a": seededMember("ingester-a", partitionLifecyclerZones[0], ACTIVE),
-			"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
+			"ingester-a-0": seededMember("ingester-a-0", partitionLifecyclerZones[0], ACTIVE),
+			"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
 		})
 		// A merge can leave a live member in a DELETED partition.
 		desc.Partitions[FormatPartitionID(1)] = seededPartition(t, 1, PARTITION_DELETED, map[string]InstanceDesc{
-			"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+			"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 		})
 	})
 
-	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-d", "zone-d"), joinOnStartup, ACTIVE)
+	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-d-0", "zone-d"), joinOnStartup, ACTIVE)
 	assert.Equal(t, FormatPartitionID(0), l.PartitionID())
 }
 
@@ -632,7 +640,7 @@ func TestPartitionLifecycler_AZoneCanReplaceOneWhoseMembersLeft(t *testing.T) {
 
 	var replaced *PartitionLifecycler
 	for _, zone := range partitionLifecyclerZones {
-		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone+"-0", zone)
 		cfg.UnregisterOnShutdown = true
 		replaced = startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	}
@@ -642,7 +650,7 @@ func TestPartitionLifecycler_AZoneCanReplaceOneWhoseMembersLeft(t *testing.T) {
 	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), replaced))
 
 	const newZone = "zone-d"
-	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+newZone, newZone), joinOnStartup, ACTIVE)
+	l := startTestPartitionLifecycler(t, partitionLifecyclerTestConfig(store, "ingester-"+newZone+"-0", newZone), joinOnStartup, ACTIVE)
 	assert.Equal(t, partition, l.PartitionID())
 	awaitPartitionState(t, store, partition, PARTITION_ACTIVE)
 }
@@ -650,7 +658,7 @@ func TestPartitionLifecycler_AZoneCanReplaceOneWhoseMembersLeft(t *testing.T) {
 func TestPartitionLifecycler_JoinPromotesTheMemberWhenAutoJoinIsOff(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := newTestPartitionLifecycler(t, cfg, joinOnRequest)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
 	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), l) })
@@ -666,7 +674,7 @@ func TestPartitionLifecycler_JoinPromotesTheMemberWhenAutoJoinIsOff(t *testing.T
 func TestPartitionLifecycler_RestartWithoutUnregisterKeepsItsPartition(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 
 	l := startTestPartitionLifecycler(t, cfg, joinOnRequest, ACTIVE)
@@ -685,14 +693,16 @@ func TestPartitionLifecycler_RestartWithoutUnregisterKeepsItsPartition(t *testin
 	assert.Equal(t, restarted.Addr, readPartitionRing(t, store).Partitions[partition].Instances[restarted.ID].Addr)
 }
 
-func TestPartitionLifecycler_RingEntryWinsOverTheTokenFile(t *testing.T) {
+// TestPartitionLifecycler_RefusesATokenFileNamingAPartitionTheRingDoesNotHoldItIn checks
+// a start refuses, and writes nothing, when the ring and the token file disagree.
+func TestPartitionLifecycler_RefusesATokenFileNamingAPartitionTheRingDoesNotHoldItIn(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 	zone := partitionLifecyclerZones[0]
 
-	// The ring names the first partition, a stale token file the second.
+	// The ring names the first partition, the token file the second.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-			"ingester-a": seededMember("ingester-a", zone, ACTIVE),
+			"ingester-a-0": seededMember("ingester-a-0", zone, ACTIVE),
 		})
 		desc.Partitions[FormatPartitionID(1)] = seededPartition(t, 1, PARTITION_ACTIVE, map[string]InstanceDesc{
 			"held-b": seededMember("held-b", partitionLifecyclerZones[1], ACTIVE),
@@ -703,20 +713,18 @@ func TestPartitionLifecycler_RingEntryWinsOverTheTokenFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(1)}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	cfg.TokensFilePath = path
-	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
-	// It has to stay in the partition its log holds, and be in only one.
-	assert.Equal(t, FormatPartitionID(0), l.PartitionID())
-
-	desc := readPartitionRing(t, store)
-	assert.Len(t, assertPartitionZonesUnique(t, desc), 3)
-	_, alsoInSecond := desc.Partitions[FormatPartitionID(1)].Instances[l.ID]
-	assert.False(t, alsoInSecond)
+	before := readPartitionRing(t, store)
+	err := services.StartAndAwaitRunning(context.Background(), newTestPartitionLifecycler(t, cfg, joinOnStartup))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "instance ingester-a-0 takes partition p-0 from its ordinal, but "+path+" names partition p-1, whose series its disk may hold")
+	assert.True(t, strings.HasSuffix(err.Error(), partitionMismatchText), "%q does not end with %q", err.Error(), partitionMismatchText)
+	assert.True(t, before.Equal(readPartitionRing(t, store)), "the refused start wrote the ring")
 }
 
-// A restart stays in the partition its token file names against a stray entry.
+// A restart stays in the partition its ordinal names against a newer stray entry.
 func TestPartitionLifecycler_RestartHoldsItsPartitionAgainstAStrayEntry(t *testing.T) {
 	const strayAddr = "10.0.0.99:0"
 
@@ -725,7 +733,7 @@ func TestPartitionLifecycler_RestartHoldsItsPartitionAgainstAStrayEntry(t *testi
 		wantIndex     int
 	}{
 		"the token file holds it in the partition it owns": {withTokenFile: true, wantIndex: 0},
-		"without a token file the newer entry wins":        {withTokenFile: false, wantIndex: 1},
+		"without a token file":                             {withTokenFile: false, wantIndex: 0},
 	}
 
 	for name, tc := range cases {
@@ -735,12 +743,12 @@ func TestPartitionLifecycler_RestartHoldsItsPartitionAgainstAStrayEntry(t *testi
 			owned, other := FormatPartitionID(0), FormatPartitionID(1)
 
 			// A live member of the first partition, with a stray entry in the second.
-			stray := seededMember("ingester-a", zone, ACTIVE)
+			stray := seededMember("ingester-a-0", zone, ACTIVE)
 			stray.Addr = strayAddr
 			stray.Timestamp = time.Now().Add(time.Hour).Unix()
 			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-				ownMembers := map[string]InstanceDesc{"ingester-a": seededMember("ingester-a", zone, ACTIVE)}
-				otherMembers := map[string]InstanceDesc{"ingester-a": stray}
+				ownMembers := map[string]InstanceDesc{"ingester-a-0": seededMember("ingester-a-0", zone, ACTIVE)}
+				otherMembers := map[string]InstanceDesc{"ingester-a-0": stray}
 				for _, peerZone := range partitionLifecyclerZones[1:] {
 					ownMembers["own-"+peerZone] = seededMember("own-"+peerZone, peerZone, ACTIVE)
 					otherMembers["other-"+peerZone] = seededMember("other-"+peerZone, peerZone, ACTIVE)
@@ -748,9 +756,9 @@ func TestPartitionLifecycler_RestartHoldsItsPartitionAgainstAStrayEntry(t *testi
 				desc.Partitions[owned] = seededPartition(t, 0, PARTITION_ACTIVE, ownMembers)
 				desc.Partitions[other] = seededPartition(t, 1, PARTITION_ACTIVE, otherMembers)
 			})
-			require.Equal(t, other, partitionOfMember(t, store, "ingester-a"))
+			require.Equal(t, other, partitionOfMember(t, store, "ingester-a-0"))
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 			cfg.HeartbeatPeriod = time.Hour
 			path := filepath.Join(t.TempDir(), "tokens.json")
 			if tc.withTokenFile {
@@ -791,7 +799,7 @@ func TestPartitionLifecycler_RestartFromTokenFileRejoinsItsOwnPartition(t *testi
 	require.NotEqual(t, first.PartitionID(), second.PartitionID())
 	partition := second.PartitionID()
 
-	// Both unregister, so the lowest free slot is now in the other partition.
+	// Both unregister, so the ring holds neither.
 	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), first))
 	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), second))
 
@@ -848,7 +856,7 @@ func TestPartitionLifecycler_RestartComesBackInTheStateTheRingAndFileRecord(t *t
 			store := partitionLifecyclerStore(t)
 			zone := partitionLifecyclerZones[0]
 
-			members := map[string]InstanceDesc{"ingester-a": seededMember("ingester-a", zone, tc.stored)}
+			members := map[string]InstanceDesc{"ingester-a-0": seededMember("ingester-a-0", zone, tc.stored)}
 			for _, peerZone := range partitionLifecyclerZones[1:] {
 				members["peer-"+peerZone] = seededMember("peer-"+peerZone, peerZone, ACTIVE)
 			}
@@ -859,7 +867,7 @@ func TestPartitionLifecycler_RestartComesBackInTheStateTheRingAndFileRecord(t *t
 			path := filepath.Join(t.TempDir(), "tokens.json")
 			require.NoError(t, TokenFile{PartitionID: FormatPartitionID(0), PreviousState: tc.saved}.StoreToFile(path))
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 			cfg.TokensFilePath = path
 			l := startTestPartitionLifecycler(t, cfg, tc.join, tc.wantMember)
 
@@ -873,12 +881,12 @@ func TestPartitionLifecycler_RefusesToStartWhenAnotherInstanceHoldsItsZone(t *te
 	store := partitionLifecyclerStore(t)
 	zone := partitionLifecyclerZones[0]
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-first", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-first-0", zone)
 	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 	first := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
 	// A replacement gets the same volume and token file, with the original live.
-	secondCfg := partitionLifecyclerTestConfig(store, "ingester-second", zone)
+	secondCfg := partitionLifecyclerTestConfig(store, "ingester-second-0", zone)
 	secondCfg.TokensFilePath = cfg.TokensFilePath
 	second := newTestPartitionLifecycler(t, secondCfg, joinOnStartup)
 
@@ -889,16 +897,16 @@ func TestPartitionLifecycler_RefusesToStartWhenAnotherInstanceHoldsItsZone(t *te
 	assert.Contains(t, err.Error(), first.PartitionID())
 	assert.Contains(t, err.Error(), zone)
 
-	// It claimed nothing on the way out.
+	// It wrote nothing on the way out.
 	_, twice := readPartitionRing(t, store).Partitions[first.PartitionID()].Instances[second.ID]
 	assert.False(t, twice)
 	assert.Equal(t, "missing", partitionMemberState(readPartitionRing(t, store), second.ID))
 }
 
-func TestPartitionLifecycler_RefusesToStartInADifferentZoneAndSaysWhatToDo(t *testing.T) {
+func TestPartitionLifecycler_RefusesToStartInADifferentZone(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	partition := l.PartitionID()
@@ -909,81 +917,46 @@ func TestPartitionLifecycler_RefusesToStartInADifferentZoneAndSaysWhatToDo(t *te
 	movedCfg.Zone = partitionLifecyclerZones[1]
 	moved := newTestPartitionLifecycler(t, movedCfg, joinOnStartup)
 
-	// The error has to name both zones and say what to do.
+	// The error has to name both zones and the partition.
 	err := services.StartAndAwaitRunning(context.Background(), moved)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), partitionLifecyclerZones[0])
 	assert.Contains(t, err.Error(), partitionLifecyclerZones[1])
-	assert.Contains(t, err.Error(), "remove instance "+moved.ID)
 	assert.Contains(t, err.Error(), partition)
 }
 
-func TestPartitionLifecycler_ClaimsFreshWhenTheTokenFilePartitionCannotBeJoined(t *testing.T) {
-	// The first partition is full, so a claim cannot land there.
-	full := map[string]InstanceDesc{}
-	for _, zone := range partitionLifecyclerZones {
-		full["held-"+zone] = seededMember("held-"+zone, zone, ACTIVE)
-	}
+// TestPartitionLifecycler_RefusesATokenFilePartitionItCannotJoin checks a start whose
+// token file names a partition that owns no token range refuses.
+func TestPartitionLifecycler_RefusesATokenFilePartitionItCannotJoin(t *testing.T) {
+	store := partitionLifecyclerStore(t)
 
-	cases := map[string]struct {
-		named         string
-		seed          func(*testing.T, *PartitionRingDesc)
-		wantDifferent bool
-	}{
-		"deleted partition": {
-			named: FormatPartitionID(1),
-			seed: func(t *testing.T, desc *PartitionRingDesc) {
-				p := seededPartition(t, 1, PARTITION_DELETED, map[string]InstanceDesc{
-					"gone-b": seededMember("gone-b", partitionLifecyclerZones[1], LEFT),
-				})
-				// A deleted partition has given up its tokens.
-				p.Tokens = nil
-				desc.Partitions[FormatPartitionID(1)] = p
-			},
-		},
-		"partition ID that owns no token range": {
-			named:         "p-00",
-			seed:          func(*testing.T, *PartitionRingDesc) {},
-			wantDifferent: true,
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			store := partitionLifecyclerStore(t)
-			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-				desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_ACTIVE, full)
-				tc.seed(t, desc)
-			})
-
-			// A token file naming the partition under test.
-			path := filepath.Join(t.TempDir(), "tokens.json")
-			require.NoError(t, TokenFile{PartitionID: tc.named}.StoreToFile(path))
-
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
-			cfg.TokensFilePath = path
-			l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
-
-			// The partition was claimed and not rejoined.
-			p := readPartitionRing(t, store).Partitions[l.PartitionID()]
-			assert.Equal(t, PARTITION_NON_READY, p.State)
-			assert.Equal(t, 1, partitionLiveMembers(p))
-			assert.Equal(t, ACTIVE, p.Instances[l.ID].State)
-			assert.NotEmpty(t, p.Tokens)
-			assert.NotEqual(t, FormatPartitionID(0), l.PartitionID())
-
-			if tc.wantDifferent {
-				assert.NotEqual(t, tc.named, l.PartitionID())
-			}
+	// The partition its ordinal names has a free slot in its zone.
+	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
+		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
+			"held-b": seededMember("held-b", partitionLifecyclerZones[1], ACTIVE),
 		})
-	}
+	})
+
+	// A partition ID that owns no token range.
+	const named = "p-00"
+	path := filepath.Join(t.TempDir(), "tokens.json")
+	require.NoError(t, TokenFile{PartitionID: named}.StoreToFile(path))
+
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
+	cfg.TokensFilePath = path
+
+	before := readPartitionRing(t, store)
+	err := services.StartAndAwaitRunning(context.Background(), newTestPartitionLifecycler(t, cfg, joinOnStartup))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), path+" names partition "+named+", whose series its disk may hold")
+	assert.True(t, before.Equal(readPartitionRing(t, store)), "the refused start wrote the ring")
 }
 
 func TestPartitionLifecycler_RecreatesThePartitionItOwnsAtItsOwnIndex(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 	const index = 3
 
-	// Another partition has a free slot in this zone, so a claim would land there.
+	// A lower partition has a free slot in this zone, which it does not take.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
 			"held-b": seededMember("held-b", partitionLifecyclerZones[1], ACTIVE),
@@ -993,7 +966,7 @@ func TestPartitionLifecycler_RecreatesThePartitionItOwnsAtItsOwnIndex(t *testing
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(index)}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-3", partitionLifecyclerZones[0])
 	cfg.TokensFilePath = path
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
@@ -1021,7 +994,7 @@ func TestPartitionLifecycler_ATombstoneDoesNotBlockRejoiningItsZone(t *testing.T
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(0)}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	cfg.TokensFilePath = path
 
 	// A tombstone holds no zone slot.
@@ -1033,11 +1006,11 @@ func TestPartitionLifecycler_TokenFileKeepsTheInstanceRingFields(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 	path := filepath.Join(t.TempDir(), "tokens.json")
 
-	// A file an instance ring lifecycler wrote: no partition, so it claims one.
+	// A file an instance ring lifecycler wrote: no partition, so its ordinal places it.
 	tokens := Tokens{10, 20, 30}
 	require.NoError(t, TokenFile{PreviousState: READONLY, Tokens: tokens}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.TokensFilePath = path
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
@@ -1051,21 +1024,20 @@ func TestPartitionLifecycler_TokenFileKeepsTheInstanceRingFields(t *testing.T) {
 	assert.Equal(t, ACTIVE, stored.PreviousState)
 }
 
-// A fresh claim writes the token file once.
+// A start into a recreated partition writes the token file once.
 func TestPartitionLifecycler_RecordsItsMembershipInOneWrite(t *testing.T) {
-	// The partition it was draining is deleted, so it claims a fresh one.
+	// The partition it was draining was deleted after it was forgotten.
 	const goneIndex = 9
 
 	seed := func(t *testing.T, store kv.Client, path string) {
 		t.Helper()
 
 		mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-			// Somewhere lower for the claim to land, so it does not reuse that index.
 			desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
 				"peer-b": seededMember("peer-b", partitionLifecyclerZones[1], ACTIVE),
 			})
 			gone := seededPartition(t, goneIndex, PARTITION_DELETED, map[string]InstanceDesc{
-				"drained-a": seededMember("drained-a", partitionLifecyclerZones[0], LEFT),
+				"ingester-a-9": seededMember("ingester-a-9", partitionLifecyclerZones[0], LEFT),
 			})
 			gone.Tokens = nil
 			desc.Partitions[FormatPartitionID(goneIndex)] = gone
@@ -1073,18 +1045,18 @@ func TestPartitionLifecycler_RecordsItsMembershipInOneWrite(t *testing.T) {
 		require.NoError(t, TokenFile{PartitionID: FormatPartitionID(goneIndex), PreviousState: READONLY}.StoreToFile(path))
 	}
 
-	t.Run("the file pairs the partition it claimed with the state it holds there", func(t *testing.T) {
+	t.Run("the file pairs the partition it joined with the state it holds there", func(t *testing.T) {
 		store := partitionLifecyclerStore(t)
 		path := filepath.Join(t.TempDir(), "tokens.json")
 		seed(t, store, path)
 
-		cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+		cfg := partitionLifecyclerTestConfig(store, "ingester-a-9", partitionLifecyclerZones[0])
 		cfg.TokensFilePath = path
 		l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
 		stored, err := LoadTokenFile(path)
 		require.NoError(t, err)
-		require.NotEqual(t, FormatPartitionID(goneIndex), l.PartitionID())
+		require.Equal(t, FormatPartitionID(goneIndex), l.PartitionID())
 		assert.Equal(t, l.PartitionID(), stored.PartitionID)
 		assert.Equal(t, ACTIVE, stored.PreviousState)
 	})
@@ -1096,7 +1068,7 @@ func TestPartitionLifecycler_RecordsItsMembershipInOneWrite(t *testing.T) {
 
 		// Each write logs, so the log is the count.
 		logs := &concurrency.SyncBuffer{}
-		cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+		cfg := partitionLifecyclerTestConfig(store, "ingester-a-9", partitionLifecyclerZones[0])
 		cfg.TokensFilePath = path
 		cfg.HeartbeatPeriod = time.Hour
 
@@ -1109,42 +1081,6 @@ func TestPartitionLifecycler_RecordsItsMembershipInOneWrite(t *testing.T) {
 
 		assert.Equal(t, 1, strings.Count(logs.String(), partitionTokenFileSaved))
 	})
-}
-
-func TestPartitionLifecycler_AFreshClaimAfterADrainTakesWrites(t *testing.T) {
-	store := partitionLifecyclerStore(t)
-	const goneIndex = 9
-
-	// Its drained partition is deleted, and its file still records the drain.
-	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-			"peer-b": seededMember("peer-b", partitionLifecyclerZones[1], ACTIVE),
-		})
-		gone := seededPartition(t, goneIndex, PARTITION_DELETED, map[string]InstanceDesc{
-			"drained-a": seededMember("drained-a", partitionLifecyclerZones[0], LEFT),
-		})
-		gone.Tokens = nil
-		desc.Partitions[FormatPartitionID(goneIndex)] = gone
-	})
-
-	path := filepath.Join(t.TempDir(), "tokens.json")
-	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(goneIndex), PreviousState: READONLY}.StoreToFile(path))
-
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
-	cfg.TokensFilePath = path
-	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
-
-	// A drain belongs to the partition it was asked for.
-	require.NotEqual(t, FormatPartitionID(goneIndex), l.PartitionID())
-	p := readPartitionRing(t, store).Partitions[l.PartitionID()]
-	assert.Equal(t, PARTITION_NON_READY, p.State)
-	assert.Equal(t, ACTIVE, p.Instances[l.ID].State)
-
-	// And the file no longer asks the next restart to come back drained.
-	stored, err := LoadTokenFile(path)
-	require.NoError(t, err)
-	assert.Equal(t, ACTIVE, stored.PreviousState)
-	assert.Equal(t, l.PartitionID(), stored.PartitionID)
 }
 
 // Every member of a deleted partition comes back on the reused index and takes writes.
@@ -1166,7 +1102,7 @@ func TestPartitionLifecycler_ARecreatedPartitionAfterADrainTakesWrites(t *testin
 					forgotten := map[string]InstanceDesc{}
 					for _, zone := range partitionLifecyclerZones {
 						serving["peer-"+zone] = seededMember("peer-"+zone, zone, ACTIVE)
-						forgotten["ingester-"+zone] = seededMember("ingester-"+zone, zone, LEFT)
+						forgotten["ingester-"+zone+"-1"] = seededMember("ingester-"+zone+"-1", zone, LEFT)
 					}
 					desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_ACTIVE, serving)
 
@@ -1179,15 +1115,15 @@ func TestPartitionLifecycler_ARecreatedPartitionAfterADrainTakesWrites(t *testin
 				dir := t.TempDir()
 				cfgs := make([]LifecyclerConfig, 0, len(partitionLifecyclerZones))
 				for _, zone := range partitionLifecyclerZones {
-					path := filepath.Join(dir, "ingester-"+zone+".json")
+					path := filepath.Join(dir, "ingester-"+zone+"-1"+".json")
 					require.NoError(t, TokenFile{PartitionID: deletedID, PreviousState: READONLY}.StoreToFile(path))
 
-					cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+					cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone+"-1", zone)
 					cfg.TokensFilePath = path
 					cfgs = append(cfgs, cfg)
 				}
 
-				// The order decides which instance claims the reused index fresh.
+				// The order decides which instance recreates the deleted partition.
 				for _, cfg := range slices.Concat(cfgs[firstBack:], cfgs[:firstBack]) {
 					l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 					assert.Equal(t, deletedID, l.PartitionID(), "%s", l.ID)
@@ -1287,14 +1223,14 @@ func TestPartitionLifecycler_CancellingADrainWaitsForTheOtherZones(t *testing.T)
 
 	var serving []*PartitionLifecycler
 	for _, zone := range partitionLifecyclerZones[:2] {
-		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone+"-0", zone)
 		serving = append(serving, startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE))
 	}
 	partition := serving[0].PartitionID()
 	require.Equal(t, partition, serving[1].PartitionID())
 
 	// The third zone's instance holds its slot but has not said it can serve.
-	joiningCfg := partitionLifecyclerTestConfig(store, "ingester-joining", partitionLifecyclerZones[2])
+	joiningCfg := partitionLifecyclerTestConfig(store, "ingester-joining-0", partitionLifecyclerZones[2])
 	joining := newTestPartitionLifecycler(t, joiningCfg, joinOnRequest)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), joining))
 	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), joining) })
@@ -1317,7 +1253,7 @@ func TestPartitionLifecycler_CancellingADrainWaitsForTheOtherZones(t *testing.T)
 func TestPartitionLifecycler_APendingMemberDrainsItsPartition(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := newTestPartitionLifecycler(t, cfg, joinOnRequest)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
 	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), l) })
@@ -1336,13 +1272,13 @@ func TestPartitionLifecycler_ForgettingTheDrainingMemberFreesItsSlot(t *testing.
 	store := partitionLifecyclerStore(t)
 	zone := partitionLifecyclerZones[0]
 
-	drainerCfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	drainerCfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	drainerCfg.UnregisterOnShutdown = false
 	drainer := startTestPartitionLifecycler(t, drainerCfg, joinOnStartup, ACTIVE)
 	partition := drainer.PartitionID()
 
 	for _, peerZone := range partitionLifecyclerZones[1:] {
-		peerCfg := partitionLifecyclerTestConfig(store, "peer-"+peerZone, peerZone)
+		peerCfg := partitionLifecyclerTestConfig(store, "peer-"+peerZone+"-0", peerZone)
 		peerCfg.UnregisterOnShutdown = false
 		peer := startTestPartitionLifecycler(t, peerCfg, joinOnStartup, ACTIVE)
 		require.Equal(t, partition, peer.PartitionID())
@@ -1362,8 +1298,8 @@ func TestPartitionLifecycler_ForgettingTheDrainingMemberFreesItsSlot(t *testing.
 	})
 	require.Equal(t, PARTITION_NON_READY, readPartitionRing(t, store).Partitions[partition].State)
 
-	// A new pod in that zone, with no token file, so only the ring places it.
-	replacementCfg := partitionLifecyclerTestConfig(store, "ingester-a2", zone)
+	// The same pod comes back on a new disk, with no token file, so only its ordinal places it.
+	replacementCfg := partitionLifecyclerTestConfig(store, drainer.ID, zone)
 	replacement := startTestPartitionLifecycler(t, replacementCfg, joinOnRequest, ACTIVE)
 
 	assert.Equal(t, partition, replacement.PartitionID())
@@ -1374,7 +1310,7 @@ func TestPartitionLifecycler_ForgettingTheDrainingMemberFreesItsSlot(t *testing.
 func TestPartitionLifecycler_ReadOnlySurvivesARestart(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 
@@ -1397,7 +1333,7 @@ func TestPartitionLifecycler_ReadOnlySurvivesARestart(t *testing.T) {
 func TestPartitionLifecycler_ADrainIsSavedAsSoonAsItHappens(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 	// Left running but unable to write the ring, which stands in for a kill.
@@ -1438,10 +1374,10 @@ func TestPartitionLifecycler_ConcurrentRestartsAfterARingLossAllComeBackDrained(
 	cfgs := make([]LifecyclerConfig, 0, len(partitionLifecyclerZones))
 	ls := make([]*PartitionLifecycler, 0, len(partitionLifecyclerZones))
 	for _, zone := range partitionLifecyclerZones {
-		path := filepath.Join(dir, "ingester-"+zone+".json")
+		path := filepath.Join(dir, "ingester-"+zone+"-0"+".json")
 		require.NoError(t, TokenFile{PartitionID: drainedID, PreviousState: READONLY}.StoreToFile(path))
 
-		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+		cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone+"-0", zone)
 		cfg.TokensFilePath = path
 		cfgs = append(cfgs, cfg)
 
@@ -1473,7 +1409,7 @@ func TestPartitionLifecycler_ADrainIsKeptWhenTheRingNoLongerHoldsItsPartition(t 
 	store := partitionLifecyclerGuardedStore(t)
 	drainedID := FormatPartitionID(1)
 
-	// Another partition is still serving, with a free slot it could claim.
+	// Another partition is still serving.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		serving := map[string]InstanceDesc{}
 		for _, zone := range partitionLifecyclerZones {
@@ -1485,7 +1421,7 @@ func TestPartitionLifecycler_ADrainIsKeptWhenTheRingNoLongerHoldsItsPartition(t 
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: drainedID, PreviousState: READONLY}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-1", partitionLifecyclerZones[0])
 	cfg.TokensFilePath = path
 
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, READONLY)
@@ -1511,7 +1447,7 @@ func TestPartitionLifecycler_ADrainedMemberForgottenWhileStoppedComesBackActive(
 		desc.Partitions[partition] = seededPartition(t, 0, PARTITION_ACTIVE, members)
 	})
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	cfg.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 
@@ -1544,7 +1480,7 @@ func TestPartitionLifecycler_RestartIntoADrainingPartitionKeepsItsOwnState(t *te
 
 	// Another zone's instance drained the partition, then this pod restarted.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-		members := map[string]InstanceDesc{"ingester-a": seededMember("ingester-a", zone, ACTIVE)}
+		members := map[string]InstanceDesc{"ingester-a-0": seededMember("ingester-a-0", zone, ACTIVE)}
 		for _, peerZone := range partitionLifecyclerZones[1:] {
 			members["peer-"+peerZone] = seededMember("peer-"+peerZone, peerZone, ACTIVE)
 		}
@@ -1555,7 +1491,7 @@ func TestPartitionLifecycler_RestartIntoADrainingPartitionKeepsItsOwnState(t *te
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(0), PreviousState: ACTIVE}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	cfg.TokensFilePath = path
 
 	// It comes back in its own state and the partition stays drained.
@@ -1592,10 +1528,10 @@ func TestPartitionLifecycler_TokenFileRejoinsItsOwnDrainingPartition(t *testing.
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	require.NoError(t, TokenFile{PartitionID: FormatPartitionID(1), PreviousState: READONLY}.StoreToFile(path))
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-1", zone)
 	cfg.TokensFilePath = path
 
-	// It rejoins its own partition rather than claiming the free slot.
+	// It rejoins its own partition rather than the lower one with a free slot.
 	l := startTestPartitionLifecycler(t, cfg, joinOnRequest, READONLY)
 	assert.Equal(t, FormatPartitionID(1), l.PartitionID())
 	assert.Equal(t, READONLY, l.GetState())
@@ -1613,13 +1549,13 @@ func TestPartitionLifecycler_AutoJoinsADrainingPartitionInItsOwnState(t *testing
 	// A restart during join_after, in a partition another zone drained.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[FormatPartitionID(0)] = seededPartition(t, 0, PARTITION_READONLY, map[string]InstanceDesc{
-			"ingester-a": seededMember("ingester-a", zone, PENDING),
-			"drained-b":  seededMember("drained-b", partitionLifecyclerZones[1], READONLY),
+			"ingester-a-0": seededMember("ingester-a-0", zone, PENDING),
+			"drained-b":    seededMember("drained-b", partitionLifecyclerZones[1], READONLY),
 		})
 	})
 
 	// Auto-join announces the state this instance can serve in and nothing else.
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
 	assert.Equal(t, ACTIVE, l.GetState())
@@ -1642,14 +1578,14 @@ func TestPartitionLifecycler_ShutdownLeavesAnEmptiedPartitionInPlace(t *testing.
 			ctx := context.Background()
 			store := partitionLifecyclerGuardedStore(t)
 
-			firstCfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			firstCfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			firstCfg.UnregisterOnShutdown = true
 			first := startTestPartitionLifecycler(t, firstCfg, joinOnStartup, ACTIVE)
 			partition := first.PartitionID()
 			index, err := ParsePartitionID(partition)
 			require.NoError(t, err)
 
-			lastCfg := partitionLifecyclerTestConfig(store, "ingester-b", partitionLifecyclerZones[1])
+			lastCfg := partitionLifecyclerTestConfig(store, "ingester-b-0", partitionLifecyclerZones[1])
 			lastCfg.UnregisterOnShutdown = true
 			last := startTestPartitionLifecycler(t, lastCfg, joinOnStartup, ACTIVE)
 			require.Equal(t, partition, last.PartitionID())
@@ -1689,7 +1625,7 @@ func TestPartitionLifecycler_ShutdownLeavesAnEmptiedPartitionInPlace(t *testing.
 func TestPartitionLifecycler_ShutdownLeavesADrainedMemberReadOnly(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	partition := l.PartitionID()
@@ -1711,7 +1647,7 @@ func TestPartitionLifecycler_ShutdownOfAHalfJoinedMemberLeavesAndKeepsItsSavedSt
 	require.NoError(t, TokenFile{PreviousState: ACTIVE}.StoreToFile(path))
 
 	// Stopped before it ever took a write.
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	cfg.TokensFilePath = path
 
@@ -1734,7 +1670,7 @@ func TestPartitionLifecycler_ShutdownOfAHalfJoinedMemberLeavesAndKeepsItsSavedSt
 func TestPartitionLifecycler_ShutdownSucceedsWhenTheMemberIsAlreadyGone(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = true
 	// No heartbeat may put the member back before the removal runs.
 	cfg.HeartbeatPeriod = time.Hour
@@ -1759,7 +1695,7 @@ func TestPartitionLifecycler_ShutdownSucceedsWhenTheMemberIsAlreadyGone(t *testi
 func TestPartitionLifecycler_ShutdownSucceedsWhenTheRingIsGone(t *testing.T) {
 	store := partitionLifecyclerGuardedStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = true
 	// No heartbeat may write the key back before the removal runs.
 	cfg.HeartbeatPeriod = time.Hour
@@ -1779,7 +1715,7 @@ func TestPartitionLifecycler_ShutdownSucceedsWhenTheRingIsGone(t *testing.T) {
 func TestPartitionLifecycler_ShutdownDoesNotRegisterAgainOrRecreateThePartition(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	// The final sleep is the window the shutdown heartbeats run in.
 	cfg.FinalSleep = time.Second
@@ -1796,11 +1732,11 @@ func TestPartitionLifecycler_ShutdownDoesNotRegisterAgainOrRecreateThePartition(
 func TestPartitionLifecycler_HeartbeatKeepsTheMemberCountedAsHealthy(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	watcherCfg := partitionLifecyclerTestConfig(store, "ingester-watcher", partitionLifecyclerZones[0])
+	watcherCfg := partitionLifecyclerTestConfig(store, "ingester-watcher-0", partitionLifecyclerZones[0])
 	watcherCfg.RingConfig.HeartbeatTimeout = time.Second
 	watcher := startTestPartitionLifecycler(t, watcherCfg, joinOnStartup, ACTIVE)
 
-	peerCfg := partitionLifecyclerTestConfig(store, "ingester-peer", partitionLifecyclerZones[1])
+	peerCfg := partitionLifecyclerTestConfig(store, "ingester-peer-0", partitionLifecyclerZones[1])
 	peerCfg.RingConfig.HeartbeatTimeout = time.Second
 	peerCfg.UnregisterOnShutdown = false
 	peer := startTestPartitionLifecycler(t, peerCfg, joinOnStartup, ACTIVE)
@@ -1822,7 +1758,7 @@ func TestPartitionLifecycler_HeartbeatKeepsTheMemberCountedAsHealthy(t *testing.
 func TestPartitionLifecycler_HeartbeatWritesThroughAChangedAddress(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	partition := l.PartitionID()
 
@@ -1856,13 +1792,13 @@ func TestPartitionLifecycler_HeartbeatWritesAChangedAddressAheadOfTheClock(t *te
 
 			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 				desc.Partitions[partition] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-					"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-					"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+					"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+					"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 				})
 			})
 
 			// No heartbeat period, so the swap under test is the only writer.
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.UnregisterOnShutdown = false
 			cfg.HeartbeatPeriod = 0
 			l := startTestPartitionLifecycler(t, cfg, joinOnRequest, ACTIVE)
@@ -1889,7 +1825,7 @@ func TestPartitionLifecycler_HeartbeatRemovesAnEntryInAnotherPartition(t *testin
 	store := partitionLifecyclerGuardedStore(t)
 	zone := partitionLifecyclerZones[0]
 
-	// Two partitions short of this zone, so it claims the lower one.
+	// Two partitions short of this zone, and its ordinal names the first.
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		for index := range 2 {
 			members := map[string]InstanceDesc{}
@@ -1901,7 +1837,7 @@ func TestPartitionLifecycler_HeartbeatRemovesAnEntryInAnotherPartition(t *testin
 		}
 	})
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	owned, other := FormatPartitionID(0), FormatPartitionID(1)
 	require.Equal(t, owned, l.PartitionID())
@@ -1951,7 +1887,7 @@ func TestPartitionLifecycler_AFailedAutoJoinIsRetried(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 	zone := partitionLifecyclerZones[0]
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", zone)
 	cfg.JoinAfter = 100 * time.Millisecond
 	l := newTestPartitionLifecycler(t, cfg, joinOnStartup)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
@@ -2004,7 +1940,7 @@ func TestPartitionLifecycler_TheFirstHeartbeatIsJittered(t *testing.T) {
 	t.Run("the first heartbeat comes from the jitter, not the period", func(t *testing.T) {
 		store := partitionLifecyclerStore(t)
 
-		cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+		cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 		cfg.HeartbeatPeriod = time.Hour
 		l := newTestPartitionLifecycler(t, cfg, joinOnStartup)
 		l.heartbeatJitter = func(time.Duration) time.Duration { return time.Millisecond }
@@ -2021,7 +1957,7 @@ func TestPartitionLifecycler_TheFirstHeartbeatIsJittered(t *testing.T) {
 func TestPartitionLifecycler_HeartbeatReregistersOverItsOwnTombstone(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	partition := l.PartitionID()
@@ -2041,7 +1977,7 @@ func TestPartitionLifecycler_HeartbeatReregistersOverItsOwnTombstone(t *testing.
 func TestPartitionLifecycler_ReadinessIgnoresTombstones(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.ReadinessCheckRingHealth = true
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
@@ -2063,7 +1999,7 @@ func TestPartitionLifecycler_AutoJoinWritesNothingForAMemberAlreadyServing(t *te
 	store := partitionLifecyclerGuardedStore(t)
 	partition := FormatPartitionID(0)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.JoinAfter = 100 * time.Millisecond
 	cfg.HeartbeatPeriod = time.Hour // only the auto-join timer may write
 
@@ -2090,7 +2026,7 @@ func TestPartitionLifecycler_AutoJoinWritesNothingForAMemberAlreadyServing(t *te
 func TestPartitionLifecycler_HeartbeatReregistersAfterTheRingIsLost(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	partition := l.PartitionID()
 
@@ -2111,14 +2047,15 @@ func TestPartitionLifecycler_HeartbeatReregistersAfterTheRingIsLost(t *testing.T
 	assert.Equal(t, []uint32(tokens), readPartitionRing(t, store).Partitions[partition].Tokens)
 }
 
-// startInTheSecondPartition starts an instance owning the second partition while
-// the first holds its zone slot, with no token file to send it back.
+// startInTheSecondPartition starts the second pod of a zone's StatefulSet, which
+// owns the second partition because the first pod holds its zone slot in the
+// first, with no token file to send it back.
 func startInTheSecondPartition(t *testing.T, store kv.Client) *PartitionLifecycler {
 	t.Helper()
 	zone := partitionLifecyclerZones[0]
 
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
-		first := map[string]InstanceDesc{"held-a": seededMember("held-a", zone, ACTIVE)}
+		first := map[string]InstanceDesc{partitionFirstPod: seededMember(partitionFirstPod, zone, ACTIVE)}
 		second := map[string]InstanceDesc{}
 		for _, peerZone := range partitionLifecyclerZones[1:] {
 			first["first-"+peerZone] = seededMember("first-"+peerZone, peerZone, ACTIVE)
@@ -2128,11 +2065,14 @@ func startInTheSecondPartition(t *testing.T, store kv.Client) *PartitionLifecycl
 		desc.Partitions[FormatPartitionID(1)] = seededPartition(t, 1, PARTITION_NON_READY, second)
 	})
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", zone)
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-1", zone)
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 	require.Equal(t, FormatPartitionID(1), l.PartitionID())
 	return l
 }
+
+// partitionFirstPod is the pod startInTheSecondPartition seeds in the first partition.
+const partitionFirstPod = "ingester-a-0"
 
 // loseTheMemberAndFreeTheFirstPartition drops the instance's own membership and
 // frees the first partition's slot in its zone, then waits for its heartbeats.
@@ -2141,7 +2081,7 @@ func loseTheMemberAndFreeTheFirstPartition(t *testing.T, store kv.Client, l *Par
 
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		first := desc.Partitions[FormatPartitionID(0)]
-		delete(first.Instances, "held-a")
+		delete(first.Instances, partitionFirstPod)
 		desc.Partitions[FormatPartitionID(0)] = first
 
 		own := desc.Partitions[l.PartitionID()]
@@ -2243,7 +2183,7 @@ func TestPartitionLifecycler_HeartbeatRejoinKeepsTheRegisteredTimestamp(t *testi
 func TestPartitionLifecycler_CountersIgnoreTombstonesAndDeletedPartitions(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.RingConfig.HeartbeatTimeout = time.Second
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
@@ -2283,11 +2223,11 @@ func TestPartitionLifecycler_CheckReady(t *testing.T) {
 		})
 	})
 
-	selfOnlyCfg := partitionLifecyclerTestConfig(store, "ingester-self-only", partitionLifecyclerZones[0])
+	selfOnlyCfg := partitionLifecyclerTestConfig(store, "ingester-self-only-0", partitionLifecyclerZones[0])
 	selfOnlyCfg.ReadinessCheckRingHealth = false
 	selfOnly := startTestPartitionLifecycler(t, selfOnlyCfg, joinOnStartup, ACTIVE)
 
-	ringHealthCfg := partitionLifecyclerTestConfig(store, "ingester-ring-health", partitionLifecyclerZones[2])
+	ringHealthCfg := partitionLifecyclerTestConfig(store, "ingester-ring-health-0", partitionLifecyclerZones[2])
 	ringHealthCfg.ReadinessCheckRingHealth = true
 	ringHealth := startTestPartitionLifecycler(t, ringHealthCfg, joinOnStartup, ACTIVE)
 
@@ -2302,7 +2242,7 @@ func TestPartitionLifecycler_CheckReady(t *testing.T) {
 	assert.Contains(t, err.Error(), PENDING.String())
 
 	// The min ready duration gates an instance that has passed its checks.
-	waitCfg := partitionLifecyclerTestConfig(partitionLifecyclerStore(t), "ingester-wait", partitionLifecyclerZones[0])
+	waitCfg := partitionLifecyclerTestConfig(partitionLifecyclerStore(t), "ingester-wait-0", partitionLifecyclerZones[0])
 	waitCfg.ReadinessCheckRingHealth = false
 	waitCfg.MinReadyDuration = time.Hour
 	wait := startTestPartitionLifecycler(t, waitCfg, joinOnStartup, ACTIVE)
@@ -2363,7 +2303,7 @@ func TestPartitionLifecycler_ReadinessNeedsThisInstancesOwnMember(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			store := partitionLifecyclerStore(t)
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.ReadinessCheckRingHealth = tc.ringHealth
 			// No heartbeat may put the member back before readiness is checked.
 			cfg.HeartbeatPeriod = time.Hour
@@ -2403,7 +2343,7 @@ func TestNewPartitionLifecycler_RejectsAConfigItCannotPlaceAMemberWith(t *testin
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			tc.mutate(&cfg)
 
 			l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), nil)
@@ -2414,7 +2354,7 @@ func TestNewPartitionLifecycler_RejectsAConfigItCannotPlaceAMemberWith(t *testin
 	}
 
 	t.Run("valid", func(t *testing.T) {
-		cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+		cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 		l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), nil)
 		require.NoError(t, err)
 		assert.NotNil(t, l)
@@ -2430,7 +2370,7 @@ func TestNewPartitionLifecycler_WarnsWithoutZoneAwareness(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("zone awareness %t", enabled), func(t *testing.T) {
 			logs := &concurrency.SyncBuffer{}
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.RingConfig.ZoneAwarenessEnabled = enabled
 
 			l, err := NewPartitionLifecycler(cfg, nil, partitionRingName, partitionRingKey, true, false,
@@ -2452,7 +2392,7 @@ func TestPartitionLifecycler_RegistersMetricsAlongsideAnInstanceLifecycler(t *te
 	instanceStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
 	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
 
-	partitionCfg := partitionLifecyclerTestConfig(partitionLifecyclerStore(t), "ingester-a", partitionLifecyclerZones[0])
+	partitionCfg := partitionLifecyclerTestConfig(partitionLifecyclerStore(t), "ingester-a-0", partitionLifecyclerZones[0])
 	instanceCfg := partitionCfg
 	instanceCfg.RingConfig.KVStore.Mock = instanceStore
 
@@ -2507,7 +2447,7 @@ func TestPartitionLifecycler_HeartbeatMetricsFollowTheKVStore(t *testing.T) {
 	store := &partitionHeartbeatStore{Client: partitionLifecyclerStore(t)}
 	reg := prometheus.NewPedanticRegistry()
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	// The first heartbeat waits at least half a period, so a period this long
 	// keeps the lifecycler's own loop out of the counts below.
 	cfg.HeartbeatPeriod = time.Hour
@@ -2547,7 +2487,7 @@ func TestPartitionLifecycler_AHeartbeatThatLeavesNoEntryStampsNoSuccess(t *testi
 	store := partitionLifecyclerStore(t)
 	reg := prometheus.NewPedanticRegistry()
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	// No heartbeat may run between the forget and the call below.
 	cfg.HeartbeatPeriod = time.Hour
 
@@ -2577,7 +2517,7 @@ func TestPartitionLifecycler_ThePartitionStateGaugeFollowsItsPartition(t *testin
 	reg := prometheus.NewPedanticRegistry()
 
 	// One zone of the three a partition needs, so it starts short of writes.
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, log.NewNopLogger(), reg)
 	require.NoError(t, err)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
@@ -2600,7 +2540,7 @@ func TestPartitionLifecycler_ThePartitionStateGaugeClearsWhenThePartitionIsGone(
 	store := partitionLifecyclerStore(t)
 	reg := prometheus.NewPedanticRegistry()
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	// The final sleep is the window the shutdown heartbeats run in.
 	cfg.FinalSleep = time.Second
@@ -2626,7 +2566,7 @@ func TestPartitionLifecycler_ThePartitionStateGaugeClearsWhenThePartitionIsGone(
 func TestPartitionLifecycler_RenewTokensDoesNothing(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 
 	before := readPartitionRing(t, store).Partitions[l.PartitionID()].Tokens
@@ -2664,7 +2604,7 @@ func TestPartitionLifecycler_IgnoresASavedStateItCannotComeBackIn(t *testing.T) 
 			path := filepath.Join(t.TempDir(), "tokens.json")
 			require.NoError(t, TokenFile{PreviousState: saved, PartitionID: FormatPartitionID(0)}.StoreToFile(path))
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.TokensFilePath = path
 			l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
 			assert.Equal(t, FormatPartitionID(0), l.PartitionID())
@@ -2680,7 +2620,7 @@ func TestPartitionLifecycler_IgnoresASavedStateItCannotComeBackIn(t *testing.T) 
 func TestPartitionLifecycler_DisallowedTransitionsAreRefusedAndWriteNothing(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	// Only ChangeState may write.
 	cfg.HeartbeatPeriod = time.Hour
 	l := startTestPartitionLifecycler(t, cfg, joinOnStartup, ACTIVE)
@@ -2809,7 +2749,7 @@ func TestPartitionLifecycler_RestartAtTheSameAddressWritesAFreshHeartbeat(t *tes
 				store := partitionLifecyclerGuard(t, backend.store(t))
 				partition := FormatPartitionID(0)
 
-				cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+				cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 				cfg.UnregisterOnShutdown = false
 				// Only the startup write may write.
 				cfg.HeartbeatPeriod = time.Hour
@@ -2823,9 +2763,9 @@ func TestPartitionLifecycler_RestartAtTheSameAddressWritesAFreshHeartbeat(t *tes
 				crashed.Timestamp = time.Now().Add(-time.Hour).Unix()
 				mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 					desc.Partitions[partition] = seededPartition(t, 0, tc.partition, map[string]InstanceDesc{
-						l.ID:         crashed,
-						"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], tc.member),
-						"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], tc.member),
+						l.ID:           crashed,
+						"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], tc.member),
+						"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], tc.member),
 					})
 				})
 
@@ -2847,7 +2787,7 @@ func TestPartitionLifecycler_RestartAtTheSameAddressWritesAFreshHeartbeat(t *tes
 func TestPartitionLifecycler_RestartWritesNothingWhenTheStoredEntryIsAheadOfTheClock(t *testing.T) {
 	for _, backend := range partitionLifecyclerBackends {
 		t.Run(backend.name, func(t *testing.T) {
-			const instanceID = "ingester-a"
+			const instanceID = "ingester-a-0"
 			ownID := FormatPartitionID(0)
 
 			store := partitionLifecyclerGuard(t, backend.store(t))
@@ -2870,9 +2810,9 @@ func TestPartitionLifecycler_RestartWritesNothingWhenTheStoredEntryIsAheadOfTheC
 			self.Timestamp = time.Now().Add(2 * time.Minute).Unix()
 			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 				desc.Partitions[ownID] = seededPartition(t, 0, PARTITION_ACTIVE, map[string]InstanceDesc{
-					instanceID:   self,
-					"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-					"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+					instanceID:     self,
+					"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+					"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 				})
 			})
 			before := readPartitionRing(t, store)
@@ -2892,7 +2832,7 @@ func TestPartitionLifecycler_RestartWritesNothingWhenTheStoredEntryIsAheadOfTheC
 func TestPartitionLifecycler_RestartWithAStrayEntryWritesAFreshHeartbeat(t *testing.T) {
 	for _, backend := range partitionLifecyclerBackends {
 		t.Run(backend.name, func(t *testing.T) {
-			const instanceID = "ingester-a"
+			const instanceID = "ingester-a-0"
 			ownID, strayID := FormatPartitionID(0), FormatPartitionID(1)
 
 			store := partitionLifecyclerGuard(t, backend.store(t))
@@ -2916,9 +2856,9 @@ func TestPartitionLifecycler_RestartWithAStrayEntryWritesAFreshHeartbeat(t *test
 			stray.Timestamp = own.Timestamp + 60
 			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 				desc.Partitions[ownID] = seededPartition(t, 0, PARTITION_ACTIVE, map[string]InstanceDesc{
-					instanceID:   own,
-					"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-					"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+					instanceID:     own,
+					"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+					"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 				})
 				desc.Partitions[strayID] = seededPartition(t, 1, PARTITION_NON_READY,
 					map[string]InstanceDesc{instanceID: stray})
@@ -2948,12 +2888,12 @@ func TestPartitionLifecycler_HeartbeatWritesNothingWhenTheMemberIsAheadOfTheCloc
 
 			mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 				desc.Partitions[partition] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-					"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-					"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+					"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+					"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 				})
 			})
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.UnregisterOnShutdown = false
 			// Off, so the only heartbeat is the one this test makes.
 			cfg.HeartbeatPeriod = 0
@@ -2996,12 +2936,12 @@ func startPartitionLifecyclerForSkippedHeartbeats(t *testing.T, store kv.Client,
 
 	mutatePartitionRing(t, store, func(desc *PartitionRingDesc) {
 		desc.Partitions[partition] = seededPartition(t, 0, PARTITION_NON_READY, map[string]InstanceDesc{
-			"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-			"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+			"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+			"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 		})
 	})
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = false
 	cfg.HeartbeatPeriod = partitionSkippedHeartbeatPeriod
 	cfg.RingConfig.HeartbeatTimeout = timeout
@@ -3117,7 +3057,7 @@ func TestPartitionLifecycler_AForgottenMemberStopsCleanlyAndWritesNothing(t *tes
 			store := partitionLifecyclerGuard(t, backend.store(t))
 			logger := &partitionRecordingLogger{}
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.UnregisterOnShutdown = true
 			// No heartbeat may run between the forget and the shutdown.
 			cfg.HeartbeatPeriod = time.Hour
@@ -3158,7 +3098,7 @@ func TestPartitionLifecycler_AStopThatRemovesTheMemberAnnouncesIt(t *testing.T) 
 	store := partitionLifecyclerGuardedStore(t)
 	logger := &partitionRecordingLogger{}
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.UnregisterOnShutdown = true
 
 	l, err := NewPartitionLifecycler(cfg, &nopFlushTransferer{}, partitionRingName, partitionRingKey, true, false, logger, nil)
@@ -3221,7 +3161,7 @@ func TestPartitionLifecycler_AForgetDuringTheStopSwapAnnouncesNoRemoval(t *testi
 			store := &forgetBeforeTheWrite{Client: base, t: t}
 			logger := &partitionRecordingLogger{}
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.UnregisterOnShutdown = true
 			// No heartbeat, so the stop's two swaps are the only ones left to arm.
 			cfg.HeartbeatPeriod = time.Hour
@@ -3247,7 +3187,7 @@ func TestPartitionLifecycler_AForgetDuringTheStopSwapAnnouncesNoRemoval(t *testi
 
 func TestPartitionLifecycler_WriteMemberStateOnlyWritesARealChange(t *testing.T) {
 	store := partitionLifecyclerStore(t)
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	l := newTestPartitionLifecycler(t, cfg, joinOnRequest)
 
 	partition := FormatPartitionID(0)
@@ -3259,9 +3199,9 @@ func TestPartitionLifecycler_WriteMemberStateOnlyWritesARealChange(t *testing.T)
 
 		desc := NewPartitionRingDesc()
 		desc.Partitions[partition] = seededPartition(t, 0, state, map[string]InstanceDesc{
-			l.ID:         seededMember(l.ID, partitionLifecyclerZones[0], ACTIVE),
-			"ingester-b": seededMember("ingester-b", partitionLifecyclerZones[1], ACTIVE),
-			"ingester-c": seededMember("ingester-c", partitionLifecyclerZones[2], ACTIVE),
+			l.ID:           seededMember(l.ID, partitionLifecyclerZones[0], ACTIVE),
+			"ingester-b-0": seededMember("ingester-b-0", partitionLifecyclerZones[1], ACTIVE),
+			"ingester-c-0": seededMember("ingester-c-0", partitionLifecyclerZones[2], ACTIVE),
 		})
 		return desc
 	}
@@ -3346,7 +3286,7 @@ func TestPartitionLifecycler_AStateChangeTheRingAlreadyHoldsWritesNothing(t *tes
 		t.Run(backend.name, func(t *testing.T) {
 			store := partitionLifecyclerGuard(t, backend.store(t))
 
-			cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+			cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 			cfg.UnregisterOnShutdown = false
 			// Only the state change may write.
 			cfg.HeartbeatPeriod = time.Hour

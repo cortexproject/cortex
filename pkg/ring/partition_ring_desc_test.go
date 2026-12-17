@@ -101,26 +101,8 @@ func TestParsePartitionID_Invalid(t *testing.T) {
 	}
 }
 
-// Re-claiming with the entry the ring already holds leaves the ring untouched.
-func TestClaimPartition_KeepsExistingMembership(t *testing.T) {
-	d := partitionTestDesc(t, partitionTestZones,
-		[]PartitionMember{partitionTestMember("a", "z0")},
-		[]PartitionMember{partitionTestMember("b", "z1")},
-	)
-	before := d.Clone().(*PartitionRingDesc)
-
-	same := partitionTestMember("b", "z1")
-	same.State = ACTIVE
-
-	id, created, err := d.ClaimPartition(same, partitionTestZones, partitionTestBase.Add(time.Hour))
-	require.NoError(t, err)
-	require.Equal(t, "p-1", id)
-	require.False(t, created)
-	require.Equal(t, before, d, "an unchanged member must leave the ring untouched")
-}
-
-// A re-claim writes a live member's address and state through, not its zone.
-func TestClaimPartition_RefreshesLiveMember(t *testing.T) {
+// AddMember writes a live member's new address and state through.
+func TestPartitionRingDesc_AddMember_RewritesALiveMember(t *testing.T) {
 	const newAddr = "a:5678"
 
 	t.Run("a new address is written through", func(t *testing.T) {
@@ -132,10 +114,7 @@ func TestClaimPartition_RefreshesLiveMember(t *testing.T) {
 		moved.Addr = newAddr
 		moved.State = was.State
 
-		id, created, err := d.ClaimPartition(moved, partitionTestZones, partitionTestBase.Add(time.Hour))
-		require.NoError(t, err)
-		require.Equal(t, "p-0", id)
-		require.False(t, created)
+		require.NoError(t, d.AddMember("p-0", moved, partitionTestZones, partitionTestBase.Add(time.Hour)))
 
 		inst := d.Partitions["p-0"].Instances["a"]
 		require.Equal(t, newAddr, inst.Addr)
@@ -144,7 +123,7 @@ func TestClaimPartition_RefreshesLiveMember(t *testing.T) {
 		require.Equal(t, stateTimestamp, d.Partitions["p-0"].StateTimestamp, "the partition state did not change")
 	})
 
-	t.Run("an ACTIVE partition keeps its writes when a member re-claims as JOINING", func(t *testing.T) {
+	t.Run("an ACTIVE partition keeps its writes when a member rejoins as JOINING", func(t *testing.T) {
 		d := partitionTestDesc(t, partitionTestZones,
 			[]PartitionMember{partitionTestMember("a", "z0"), partitionTestMember("b", "z1"), partitionTestMember("c", "z2")},
 		)
@@ -155,23 +134,11 @@ func TestClaimPartition_RefreshesLiveMember(t *testing.T) {
 		rejoin := partitionTestMember("c", "z2")
 		require.Equal(t, JOINING, rejoin.State)
 
-		id, created, err := d.ClaimPartition(rejoin, partitionTestZones, partitionTestBase.Add(time.Hour))
-		require.NoError(t, err)
-		require.Equal(t, "p-0", id)
-		require.False(t, created)
+		require.NoError(t, d.AddMember("p-0", rejoin, partitionTestZones, partitionTestBase.Add(time.Hour)))
 
 		require.Equal(t, JOINING, d.Partitions["p-0"].Instances["c"].State)
 		require.Equal(t, PARTITION_ACTIVE, d.Partitions["p-0"].State, "the zone is still covered")
 		require.Equal(t, stateTimestamp, d.Partitions["p-0"].StateTimestamp)
-	})
-
-	t.Run("a zone change is refused", func(t *testing.T) {
-		d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
-		before := d.Clone().(*PartitionRingDesc)
-
-		_, _, err := d.ClaimPartition(partitionTestMember("a", "z1"), partitionTestZones, partitionTestBase.Add(time.Hour))
-		require.Error(t, err)
-		require.Equal(t, before, d, "a refused zone move must not write")
 	})
 }
 
@@ -251,126 +218,12 @@ func TestPartitionForMember_ResolvesDuplicates(t *testing.T) {
 			got, err := d.PartitionForMember("a")
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
-
-			// The claim follows the same owner and writes nothing.
-			before := d.Clone().(*PartitionRingDesc)
-			id, created, err := d.ClaimPartition(partitionTestMember("a", "z0"), partitionTestZones, partitionTestBase.Add(time.Hour))
-			require.NoError(t, err)
-			require.Equal(t, tc.want, id)
-			require.False(t, created)
-			require.Equal(t, before, d)
-		})
-	}
-}
-
-// The claim picks the lowest partition that takes the member, or creates one.
-func TestClaimPartition_Selection(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		build       func(t *testing.T) *PartitionRingDesc
-		zone        string
-		wantID      string
-		wantCreated bool
-	}{
-		{
-			name:        "empty ring creates partition 0",
-			build:       func(t *testing.T) *PartitionRingDesc { return partitionTestDesc(t, partitionTestZones) },
-			zone:        "z0",
-			wantID:      "p-0",
-			wantCreated: true,
-		},
-		{
-			name: "joins the lowest partition with a free zone",
-			build: func(t *testing.T) *PartitionRingDesc {
-				return partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{partitionTestMember("a", "z0"), partitionTestMember("b", "z1"), partitionTestMember("c", "z2")},
-					[]PartitionMember{partitionTestMember("d", "z0")},
-				)
-			},
-			zone:   "z1",
-			wantID: "p-1",
-		},
-		{
-			name: "skips a partition that already has this zone",
-			build: func(t *testing.T) *PartitionRingDesc {
-				return partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{partitionTestMember("a", "z0")},
-					[]PartitionMember{partitionTestMember("b", "z1")},
-				)
-			},
-			zone:   "z1",
-			wantID: "p-0",
-		},
-		{
-			name: "skips a READONLY partition",
-			build: func(t *testing.T) *PartitionRingDesc {
-				d := partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{partitionTestMember("a", "z0")},
-					[]PartitionMember{partitionTestMember("b", "z0")},
-				)
-				require.NoError(t, d.SetMemberState("p-0", "a", READONLY, partitionTestZones, partitionTestBase))
-				return d
-			},
-			zone:   "z1",
-			wantID: "p-1",
-		},
-		{
-			name: "skips a DELETED partition and reuses its index",
-			build: func(t *testing.T) *PartitionRingDesc {
-				d := partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{},
-					[]PartitionMember{partitionTestMember("b", "z0")},
-				)
-				require.NoError(t, d.DeletePartition("p-0", partitionTestBase))
-				return d
-			},
-			zone:        "z0",
-			wantID:      "p-0",
-			wantCreated: true,
-		},
-		{
-			name: "creates at the lowest absent index when every partition is full",
-			build: func(t *testing.T) *PartitionRingDesc {
-				return partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{partitionTestMember("a", "z0"), partitionTestMember("b", "z1"), partitionTestMember("c", "z2")},
-				)
-			},
-			zone:        "z0",
-			wantID:      "p-1",
-			wantCreated: true,
-		},
-		{
-			name: "ignores a tombstoned member when checking the zone",
-			build: func(t *testing.T) *PartitionRingDesc {
-				d := partitionTestDesc(t, partitionTestZones,
-					[]PartitionMember{partitionTestMember("a", "z0")},
-				)
-				require.NoError(t, d.RemoveMember("p-0", "a", partitionTestZones, partitionTestBase))
-				return d
-			},
-			zone:   "z0",
-			wantID: "p-0",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := tc.build(t)
-			now := partitionTestBase.Add(time.Hour)
-
-			id, created, err := d.ClaimPartition(partitionTestMember("new", tc.zone), partitionTestZones, now)
-			require.NoError(t, err)
-			require.Equal(t, tc.wantID, id)
-			require.Equal(t, tc.wantCreated, created)
-
-			inst, ok := d.Partitions[id].Instances["new"]
-			require.True(t, ok)
-			require.Equal(t, tc.zone, inst.Zone)
-			require.Empty(t, inst.Tokens, "tokens belong to the partition, not the member")
 		})
 	}
 }
 
 // Reusing a DELETED index leaves no live member from the partition before it.
-func TestClaimPartition_ReusedIndexHasNoLiveMembersFromBefore(t *testing.T) {
+func TestPartitionRingDesc_ReusedIndexHasNoLiveMembersFromBefore(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		removeFirst  bool
@@ -401,10 +254,9 @@ func TestClaimPartition_ReusedIndexHasNoLiveMembersFromBefore(t *testing.T) {
 			}
 			oldStateTimestamp := d.Partitions["p-0"].StateTimestamp
 
-			id, created, err := d.ClaimPartition(partitionTestMember("c", "z2"), partitionTestZones, partitionTestBase.Add(time.Minute))
+			id, err := d.createPartition(0, partitionTestBase.Add(time.Minute))
 			require.NoError(t, err)
-			require.Equal(t, "p-0", id)
-			require.True(t, created)
+			require.NoError(t, d.AddMember(id, partitionTestMember("c", "z2"), partitionTestZones, partitionTestBase.Add(time.Minute)))
 
 			p := d.Partitions["p-0"]
 			require.Equal(t, PARTITION_NON_READY, p.State)
@@ -454,23 +306,20 @@ func TestPartitionRingDesc_ReusedIndexKeepsEarlierTombstones(t *testing.T) {
 }
 
 // A rejoining member's timestamp passes the tombstone it replaces.
-func TestClaimPartition_RejoinOutrunsTombstone(t *testing.T) {
+func TestPartitionRingDesc_AddMember_RejoinOutrunsTombstone(t *testing.T) {
 	d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
 	require.NoError(t, d.RemoveMember("p-0", "a", partitionTestZones, partitionTestBase))
 	tombstone := d.Partitions["p-0"].Instances["a"].Timestamp
 
-	id, created, err := d.ClaimPartition(partitionTestMember("a", "z0"), partitionTestZones, partitionTestBase)
-	require.NoError(t, err)
-	require.Equal(t, "p-0", id)
-	require.False(t, created)
+	require.NoError(t, d.AddMember("p-0", partitionTestMember("a", "z0"), partitionTestZones, partitionTestBase))
 
 	inst := d.Partitions["p-0"].Instances["a"]
 	require.Equal(t, JOINING, inst.State)
 	require.Greater(t, inst.Timestamp, tombstone)
 }
 
-// A claim with an invalid member or zone count fails and writes nothing.
-func TestClaimPartition_Rejections(t *testing.T) {
+// AddMember with an invalid member or zone count fails and writes nothing.
+func TestPartitionRingDesc_AddMember_RefusesAnInvalidMember(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		member        PartitionMember
@@ -487,9 +336,8 @@ func TestClaimPartition_Rejections(t *testing.T) {
 			d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
 			before := d.Clone().(*PartitionRingDesc)
 
-			_, _, err := d.ClaimPartition(tc.member, tc.requiredZones, partitionTestBase)
-			require.Error(t, err)
-			require.Equal(t, before, d, "a rejected claim must not write")
+			require.Error(t, d.AddMember("p-0", tc.member, tc.requiredZones, partitionTestBase))
+			require.Equal(t, before, d, "a rejected member must not be written")
 		})
 	}
 }
@@ -505,20 +353,10 @@ func TestPartitionRingDesc_ArrivingMemberJoinsPendingOrJoining(t *testing.T) {
 	t.Run("refused", func(t *testing.T) {
 		for _, state := range []InstanceState{ACTIVE, READONLY, LEAVING} {
 			t.Run(state.String(), func(t *testing.T) {
-				t.Run("by creating a partition", func(t *testing.T) {
-					d := NewPartitionRingDesc()
-
-					_, _, err := d.ClaimPartition(arriving("a", "z0", state), 1, partitionTestBase)
-					require.Error(t, err)
-					require.Empty(t, d.Partitions, "a rejected claim must not create a partition")
-				})
-
 				t.Run("by joining an empty partition", func(t *testing.T) {
 					d := partitionTestDesc(t, partitionTestZones, []PartitionMember{})
 					before := d.Clone().(*PartitionRingDesc)
 
-					_, _, err := d.ClaimPartition(arriving("a", "z0", state), partitionTestZones, partitionTestBase)
-					require.Error(t, err)
 					require.Error(t, d.AddMember("p-0", arriving("a", "z0", state), partitionTestZones, partitionTestBase))
 					require.Equal(t, before, d, "a rejected member must not be written")
 				})
@@ -528,8 +366,6 @@ func TestPartitionRingDesc_ArrivingMemberJoinsPendingOrJoining(t *testing.T) {
 					require.NoError(t, d.RemoveMember("p-0", "a", partitionTestZones, partitionTestBase))
 					before := d.Clone().(*PartitionRingDesc)
 
-					_, _, err := d.ClaimPartition(arriving("a", "z0", state), partitionTestZones, partitionTestBase)
-					require.Error(t, err)
 					require.Error(t, d.AddMember("p-0", arriving("a", "z0", state), partitionTestZones, partitionTestBase))
 					require.Equal(t, before, d, "a rejected member must not be written")
 				})
@@ -649,15 +485,6 @@ func TestPartitionRingDesc_UnchangedMemberWrite(t *testing.T) {
 				require.NoError(t, d.AddMember("p-0", same(), partitionTestZones, later))
 			},
 		},
-		{
-			name: "ClaimPartition",
-			run: func(t *testing.T, d *PartitionRingDesc) {
-				id, created, err := d.ClaimPartition(same(), partitionTestZones, later)
-				require.NoError(t, err)
-				require.Equal(t, "p-0", id)
-				require.False(t, created)
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("leaves the member and the partition alone", func(t *testing.T) {
@@ -687,8 +514,8 @@ func TestPartitionRingDesc_UnchangedMemberWrite(t *testing.T) {
 	}
 }
 
-// A stored drain with no draining member is joined and reconciled away.
-func TestClaimPartition_StaleStoredDrainIsJoinedAndReconciled(t *testing.T) {
+// A new member joining a stored drain with no draining member reconciles it away.
+func TestPartitionRingDesc_AddMember_StaleStoredDrainIsReconciled(t *testing.T) {
 	d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
 	p := d.Partitions["p-0"]
 	p.State = PARTITION_READONLY
@@ -696,38 +523,10 @@ func TestClaimPartition_StaleStoredDrainIsJoinedAndReconciled(t *testing.T) {
 	require.False(t, partitionHasReadOnlyMember(d.Partitions["p-0"]))
 	drainedAt := d.Partitions["p-0"].StateTimestamp
 
-	id, created, err := d.ClaimPartition(partitionTestMember("new", "z1"), partitionTestZones, partitionTestBase.Add(time.Hour))
-	require.NoError(t, err)
-	require.Equal(t, "p-0", id)
-	require.False(t, created)
-	require.Len(t, d.Partitions, 1, "the claimer took the free slot rather than a new partition")
+	require.NoError(t, d.AddMember("p-0", partitionTestMember("new", "z1"), partitionTestZones, partitionTestBase.Add(time.Hour)))
 
 	require.Equal(t, PARTITION_NON_READY, d.Partitions["p-0"].State)
 	require.Greater(t, d.Partitions["p-0"].StateTimestamp, drainedAt)
-}
-
-// A non-canonical partition ID blocks creating a partition but not joining.
-func TestClaimPartition_NonCanonicalPartitionID(t *testing.T) {
-	t.Run("joining a canonical partition still works", func(t *testing.T) {
-		d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
-		d.Partitions["p-00"] = PartitionDesc{State: PARTITION_ACTIVE}
-
-		id, created, err := d.ClaimPartition(partitionTestMember("b", "z1"), partitionTestZones, partitionTestBase)
-		require.NoError(t, err)
-		require.Equal(t, "p-0", id)
-		require.False(t, created)
-	})
-
-	t.Run("creating fails closed, and the unplaceable partition is not joined", func(t *testing.T) {
-		d := NewPartitionRingDesc()
-		// Room for a member, but an ID that cannot be placed by index.
-		d.Partitions["p-00"] = PartitionDesc{State: PARTITION_ACTIVE}
-
-		_, _, err := d.ClaimPartition(partitionTestMember("a", "z0"), partitionTestZones, partitionTestBase)
-		require.Error(t, err)
-		require.Len(t, d.Partitions, 1, "a rejected claim must not write")
-		require.Empty(t, d.Partitions["p-00"].Instances)
-	})
 }
 
 // The partition state follows its members through activation, drain and delete.
@@ -1001,21 +800,6 @@ func TestPartitionRingDesc_ReadOnlyMemberDrainsOnAnyWrite(t *testing.T) {
 		require.NoError(t, d.AddMember("p-0", m, partitionTestZones, partitionTestBase))
 		require.Equal(t, PARTITION_READONLY, d.Partitions["p-0"].State)
 	})
-
-	t.Run("re-claiming as READONLY", func(t *testing.T) {
-		d := partitionTestDesc(t, partitionTestZones,
-			[]PartitionMember{partitionTestMember("a", "z0"), partitionTestMember("b", "z1"), partitionTestMember("c", "z2")},
-		)
-		require.Equal(t, PARTITION_ACTIVE, d.Partitions["p-0"].State)
-
-		m := partitionTestMember("b", "z1")
-		m.State = READONLY
-		id, created, err := d.ClaimPartition(m, partitionTestZones, partitionTestBase)
-		require.NoError(t, err)
-		require.Equal(t, "p-0", id)
-		require.False(t, created)
-		require.Equal(t, PARTITION_READONLY, d.Partitions["p-0"].State)
-	})
 }
 
 // SetMemberState moves one member and reconciles the partition around it.
@@ -1218,15 +1002,6 @@ func TestPartitionRingDesc_DrainEndsOnEveryWritePath(t *testing.T) {
 				require.NoError(t, d.AddMember("p-0", active(), partitionTestZones, later))
 			},
 		},
-		{
-			name: "ClaimPartition",
-			run: func(t *testing.T, d *PartitionRingDesc) {
-				id, created, err := d.ClaimPartition(active(), partitionTestZones, later)
-				require.NoError(t, err)
-				require.Equal(t, "p-0", id)
-				require.False(t, created, "the drainer re-claims the partition it already owns")
-			},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := partitionTestDraining(t, "b", partitionTestThreeZones()...)
@@ -1241,8 +1016,8 @@ func TestPartitionRingDesc_DrainEndsOnEveryWritePath(t *testing.T) {
 	}
 }
 
-// A drained instance re-claiming its partition refills it in place.
-func TestPartitionRingDesc_ReclaimedDrainerRefillsItsPartition(t *testing.T) {
+// A drained instance rejoining its partition refills it in place.
+func TestPartitionRingDesc_RejoinedDrainerRefillsItsPartition(t *testing.T) {
 	later := partitionTestBase.Add(time.Hour)
 
 	d := partitionTestDraining(t, "b", partitionTestThreeZones()...)
@@ -1250,10 +1025,7 @@ func TestPartitionRingDesc_ReclaimedDrainerRefillsItsPartition(t *testing.T) {
 	registered := d.Partitions["p-0"].RegisteredTimestamp
 
 	// The instance comes back the way a lifecycler starts it, not as ACTIVE.
-	id, created, err := d.ClaimPartition(partitionTestMember("b", "z1"), partitionTestZones, later)
-	require.NoError(t, err)
-	require.Equal(t, "p-0", id)
-	require.False(t, created)
+	require.NoError(t, d.AddMember("p-0", partitionTestMember("b", "z1"), partitionTestZones, later))
 
 	// The drain is over, and the two zones still ACTIVE are short of three.
 	require.Equal(t, JOINING, d.Partitions["p-0"].Instances["b"].State)
@@ -1270,7 +1042,7 @@ func TestPartitionRingDesc_ReclaimedDrainerRefillsItsPartition(t *testing.T) {
 	require.Equal(t, registered, d.Partitions["p-0"].RegisteredTimestamp)
 }
 
-// Removing the draining member ends the drain and frees its slot for a claim.
+// Removing the draining member ends the drain and frees its slot for a new member.
 func TestPartitionRingDesc_RemovedDrainerFreesTheSlot(t *testing.T) {
 	later := partitionTestBase.Add(time.Hour)
 
@@ -1281,12 +1053,7 @@ func TestPartitionRingDesc_RemovedDrainerFreesTheSlot(t *testing.T) {
 	require.Equal(t, PARTITION_NON_READY, d.Partitions["p-0"].State)
 	require.Greater(t, d.Partitions["p-0"].StateTimestamp, drainedAt)
 
-	// A new member in that zone lands here rather than creating a partition.
-	id, created, err := d.ClaimPartition(partitionTestMember("new", "z1"), partitionTestZones, later)
-	require.NoError(t, err)
-	require.Equal(t, "p-0", id)
-	require.False(t, created)
-	require.Len(t, d.Partitions, 1)
+	require.NoError(t, d.AddMember("p-0", partitionTestMember("new", "z1"), partitionTestZones, later))
 
 	require.NoError(t, d.SetMemberState("p-0", "new", ACTIVE, partitionTestZones, later))
 	require.Equal(t, PARTITION_ACTIVE, d.Partitions["p-0"].State)
@@ -1461,32 +1228,6 @@ func TestPartitionRingDesc_AddMember_ReadOnlyPartition(t *testing.T) {
 			})
 		}
 	})
-}
-
-// A claim passes over a draining partition even when it holds a free slot.
-func TestClaimPartition_SkipsReadOnlyPartition(t *testing.T) {
-	for _, state := range []InstanceState{PENDING, JOINING} {
-		t.Run(state.String(), func(t *testing.T) {
-			d := partitionTestDesc(t, partitionTestZones,
-				[]PartitionMember{partitionTestMember("a", "z0")},
-				[]PartitionMember{partitionTestMember("b", "z0")},
-			)
-			require.NoError(t, d.SetMemberState("p-0", "a", READONLY, partitionTestZones, partitionTestBase))
-			require.Equal(t, PARTITION_READONLY, d.Partitions["p-0"].State)
-
-			claimer := partitionTestMember("new", "z1")
-			claimer.State = state
-
-			// The partition would take the claimer, so the skip sends it to p-1.
-			require.NoError(t, d.validateMemberInPartition(d.Partitions["p-0"], claimer, partitionTestZones))
-
-			id, created, err := d.ClaimPartition(claimer, partitionTestZones, partitionTestBase.Add(time.Hour))
-			require.NoError(t, err)
-			require.Equal(t, "p-1", id)
-			require.False(t, created)
-			require.NotContains(t, d.Partitions["p-0"].Instances, "new")
-		})
-	}
 }
 
 // RemoveMember tombstones a member once, dropping its tokens.
@@ -1676,7 +1417,7 @@ func newPartitionTestInvariants() *partitionTestInvariants {
 	}
 }
 
-func (inv *partitionTestInvariants) check(t *testing.T, d *PartitionRingDesc, requiredZones int, deletesUsed bool) {
+func (inv *partitionTestInvariants) check(t *testing.T, d *PartitionRingDesc, requiredZones int) {
 	t.Helper()
 
 	states := partitionTestStates(d)
@@ -1744,14 +1485,28 @@ func (inv *partitionTestInvariants) check(t *testing.T, d *PartitionRingDesc, re
 		inv.states = states
 	}
 
-	// Indexes stay dense while nothing has been deleted.
-	if !deletesUsed {
-		indexes, unplaceable := d.partitionIndexes()
-		require.Empty(t, unplaceable)
-		for i, index := range indexes {
-			require.Equal(t, i, index, "partition indexes are not dense: %v", indexes)
-		}
+}
+
+// partitionTestJoin writes the instance into the ring as a starting lifecycler
+// does: a live member is rewritten in its own partition, and a new one joins
+// p-<ordinal>, which is created if it is missing or DELETED.
+func partitionTestJoin(t *testing.T, d *PartitionRingDesc, m PartitionMember, now time.Time) {
+	t.Helper()
+
+	if id, err := d.PartitionForMember(m.ID); err == nil {
+		require.NoError(t, d.AddMember(id, m, partitionTestZones, now))
+		return
 	}
+
+	_, ordinal, err := parseStatefulSetPodName(m.ID)
+	require.NoError(t, err)
+
+	id := FormatPartitionID(ordinal)
+	if p, found := d.Partitions[id]; !found || p.State == PARTITION_DELETED {
+		_, err := d.createPartition(ordinal, now)
+		require.NoError(t, err)
+	}
+	require.NoError(t, d.AddMember(id, m, partitionTestZones, now))
 }
 
 // A long random sequence of ring operations holds every invariant above.
@@ -1782,7 +1537,7 @@ func TestPartitionRingDesc_RandomSequences(t *testing.T) {
 			now := partitionTestBase
 			deletesUsed := false
 
-			for i := range partitionTestIters {
+			for range partitionTestIters {
 				now = now.Add(time.Duration(rnd.Intn(3)) * time.Second)
 				if rnd.Intn(20) == 0 {
 					// The wall clock can step backwards, and a merge breaks
@@ -1795,10 +1550,7 @@ func TestPartitionRingDesc_RandomSequences(t *testing.T) {
 				// stay rare or nothing is ever ACTIVE.
 				switch roll := rnd.Intn(1000); {
 				case roll < 240:
-					m := partitionTestMember(inst.id, inst.zone)
-					if _, _, err := d.ClaimPartition(m, partitionTestZones, now); err != nil {
-						t.Fatalf("iteration %d: claim for %s: %v", i, inst.id, err)
-					}
+					partitionTestJoin(t, d, partitionTestMember(inst.id, inst.zone), now)
 
 				case roll < 360:
 					if id, err := d.PartitionForMember(inst.id); err == nil {
@@ -1833,13 +1585,7 @@ func TestPartitionRingDesc_RandomSequences(t *testing.T) {
 					m.State = partitionTestOverwriteStates[rnd.Intn(len(partitionTestOverwriteStates))]
 					was := d.Partitions[id].Instances[inst.id].State
 
-					if rnd.Intn(2) == 0 {
-						if _, _, err := d.ClaimPartition(m, partitionTestZones, now); err != nil {
-							t.Fatalf("iteration %d: re-claim for %s: %v", i, inst.id, err)
-						}
-					} else {
-						require.NoError(t, d.AddMember(id, m, partitionTestZones, now))
-					}
+					require.NoError(t, d.AddMember(id, m, partitionTestZones, now))
 					if was == READONLY && m.State != READONLY {
 						inv.drainsOverwrote++
 					}
@@ -1857,7 +1603,7 @@ func TestPartitionRingDesc_RandomSequences(t *testing.T) {
 					}
 				}
 
-				inv.check(t, d, partitionTestZones, deletesUsed)
+				inv.check(t, d, partitionTestZones)
 			}
 
 			require.NotEmpty(t, d.Partitions, "the run never created a partition")

@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,9 +46,11 @@ const (
 // write-ahead log holds that partition's series. Every compare-and-swap writes
 // at most one partition, because DynamoDB conditions only the rows it writes.
 //
-// A new instance's partition is resolved inside one compare-and-swap, so only a
-// store whose CAS rejects a concurrent write to the ring key will do: consul,
-// etcd and DynamoDB do, and NewPartitionLifecycler refuses memberlist.
+// A new instance joins inside one compare-and-swap, so only a store whose CAS
+// rejects a concurrent write will do: consul, etcd and DynamoDB do, and
+// NewPartitionLifecycler refuses memberlist. DynamoDB rejects it only for the
+// rows written, so the checks that read other partitions, the zone count and
+// the StatefulSet's zone, can miss an instance joining at the same moment.
 type PartitionLifecycler struct {
 	*services.BasicService
 
@@ -68,8 +71,9 @@ type PartitionLifecycler struct {
 	// requiredZones is how many zones a partition needs covered to take writes.
 	requiredZones int
 
-	// assignedPartitionID is the partition LifecyclerConfig.PartitionID names,
-	// and is empty unless it is set.
+	// statefulSet is the StatefulSet the instance ID names, and assignedPartitionID
+	// is p-<ordinal>, the only partition this instance can own.
+	statefulSet         string
 	assignedPartitionID string
 
 	// tokenFileErr is why the token file could not be read, and is nil when there
@@ -132,11 +136,12 @@ func NewPartitionLifecycler(
 			"ring", ringName)
 	}
 
-	// Checked once here, so an instance given a malformed partition fails to start.
-	if cfg.PartitionID != "" {
-		if _, err := ParsePartitionID(cfg.PartitionID); err != nil {
-			return nil, fmt.Errorf("%s must name a partition as p-<N>, with N from 0 to %d, without leading zeros or a sign: %w", partitionIDFlag, maxPartitionIndex, err)
-		}
+	statefulSet, ordinal, err := parseStatefulSetPodName(cfg.ID)
+	if err != nil {
+		return nil, fmt.Errorf("the partition ring requires the instance ID to be a StatefulSet pod name, <statefulset>-<ordinal>, with the ordinal counted from 0 and written without leading zeros or a sign: %w", err)
+	}
+	if ordinal > maxPartitionIndex {
+		return nil, fmt.Errorf("the partition ring takes ordinals from 0 to %d, and instance ID %q has ordinal %d", maxPartitionIndex, cfg.ID, ordinal)
 	}
 
 	addr, err := GetInstanceAddr(cfg.Addr, cfg.InfNames, logger)
@@ -170,7 +175,8 @@ func NewPartitionLifecycler(
 		RingKey:              ringKey,
 		Zone:                 cfg.Zone,
 		requiredZones:        cfg.RingConfig.ReplicationFactor,
-		assignedPartitionID:  cfg.PartitionID,
+		statefulSet:          statefulSet,
+		assignedPartitionID:  FormatPartitionID(ordinal),
 		autoJoinOnStartup:    autoJoinOnStartup,
 		heartbeatJitter:      partitionHeartbeatJitter,
 		flushOnShutdown:      atomic.NewBool(flushOnShutdown),
@@ -200,7 +206,7 @@ func validatePartitionLifecyclerConfig(cfg LifecyclerConfig) error {
 	case cfg.RingConfig.ReplicationFactor < 1:
 		return fmt.Errorf("the partition ring lifecycler requires a replication factor of at least 1, got %d", cfg.RingConfig.ReplicationFactor)
 	case usesMemberlistKVStore(cfg.RingConfig.KVStore):
-		return errors.New("the partition ring lifecycler does not support the memberlist KV store, where two instances claiming at the same time can take the same zone slot in a partition")
+		return errors.New("the partition ring lifecycler does not support the memberlist KV store, where two instances joining at the same time can take the same zone slot in a partition")
 	}
 	return nil
 }
@@ -382,8 +388,8 @@ func (i *PartitionLifecycler) initRing(ctx context.Context) error {
 	if i.cfg.TokensFilePath == "" {
 		level.Info(i.logger).Log("msg", "not loading the partition from file, tokens file path is empty", "ring", i.RingName)
 	} else if _, err := i.loadTokenFile(); err != nil && !os.IsNotExist(err) {
-		// Kept for the resolution, which refuses an instance assigned a partition
-		// only when the ring holds no live member for it.
+		// Kept for the resolution, which refuses the start on it only when the ring
+		// holds no live member for this instance.
 		i.tokenFileErr = err
 		level.Error(i.logger).Log("msg", "error loading the partition and previous state from file", "path", i.cfg.TokensFilePath, "err", err)
 	}
@@ -425,7 +431,7 @@ func (i *PartitionLifecycler) initRing(ctx context.Context) error {
 		i.setRegisteredAt(time.Unix(inst.RegisteredTimestamp, 0))
 	}
 	// Written once the ring has accepted the membership, partition and state
-	// together, so a crash cannot pair a freshly claimed partition with an old drain.
+	// together, so a crash cannot pair a newly joined partition with an old drain.
 	i.setMembership(membership.partitionID, i.previousStateAfterJoin(membership))
 	i.updateCounters(desc)
 
@@ -476,95 +482,18 @@ func savedStateApplies(desc *PartitionRingDesc, partitionID, instanceID string) 
 	return !retired
 }
 
-// joinRing writes this instance's membership into desc and returns the
-// partition it owns with its member state. It resolves the partition from the
-// ring's own record of this instance, then the token file, then a fresh claim.
-// An instance assigned a partition joins that one instead.
+// joinRing writes this instance's membership into p-<ordinal>, the partition its
+// instance ID assigns it, and returns that partition with the state its member
+// holds. A ring entry or token file placing it in another partition refuses the
+// start. One the ring lacks, or holds DELETED, is recreated at its own index.
 func (i *PartitionLifecycler) joinRing(desc *PartitionRingDesc, now time.Time) (partitionMembership, error) {
-	if i.assignedPartitionID != "" {
-		return i.joinAssignedPartition(desc, now)
-	}
-
-	// The ring already knows where this instance belongs.
-	id, err := desc.PartitionForMember(i.ID)
-	switch {
-	case err == nil:
-		// Two entries for one instance resolve on the greater timestamp, so the
-		// token file breaks the tie while it names a partition this instance is
-		// still a live member of.
-		fromFile := i.partitionIDFromFile()
-		keepFromFile := false
-		if fromFile != "" && fromFile != id {
-			if _, live := partitionLiveMember(desc.Partitions[fromFile], i.ID); live {
-				level.Warn(i.logger).Log("msg", "the partition ring lists this instance in a partition it does not own, keeping the one the token file names and leaving that entry alone",
-					"ring", i.RingName, "partition", fromFile, "other_partition", id)
-				id, keepFromFile = fromFile, true
-			}
-		}
-
-		stored := desc.Partitions[id].Instances[i.ID]
-		state := restoredMemberState(stored.State, i.getPreviousState(), i.autoJoinOnStartup)
-
-		// A claim would resolve the partition again; AddMember writes into the
-		// one already settled on.
-		var writeErr error
-		if keepFromFile {
-			writeErr = desc.AddMember(id, i.member(state), i.requiredZones, now)
-		} else {
-			_, _, writeErr = desc.ClaimPartition(i.member(state), i.requiredZones, now)
-		}
-		if writeErr != nil {
-			return partitionMembership{}, i.withZoneChangeRemedy(writeErr, id, stored.Zone)
-		}
-
-		level.Info(i.logger).Log("msg", "existing member found in the partition ring", "ring", i.RingName, "partition", id, "state", state)
-		// Retiring a partition needs every member forgotten, so one still holding
-		// this instance cannot have been retired.
-		return partitionMembership{partitionID: id, state: state, savedState: true}, nil
-
-	case !errors.Is(err, ErrPartitionMemberNotFound):
-		return partitionMembership{}, err
-	}
-
-	// Both steps below add a new member.
-	if err := i.checkZoneFits(desc); err != nil {
-		return partitionMembership{}, err
-	}
-
-	if fromFile := i.partitionIDFromFile(); fromFile != "" {
-		savedState := savedStateApplies(desc, fromFile, i.ID)
-		joined, err := i.joinPartitionFromFile(desc, fromFile, now)
-		if err != nil {
-			return partitionMembership{}, err
-		}
-		if joined {
-			return partitionMembership{partitionID: fromFile, state: PENDING, savedState: savedState}, nil
-		}
-	}
-
-	// A new member joins PENDING: an ACTIVE one would count towards its partition
-	// taking writes this instance cannot serve yet.
-	id, created, err := desc.ClaimPartition(i.member(PENDING), i.requiredZones, now)
-	if err != nil {
-		return partitionMembership{}, err
-	}
-	level.Info(i.logger).Log("msg", "claimed a partition", "ring", i.RingName, "partition", id, "created", created)
-	return partitionMembership{partitionID: id, state: PENDING, savedState: false}, nil
-}
-
-// joinAssignedPartition writes this instance's membership into the partition
-// it is assigned, and returns that partition with the state its member holds.
-// That partition is the only one this instance owns in this mode, so a ring
-// entry or token file placing it in another refuses the start. One the ring
-// lacks, or holds DELETED, is recreated at its own index.
-func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now time.Time) (partitionMembership, error) {
 	target := i.assignedPartitionID
 
 	// The token file names the partition whose series this instance's disk holds.
 	fromFile := i.partitionIDFromFile()
 	if fromFile != "" && fromFile != target {
-		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, but %s names partition %s, whose series its disk may hold: %s",
-			partitionIDFlag, i.ID, target, i.cfg.TokensFilePath, fromFile, partitionMismatchRefusal)
+		return partitionMembership{}, fmt.Errorf("instance %s takes partition %s from its ordinal, but %s names partition %s, whose series its disk may hold: %s",
+			i.ID, target, i.cfg.TokensFilePath, fromFile, partitionMismatchRefusal)
 	}
 
 	// The ring already holds it where it belongs, so only its address and state
@@ -572,10 +501,10 @@ func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now
 	if stored, live := partitionLiveMember(desc.Partitions[target], i.ID); live {
 		state := restoredMemberState(stored.State, i.getPreviousState(), i.autoJoinOnStartup)
 		if err := desc.AddMember(target, i.member(state), i.requiredZones, now); err != nil {
-			return partitionMembership{}, i.withZoneChangeRemedy(err, target, stored.Zone)
+			return partitionMembership{}, err
 		}
 
-		level.Info(i.logger).Log("msg", "existing member found in the assigned partition", "ring", i.RingName, "partition", target, "state", state)
+		level.Info(i.logger).Log("msg", "existing member found in its partition", "ring", i.RingName, "partition", target, "state", state)
 		return partitionMembership{partitionID: target, state: state, savedState: true}, nil
 	}
 
@@ -583,8 +512,8 @@ func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now
 	// token range it does not hold.
 	switch other, err := desc.PartitionForMember(i.ID); {
 	case err == nil:
-		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, but the partition ring holds it live in partition %s, whose series its disk may hold: %s",
-			partitionIDFlag, i.ID, target, other, partitionMismatchRefusal)
+		return partitionMembership{}, fmt.Errorf("instance %s takes partition %s from its ordinal, but the partition ring holds it live in partition %s, whose series its disk may hold: %s",
+			i.ID, target, other, partitionMismatchRefusal)
 	case !errors.Is(err, ErrPartitionMemberNotFound):
 		return partitionMembership{}, err
 	}
@@ -593,11 +522,14 @@ func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now
 	// check the assigned partition against. StoreToFile renames a temporary file
 	// without an fsync, so a node crash can leave a short one.
 	if i.tokenFileErr != nil {
-		return partitionMembership{}, fmt.Errorf("%s assigns instance %s partition %s, and the partition ring holds no live member for it, but %s cannot be read, so nothing says which partition's series its disk holds: %w; if its disk holds no series, or only %s's, remove %s and start it again",
-			partitionIDFlag, i.ID, target, i.cfg.TokensFilePath, i.tokenFileErr, target, i.cfg.TokensFilePath)
+		return partitionMembership{}, fmt.Errorf("the partition ring holds no live member for instance %s, and %s cannot be read, so nothing says which partition's series its disk holds: %w; if its disk holds no series, or only %s's, remove %s and start it again",
+			i.ID, i.cfg.TokensFilePath, i.tokenFileErr, target, i.cfg.TokensFilePath)
 	}
 
 	if err := i.checkZoneFits(desc); err != nil {
+		return partitionMembership{}, err
+	}
+	if err := i.checkStatefulSetZone(desc); err != nil {
 		return partitionMembership{}, err
 	}
 
@@ -607,7 +539,7 @@ func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now
 
 	// A deleted partition has given up its tokens, so recreating it is the only
 	// way the instance that owns it comes back to the same token range. Only a
-	// start recreates one, as in the default mode: a heartbeat never does.
+	// start recreates one: a heartbeat never does.
 	if desc.Partitions[target].State == PARTITION_DELETED {
 		index, err := ParsePartitionID(target)
 		if err != nil {
@@ -616,24 +548,63 @@ func (i *PartitionLifecycler) joinAssignedPartition(desc *PartitionRingDesc, now
 		if _, err := desc.createPartition(index, now); err != nil {
 			return partitionMembership{}, err
 		}
-		level.Warn(i.logger).Log("msg", "the assigned partition was deleted, recreating it", "ring", i.RingName, "partition", target)
+		level.Warn(i.logger).Log("msg", "its partition was deleted, recreating it", "ring", i.RingName, "partition", target)
 	}
 
 	if err := i.rejoinPartition(desc, target, now); err != nil {
 		if errors.Is(err, errPartitionZoneHeld) {
-			return partitionMembership{}, fmt.Errorf("%w; %s assigns instance %s partition %s, so it cannot start while another instance holds its zone there",
-				err, partitionIDFlag, i.ID, target)
+			return partitionMembership{}, fmt.Errorf("%w; instance %s takes partition %s from its ordinal, so it cannot start while another instance holds its zone there, and the partition ring needs one StatefulSet per zone",
+				err, i.ID, target)
 		}
 		return partitionMembership{}, err
 	}
 
-	level.Info(i.logger).Log("msg", "joined the assigned partition", "ring", i.RingName, "partition", target)
+	level.Info(i.logger).Log("msg", "joined its partition", "ring", i.RingName, "partition", target)
 	return partitionMembership{partitionID: target, state: PENDING, savedState: savedState}, nil
 }
 
-// partitionIDFlag sets the partition an instance owns. Every refusal the mode
-// adds names it.
-const partitionIDFlag = "-ingester.partition-ring.partition-id"
+// parseStatefulSetPodName splits an instance ID written <statefulset>-<ordinal>,
+// as a StatefulSet names its pods, into the StatefulSet's name and the ordinal.
+func parseStatefulSetPodName(instanceID string) (string, int, error) {
+	statefulSet, suffix, found := strings.CutLast(instanceID, "-")
+	switch {
+	case !found:
+		return "", 0, fmt.Errorf("instance ID %q has no %q before an ordinal", instanceID, "-")
+	case statefulSet == "":
+		return "", 0, fmt.Errorf("instance ID %q has no StatefulSet name before the last %q", instanceID, "-")
+	case strings.HasSuffix(statefulSet, "-"):
+		// A StatefulSet name never ends in "-", so the "-" is the ordinal's sign.
+		return "", 0, fmt.Errorf("instance ID %q has a sign before its ordinal", instanceID)
+	}
+
+	ordinal, err := strconv.Atoi(suffix)
+	if err != nil || ordinal < 0 || strconv.Itoa(ordinal) != suffix {
+		return "", 0, fmt.Errorf("instance ID %q ends in %q, which is not an ordinal written without leading zeros or a sign", instanceID, suffix)
+	}
+	return statefulSet, ordinal, nil
+}
+
+// checkStatefulSetZone refuses a new instance whose StatefulSet already has a
+// live pod in another zone: pod N of each zone's StatefulSet shares p-N, so one
+// StatefulSet over several zones leaves partitions short of zones.
+func (i *PartitionLifecycler) checkStatefulSetZone(desc *PartitionRingDesc) error {
+	for _, id := range slices.Sorted(maps.Keys(desc.Partitions)) {
+		p := desc.Partitions[id]
+		if p.State == PARTITION_DELETED {
+			continue
+		}
+		for instanceID, inst := range p.Instances {
+			if inst.State == LEFT || inst.Zone == i.Zone {
+				continue
+			}
+			if statefulSet, _, err := parseStatefulSetPodName(instanceID); err == nil && statefulSet == i.statefulSet {
+				return fmt.Errorf("instance %s cannot register in zone %s: instance %s of the same StatefulSet is live in zone %s, and the partition ring needs one StatefulSet per zone",
+					i.ID, i.Zone, instanceID, inst.Zone)
+			}
+		}
+	}
+	return nil
+}
 
 // partitionMismatchRefusal ends the refusals of an instance the ring or its
 // token file places in another partition. It names no fix, because the safe one
@@ -669,17 +640,6 @@ func partitionRingLiveZones(desc *PartitionRingDesc) map[string]struct{} {
 	return zones
 }
 
-// withZoneChangeRemedy adds a remedy to err for an instance that came back in a
-// zone the ring does not hold its member in, which the ring will not move.
-func (i *PartitionLifecycler) withZoneChangeRemedy(err error, partitionID, liveZone string) error {
-	// Defensive: the remedy is wrong advice for a refusal that is not about zones.
-	if liveZone == i.Zone {
-		return err
-	}
-	return fmt.Errorf("%w; remove instance %s from partition %s and restart it to register it in zone %s",
-		err, i.ID, partitionID, i.Zone)
-}
-
 // errPartitionZoneHeld reports that another live member holds this instance's
 // zone in the partition it has to rejoin.
 var errPartitionZoneHeld = errors.New("another instance holds this instance's zone in the partition")
@@ -706,26 +666,6 @@ func (i *PartitionLifecycler) rejoinPartition(desc *PartitionRingDesc, partition
 	}
 
 	return desc.AddMember(partitionID, i.member(PENDING), i.requiredZones, now)
-}
-
-// joinPartitionFromFile rejoins the partition the token file names and reports
-// whether it did. A partition that will not take the member is passed over so
-// the caller claims a fresh one; one whose zone slot another live instance
-// holds refuses the start instead.
-func (i *PartitionLifecycler) joinPartitionFromFile(desc *PartitionRingDesc, partitionID string, now time.Time) (bool, error) {
-	err := i.rejoinPartition(desc, partitionID, now)
-	switch {
-	case err == nil:
-		level.Info(i.logger).Log("msg", "rejoined the partition named by the token file", "ring", i.RingName, "partition", partitionID)
-		return true, nil
-
-	case errors.Is(err, errPartitionZoneHeld):
-		return false, fmt.Errorf("%w, and %s names that partition", err, i.cfg.TokensFilePath)
-
-	default:
-		level.Warn(i.logger).Log("msg", "cannot rejoin the partition named by the token file, claiming a partition instead", "ring", i.RingName, "partition", partitionID, "err", err)
-		return false, nil
-	}
 }
 
 // autoJoin moves a new member out of PENDING once JoinAfter has elapsed, into

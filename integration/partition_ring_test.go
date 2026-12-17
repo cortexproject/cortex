@@ -69,15 +69,14 @@ func TestPartitionRingReplication(t *testing.T) {
 		}), "")
 	}
 
-	// A partition takes one ingester per zone, so six ingesters over three zones fill two
-	// partitions.
-	ingester1 := newIngester("ingester-1", "zone-a")
-	ingester2 := newIngester("ingester-2", "zone-a")
-	ingester3 := newIngester("ingester-3", "zone-b")
-	ingester4 := newIngester("ingester-4", "zone-b")
-	ingester5 := newIngester("ingester-5", "zone-c")
-	ingester6 := newIngester("ingester-6", "zone-c")
-	require.NoError(t, s.StartAndWaitReady(ingester1, ingester2, ingester3, ingester4, ingester5, ingester6))
+	// The pods of one StatefulSet per zone, so pod N of each zone joins p-N.
+	ingesterA0 := newIngester("ingester-zone-a-0", "zone-a")
+	ingesterA1 := newIngester("ingester-zone-a-1", "zone-a")
+	ingesterB0 := newIngester("ingester-zone-b-0", "zone-b")
+	ingesterB1 := newIngester("ingester-zone-b-1", "zone-b")
+	ingesterC0 := newIngester("ingester-zone-c-0", "zone-c")
+	ingesterC1 := newIngester("ingester-zone-c-1", "zone-c")
+	require.NoError(t, s.StartAndWaitReady(ingesterA0, ingesterA1, ingesterB0, ingesterB1, ingesterC0, ingesterC1))
 
 	distributor := e2ecortex.NewDistributor("distributor", e2ecortex.RingStoreConsul, consulSvc.NetworkHTTPEndpoint(), flags, "")
 	querier := e2ecortex.NewQuerier("querier", e2ecortex.RingStoreConsul, consulSvc.NetworkHTTPEndpoint(), flags, "")
@@ -112,12 +111,18 @@ func TestPartitionRingReplication(t *testing.T) {
 		assert.Lenf(t, p.Members, partitionRingZones, "partition %s", p.ID)
 	}
 
-	// Every partition took one ingester per zone and is taking writes.
+	// Every partition took pod N of each zone, and is taking writes.
 	desc := partitionRingFromConsul(t, consulSvc.HTTPEndpoint())
 	require.Len(t, desc.Partitions, partitionRingPartitions)
 	for id, p := range desc.Partitions {
 		assert.Equalf(t, ring.PARTITION_ACTIVE, p.State, "partition %s", id)
 		assert.Lenf(t, p.Instances, partitionRingZones, "partition %s", id)
+	}
+	for id, members := range map[string][]string{
+		"p-0": {"ingester-zone-a-0", "ingester-zone-b-0", "ingester-zone-c-0"},
+		"p-1": {"ingester-zone-a-1", "ingester-zone-b-1", "ingester-zone-c-1"},
+	} {
+		assert.ElementsMatchf(t, members, partitionRingLiveMembers(desc.Partitions[id]), "members of %s", id)
 	}
 
 	// Push some series and query them back.
@@ -135,7 +140,7 @@ func TestPartitionRingReplication(t *testing.T) {
 
 	// SIGKILL one of a partition's ingesters: a write and a read both still reach a
 	// quorum of the partition.
-	require.NoError(t, ingester1.Kill())
+	require.NoError(t, ingesterA0.Kill())
 
 	metricName := "series_after_kill"
 	series, expectedVector := generateSeries(metricName, now)
@@ -147,20 +152,21 @@ func TestPartitionRingReplication(t *testing.T) {
 	assertPartitionRingQueryable(t, client, now, expectedVectors)
 
 	// Forgetting the killed ingester would take its partition out of writes, so it needs force.
-	forgetPartitionRingMember(t, distributor, "ingester-1", false, http.StatusConflict)
-	forgetPartitionRingMember(t, distributor, "ingester-1", true, http.StatusOK)
+	forgetPartitionRingMember(t, distributor, "ingester-zone-a-0", false, http.StatusConflict)
+	forgetPartitionRingMember(t, distributor, "ingester-zone-a-0", true, http.StatusOK)
 
 	// The member is a tombstone, and the partition keeps the two members that are left.
 	desc = partitionRingFromConsul(t, consulSvc.HTTPEndpoint())
 	require.Len(t, desc.Partitions, partitionRingPartitions)
 	forgottenPartition := ""
 	for id, p := range desc.Partitions {
-		if instance, found := p.Instances["ingester-1"]; found {
+		if instance, found := p.Instances["ingester-zone-a-0"]; found {
 			forgottenPartition = id
 			assert.Equalf(t, ring.LEFT, instance.State, "partition %s", id)
 		}
 	}
 	require.NotEmpty(t, forgottenPartition, "the ring no longer lists the forgotten ingester")
+	assert.Equal(t, "p-0", forgottenPartition)
 	assert.NotEqual(t, ring.PARTITION_DELETED, desc.Partitions[forgottenPartition].State)
 	assert.Len(t, partitionRingLiveMembers(desc.Partitions[forgottenPartition]), partitionRingZones-1)
 

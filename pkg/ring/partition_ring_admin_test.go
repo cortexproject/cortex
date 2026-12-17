@@ -541,7 +541,7 @@ func TestPartitionRingAdmin_AForgottenRunningMemberRejoinsItsPartition(t *testin
 func TestPartitionRingAdmin_AForgottenLoneMemberStaysOutOfTheRing(t *testing.T) {
 	store := partitionLifecyclerStore(t)
 
-	cfg := partitionLifecyclerTestConfig(store, "ingester-a", partitionLifecyclerZones[0])
+	cfg := partitionLifecyclerTestConfig(store, "ingester-a-0", partitionLifecyclerZones[0])
 	cfg.RingConfig.ReplicationFactor = 1
 	l := newTestPartitionLifecycler(t, cfg, joinOnStartup)
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
@@ -582,7 +582,7 @@ func TestPartitionRingAdmin_AForgottenMemberShutsDownCleanly(t *testing.T) {
 				zones := partitionLifecyclerZones[:tc.replicationFactor]
 				ls := make([]*PartitionLifecycler, 0, len(zones))
 				for _, zone := range zones {
-					cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone, zone)
+					cfg := partitionLifecyclerTestConfig(store, "ingester-"+zone+"-0", zone)
 					cfg.RingConfig.ReplicationFactor = tc.replicationFactor
 					cfg.HeartbeatPeriod = time.Hour
 					l := newTestPartitionLifecycler(t, cfg, joinOnStartup)

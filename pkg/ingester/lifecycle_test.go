@@ -110,6 +110,7 @@ func partitionRingIngesterTestConfig(t *testing.T) (Config, kv.Client) {
 	// One zone covers the partition, so the single ingester here can take writes.
 	cfg.LifecyclerConfig.RingConfig.ReplicationFactor = 1
 	cfg.LifecyclerConfig.Zone = "zone-a"
+	cfg.LifecyclerConfig.ID = "ingester-zone-a-0"
 	cfg.LifecyclerConfig.TokensFilePath = filepath.Join(t.TempDir(), "tokens.json")
 	cfg.LifecyclerConfig.UnregisterOnShutdown = false
 	return cfg, store
@@ -160,69 +161,40 @@ func TestIngester_RegistersInTheInstanceRingByDefault(t *testing.T) {
 	assert.IsType(t, &ring.Lifecycler{}, ingester.lifecycler)
 }
 
-// TestIngester_PartitionRingTakesTheAssignedPartition tests the ingester registers in
-// the partition it is assigned, whatever number its instance ID ends in.
-func TestIngester_PartitionRingTakesTheAssignedPartition(t *testing.T) {
-	cfg, store := partitionRingIngesterTestConfig(t)
-	cfg.PartitionRing.PartitionID = "p-7"
-	cfg.LifecyclerConfig.ID = "ingester-zone-a-3"
-
-	ingester, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	require.NoError(t, err)
-	require.NoError(t, services.StartAndAwaitRunning(context.Background(), ingester))
-	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), ingester) })
-
-	test.Poll(t, time.Second, ring.ACTIVE.String(), func() any {
-		return partitionRingMemberState(t, store, cfg.LifecyclerConfig.ID)
-	})
-
-	value, err := store.Get(context.Background(), PartitionRingKey)
-	require.NoError(t, err)
-	_, registered := value.(*ring.PartitionRingDesc).Partitions[ring.FormatPartitionID(7)].Instances[cfg.LifecyclerConfig.ID]
-	assert.True(t, registered)
-}
-
-// TestIngester_PartitionRingRefusesAMalformedPartitionID tests New refuses a partition
-// that is not written p-<N>, and names the flag.
-func TestIngester_PartitionRingRefusesAMalformedPartitionID(t *testing.T) {
+// TestIngester_PartitionRingRefusesAnInstanceIDThatIsNotAStatefulSetPodName tests New
+// refuses the partition ring for an instance ID not written <statefulset>-<ordinal>.
+func TestIngester_PartitionRingRefusesAnInstanceIDThatIsNotAStatefulSetPodName(t *testing.T) {
 	cfg, _ := partitionRingIngesterTestConfig(t)
-	cfg.PartitionRing.PartitionID = "7"
+	cfg.LifecyclerConfig.ID = "localhost"
 
 	_, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "-ingester.partition-ring.partition-id ")
-	assert.Contains(t, err.Error(), `"7"`)
+	assert.Contains(t, err.Error(), "the partition ring requires the instance ID to be a StatefulSet pod name, <statefulset>-<ordinal>")
+	assert.Contains(t, err.Error(), `"localhost"`)
 }
 
-// TestIngester_PartitionIDIsIgnoredWithoutThePartitionRing tests the flag, even a
-// malformed one, does not stop an instance ring ingester.
-func TestIngester_PartitionIDIsIgnoredWithoutThePartitionRing(t *testing.T) {
-	cfg := defaultIngesterTestConfig(t)
-	cfg.PartitionRing.PartitionID = "not-a-partition"
+// TestIngester_InstanceIDShapeIsIgnoredWithoutThePartitionRing tests an instance ring
+// ingester starts with an instance ID that is not a StatefulSet pod name.
+func TestIngester_InstanceIDShapeIsIgnoredWithoutThePartitionRing(t *testing.T) {
+	for _, id := range []string{"localhost", "ingester-01"} {
+		t.Run(id, func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.LifecyclerConfig.ID = id
 
-	ingester, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	require.NoError(t, err)
-	assert.IsType(t, &ring.Lifecycler{}, ingester.lifecycler)
+			ingester, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+			require.NoError(t, err)
+			assert.IsType(t, &ring.Lifecycler{}, ingester.lifecycler)
 
-	require.NoError(t, services.StartAndAwaitRunning(context.Background(), ingester))
-	require.NoError(t, services.StopAndAwaitTerminated(context.Background(), ingester))
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), ingester))
+			require.NoError(t, services.StopAndAwaitTerminated(context.Background(), ingester))
+		})
+	}
 }
 
-// TestIngester_PartitionRingRefusesAnEmptyTokenFilePath tests New refuses the partition
-// ring without the file recording the instance's partition.
-func TestIngester_PartitionRingRefusesAnEmptyTokenFilePath(t *testing.T) {
-	cfg, _ := partitionRingIngesterTestConfig(t)
-	cfg.LifecyclerConfig.TokensFilePath = ""
-
-	_, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	assert.ErrorIs(t, err, errPartitionRingNeedsTokensFile)
-}
-
-// TestIngester_PartitionIDWarnsOnAnEmptyTokenFilePath tests New starts without a
-// tokens file when the partition is assigned, and warns what is lost.
-func TestIngester_PartitionIDWarnsOnAnEmptyTokenFilePath(t *testing.T) {
+// TestIngester_PartitionRingWarnsOnAnEmptyTokenFilePath tests New starts without a
+// tokens file, warns what is lost, and joins the partition its ordinal names.
+func TestIngester_PartitionRingWarnsOnAnEmptyTokenFilePath(t *testing.T) {
 	cfg, store := partitionRingIngesterTestConfig(t)
-	cfg.PartitionRing.PartitionID = "p-3"
 	cfg.LifecyclerConfig.ID = "ingester-zone-a-3"
 	cfg.LifecyclerConfig.TokensFilePath = ""
 	cfg.BlocksStorageConfig.TSDB.Dir = t.TempDir()
@@ -239,6 +211,11 @@ func TestIngester_PartitionIDWarnsOnAnEmptyTokenFilePath(t *testing.T) {
 	test.Poll(t, time.Second, ring.ACTIVE.String(), func() any {
 		return partitionRingMemberState(t, store, cfg.LifecyclerConfig.ID)
 	})
+
+	value, err := store.Get(context.Background(), PartitionRingKey)
+	require.NoError(t, err)
+	_, registered := value.(*ring.PartitionRingDesc).Partitions[ring.FormatPartitionID(3)].Instances[cfg.LifecyclerConfig.ID]
+	assert.True(t, registered)
 }
 
 // TestIngester_PartitionRingRefusesUnregisterOnShutdown tests New refuses the partition

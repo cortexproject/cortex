@@ -4195,22 +4195,15 @@ partition_ring:
   # Experimental: Make the distributor, querier and ingester use the partition
   # ring, where tokens belong to partitions of one ingester per zone, instead of
   # the ingester ring. The ingesters must run in exactly as many zones as the
-  # replication factor, and an ingester in an extra zone refuses to start. The
-  # partition ring's DynamoDB items never expire, whatever -dynamodb.ttl-time
-  # the ingester ring is given, so an ingester stopped without being forgotten
-  # stays in the partition ring.
+  # replication factor, and an ingester in an extra zone refuses to start. Each
+  # ingester's instance ID must be a StatefulSet pod name,
+  # <statefulset>-<ordinal>, from one StatefulSet per zone, each with its own
+  # name, and pod N of each zone joins partition p-N. The partition ring's
+  # DynamoDB items never expire, whatever -dynamodb.ttl-time the ingester ring
+  # is given, so an ingester stopped without being forgotten stays in the
+  # partition ring.
   # CLI flag: -ingester.partition-ring.enabled
   [enabled: <boolean> | default = false]
-
-  # Experimental: With -ingester.partition-ring.enabled, the partition this
-  # ingester owns, written p-<N> with N from 0 to 9999, without leading zeros or
-  # a sign. Set it per ingester, giving one ingester in each zone the same
-  # partition, for example p-<ordinal> with one StatefulSet per zone. If empty,
-  # an ingester the ring does not already hold takes the lowest free slot in its
-  # zone. An ingester refuses to start when the partition ring or its tokens
-  # file places it in another partition.
-  # CLI flag: -ingester.partition-ring.partition-id
-  [partition_id: <string> | default = ""]
 
 # Period at which metadata we have not seen will remain in memory before being
 # deleted.

@@ -341,7 +341,7 @@ With the partition ring the page also accepts `POST`, with one parameter taken f
 
 A partition takes writes only while its live members cover every zone, so forgetting any member of an `ACTIVE` partition, healthy or not, stops that partition taking writes until a new member joins the zone, and forgetting a failed zone's members stops every partition. Unlike on the instance ring, such a forget answers `409` unless it also sets `force=true`, which the page's buttons don't send. A scale-down that drains a whole partition before forgetting its members needs no `force`. With a replication factor of 1, a forced forget of a partition's only member also deletes the partition.
 
-A member that is still running joins its partition again on its next heartbeat, unless forgetting it deleted the partition, in which case it stays out of the ring until it restarts and claims a new one.
+A member that is still running joins its partition again on its next heartbeat, unless forgetting it deleted the partition, in which case it stays out of the ring until it restarts, which recreates its partition.
 
 A partition, not an ingester, owns the tokens, and a partition's tokens are fixed by its index, so with the partition ring an ingester's `/ingester/renewTokens` answers `400` and renews nothing, and its index page leaves the link out.
 

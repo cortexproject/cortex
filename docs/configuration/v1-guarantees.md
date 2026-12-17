@@ -167,18 +167,18 @@ Currently experimental features are:
     ingester per zone, and makes the ingester register in it
   - Requires `-distributor.shard-by-all-labels`, and does not support the memberlist
     KV store
-  - Requires `-ingester.tokens-file-path`, unless
-    `-ingester.partition-ring.partition-id` is set, where it is recommended:
-    without it, an ingester whose partition ring entry is lost comes back ACTIVE
-    even if it was READONLY
+  - Requires the ingesters to run as one StatefulSet per zone, each with its own name,
+    with each ingester's instance ID its pod name, `<statefulset>-<ordinal>`, and
+    ordinals from 0 to 9999; pod N of each zone joins partition `p-N`, and a new
+    ingester whose StatefulSet has a live pod in another zone refuses to start
+  - Recommends `-ingester.tokens-file-path`: without it, an ingester whose partition
+    ring entry is lost comes back ACTIVE even if it was READONLY
   - Recommends `-distributor.zone-awareness-enabled`: without it, queries fail once 2
     ingesters are unhealthy at a replication factor of 3, so they don't survive a zone
     outage
   - Requires `-ingester.unregister-on-shutdown=false`
   - Does not support `-ingester.use-ring-ownership-for-limits`
   - Requires the ingesters to run in exactly as many zones as the replication factor
-  - `-ingester.partition-ring.partition-id=p-<N>` gives the ingester partition N,
-    rather than the lowest free slot in its zone
   - Switching a running cluster onto or off the partition ring moves every series to
     other ingesters, and there is no migration path yet:
     - Writes can fail across the cluster while ingesters and distributors are on

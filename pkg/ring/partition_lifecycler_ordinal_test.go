@@ -86,6 +86,16 @@ func startPartitionOrdinalSetAtOnce(t *testing.T, store kv.Client, ordinal int) 
 	}
 }
 
+// assertPartitionsAreActive fails unless every named partition is taking writes.
+func assertPartitionsAreActive(t *testing.T, store kv.Client, partitionIDs []string) {
+	t.Helper()
+
+	desc := readPartitionRing(t, store)
+	for _, id := range partitionIDs {
+		assert.Equalf(t, PARTITION_ACTIVE, desc.Partitions[id].State, "state of %s", id)
+	}
+}
+
 // assertPartitionTokens fails unless the partition owns the tokens of its index.
 func assertPartitionTokens(t *testing.T, store kv.Client, index int) {
 	t.Helper()
@@ -676,6 +686,61 @@ func TestPartitionLifecycler_KeepsTheSavedDrainOnARestartIntoItsOwnDrainedMember
 	require.NoError(t, err)
 	assert.Equal(t, partition, stored.PartitionID)
 	assert.Equal(t, READONLY, stored.PreviousState)
+}
+
+// The sequence an operator scaling a zone's StatefulSet down runs moves only the highest partition.
+func TestPartitionLifecycler_AScaleDownTakesOnlyTheHighestPartition(t *testing.T) {
+	store := partitionLifecyclerGuardedStore(t)
+	admin := newTestPartitionRingAdmin(t, store)
+	tokenDir := t.TempDir()
+	const scaledDown = 5
+
+	// Shuffled, because which partition a pod owns must not depend on the order a rollout
+	// starts them.
+	startOrder := []int{3, 0, 5, 1, 4, 2}
+
+	kept := make([]string, 0, scaledDown)
+	for ordinal := range scaledDown {
+		kept = append(kept, FormatPartitionID(ordinal))
+	}
+	scaledDownID := FormatPartitionID(scaledDown)
+
+	ls := startPartitionOrdinalSet(t, store, startOrder, tokenDir)
+	for _, ordinal := range startOrder {
+		awaitPartitionState(t, store, FormatPartitionID(ordinal), PARTITION_ACTIVE)
+	}
+
+	// The first drained zone takes the partition out of writes, and the two after it find it there.
+	for _, l := range ls[scaledDown] {
+		require.NoError(t, l.ChangeState(context.Background(), READONLY))
+		awaitPartitionState(t, store, scaledDownID, PARTITION_READONLY)
+		assertPartitionsAreActive(t, store, kept)
+	}
+
+	// Each pass reduces one zone's StatefulSet and forgets the pod it removed. The
+	// partition stays out of writes until the forget that removes its last live member
+	// deletes it.
+	for idx, l := range ls[scaledDown] {
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), l))
+		assert.Equal(t, PARTITION_READONLY, readPartitionRing(t, store).Partitions[scaledDownID].State)
+
+		assertPartitionRingAdminRedirect(t, partitionRingAdminPostQuery(t, admin, forgetParam+"="+l.ID))
+		wantState := PARTITION_READONLY
+		if idx == len(ls[scaledDown])-1 {
+			wantState = PARTITION_DELETED
+		}
+		assert.Equal(t, wantState, readPartitionRing(t, store).Partitions[scaledDownID].State)
+		assertPartitionsAreActive(t, store, kept)
+	}
+
+	// Scaling back up brings the same pod names back into the partition they were serving.
+	for _, l := range ls[scaledDown] {
+		restarted := startTestPartitionLifecycler(t, l.cfg, joinOnRequest, ACTIVE)
+		assert.Equal(t, scaledDownID, restarted.PartitionID())
+	}
+	awaitPartitionState(t, store, scaledDownID, PARTITION_ACTIVE)
+	assertPartitionTokens(t, store, scaledDown)
+	assertPartitionsAreActive(t, store, kept)
 }
 
 // A pod restarted while its partition is still draining comes back drained.

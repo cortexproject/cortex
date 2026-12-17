@@ -228,14 +228,31 @@ func TestIngester_PartitionRingRefusesUnregisterOnShutdown(t *testing.T) {
 	assert.ErrorIs(t, err, errPartitionRingNeedsKeepOnShutdown)
 }
 
-// TestIngester_PartitionRingRefusesRingOwnershipForLimits tests New refuses the partition
-// ring with limits from the ingester ring's ownership.
-func TestIngester_PartitionRingRefusesRingOwnershipForLimits(t *testing.T) {
-	cfg, _ := partitionRingIngesterTestConfig(t)
+// TestIngester_PartitionRingIgnoresRingOwnershipForLimits tests an ingester on the
+// partition ring starts with both ownership flags on, warns, and uses the equal share.
+func TestIngester_PartitionRingIgnoresRingOwnershipForLimits(t *testing.T) {
+	cfg, store := partitionRingIngesterTestConfig(t)
 	cfg.UseRingOwnershipForLimits = true
+	cfg.OwnedSeriesLimitEnabled = true
+	cfg.DistributorShardByAllLabels = true
+	cfg.BlocksStorageConfig.TSDB.Dir = t.TempDir()
+	cfg.BlocksStorageConfig.Bucket.Backend = "filesystem"
+	cfg.BlocksStorageConfig.Bucket.Filesystem.Directory = t.TempDir()
 
-	_, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
-	assert.ErrorIs(t, err, errPartitionRingWithRingOwnership)
+	logs := &concurrency.SyncBuffer{}
+	ingester, err := New(cfg, validation.NewOverrides(defaultLimitsTestConfig(), nil), prometheus.NewRegistry(), log.NewSyncLogger(log.NewLogfmtLogger(logs)), nil)
+	require.NoError(t, err)
+	assert.Contains(t, logs.String(), "-ingester.use-ring-ownership-for-limits has no effect on the partition ring")
+	assert.Contains(t, logs.String(), "-ingester.owned-series-limit-enabled has no effect on the partition ring")
+	assert.Nil(t, ingester.ownershipRefresher)
+	assert.Nil(t, ingester.limiter.ownership)
+	assert.False(t, ingester.ownedSeriesTrackingEnabled())
+
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), ingester))
+	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), ingester) })
+	test.Poll(t, time.Second, ring.ACTIVE.String(), func() any {
+		return partitionRingMemberState(t, store, cfg.LifecyclerConfig.ID)
+	})
 }
 
 // TestIngester_PartitionRingSetsTheLimiterUp tests the limiter counts a tenant's shard as

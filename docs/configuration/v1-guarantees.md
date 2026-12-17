@@ -177,7 +177,9 @@ Currently experimental features are:
     ingesters are unhealthy at a replication factor of 3, so they don't survive a zone
     outage
   - Requires `-ingester.unregister-on-shutdown=false`
-  - Does not support `-ingester.use-ring-ownership-for-limits`
+  - Ignores `-ingester.use-ring-ownership-for-limits` and
+    `-ingester.owned-series-limit-enabled`, with a warning: limits use an equal
+    share per ingester
   - Requires the ingesters to run in exactly as many zones as the replication factor
   - Switching a running cluster onto or off the partition ring moves every series to
     other ingesters, and there is no migration path yet:

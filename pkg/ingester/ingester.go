@@ -119,8 +119,6 @@ var (
 
 	errPartitionRingNeedsKeepOnShutdown = errors.New("the partition ring requires -ingester.unregister-on-shutdown=false: a member removed on a clean stop takes its zone out of its partition, so restarting a whole zone leaves no partition taking writes")
 
-	errPartitionRingWithRingOwnership = errors.New("the partition ring does not support -ingester.use-ring-ownership-for-limits: the ownership shares are computed from the ingester ring, which an ingester on the partition ring does not join")
-
 	errPartitionRingTokensAreFixed = errors.New("token renewal does not apply to the partition ring: the tokens belong to the partition, and a partition's tokens are fixed by its index")
 
 	tsChunksPool zeropool.Pool[[]client.TimeSeriesChunk]
@@ -966,7 +964,12 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 			return nil, errPartitionRingNeedsKeepOnShutdown
 		}
 		if cfg.UseRingOwnershipForLimits {
-			return nil, errPartitionRingWithRingOwnership
+			level.Warn(logger).Log("msg", "-ingester.use-ring-ownership-for-limits has no effect on the partition ring: tokens are spread evenly across partitions, so every ingester already gets an equal share of series")
+			if cfg.OwnedSeriesLimitEnabled {
+				// Owned series tracking needs this ingester's token ranges, which only the
+				// instance ring computes. A partition ring version would let it work here.
+				level.Warn(logger).Log("msg", "-ingester.owned-series-limit-enabled has no effect on the partition ring, because it needs -ingester.use-ring-ownership-for-limits: series that moved to another ingester still count toward this one's limits until they leave memory")
+			}
 		}
 
 		i.lifecycler, err = ring.NewPartitionLifecycler(cfg.LifecyclerConfig, i, "ingester", PartitionRingKey, false, cfg.BlocksStorageConfig.TSDB.FlushBlocksOnShutdown, logger, ringRegisterer)
@@ -992,7 +995,7 @@ func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registe
 	)
 	i.limiter.partitionRingEnabled = cfg.PartitionRing.Enabled
 
-	if cfg.UseRingOwnershipForLimits {
+	if cfg.UseRingOwnershipForLimits && !cfg.PartitionRing.Enabled {
 		newRing := func() (*ring.Ring, error) {
 			return newOwnershipRing(cfg.LifecyclerConfig.RingConfig, lifecycler.KVStore, logger)
 		}

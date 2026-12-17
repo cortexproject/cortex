@@ -22,6 +22,7 @@ output:
 linters:
   enable:
     - depguard
+    - loggercheck
     - misspell
     - modernize
     - revive
@@ -59,6 +60,10 @@ linters:
       - linters:
           - staticcheck
         text: 'labels.MetricName is deprecated: .*'    
+      # The e2e logger prints its arguments as plain words, not as key/value pairs.
+      - linters:
+          - loggercheck
+        path: ^integration/e2e/
 formatters:
   enable:
     - gofmt

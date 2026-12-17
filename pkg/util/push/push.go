@@ -189,7 +189,7 @@ func Handler(remoteWrite2Enabled bool, acceptUnknownRemoteWriteContentType bool,
 					http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
 				} else {
 					errMsg := fmt.Sprintf("%v protobuf message is not accepted by this server; only accepts %v or %v", msgType, remote.WriteV1MessageType, remote.WriteV2MessageType)
-					level.Error(logger).Log("Not accepted msg type", "msgType", msgType)
+					level.Error(logger).Log("msg", "Not accepted msg type", "msgType", msgType)
 					http.Error(w, errMsg, http.StatusUnsupportedMediaType)
 				}
 				return
@@ -204,7 +204,7 @@ func Handler(remoteWrite2Enabled bool, acceptUnknownRemoteWriteContentType bool,
 		if enc == "" {
 		} else if enc != compression.Snappy {
 			err := fmt.Errorf("%v encoding (compression) is not accepted by this server; only %v is acceptable", enc, compression.Snappy)
-			level.Error(logger).Log("Error decoding remote write request", "err", err)
+			level.Error(logger).Log("msg", "Error decoding remote write request", "err", err)
 			http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
 			return
 		}

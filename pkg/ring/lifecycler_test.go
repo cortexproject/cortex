@@ -1166,7 +1166,6 @@ func TestRestartIngester_READONLY(t *testing.T) {
 		return ingesters
 	}
 
-	// Starts Ingester and wait it to became active
 	startIngesterAndWaitState := func(ingId string, addr string, expectedState InstanceState) *Lifecycler {
 		lifecyclerConfig := testLifecyclerConfigWithAddr(ringConfig, ingId, addr)
 		lifecyclerConfig.UnregisterOnShutdown = false
@@ -1174,7 +1173,10 @@ func TestRestartIngester_READONLY(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, services.StartAndAwaitRunning(context.Background(), lifecycler))
 		poll(func(desc *Desc) bool {
-			return desc.Ingesters[ingId].State == expectedState
+			// A missing entry looks ACTIVE (the zero value), and a retained READONLY
+			// entry can predate the restarted lifecycler loading its state.
+			ingester, ok := desc.Ingesters[ingId]
+			return ok && ingester.State == expectedState && lifecycler.GetState() == expectedState
 		})
 		return lifecycler
 	}

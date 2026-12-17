@@ -57,7 +57,7 @@ func (d *PartitionRingDesc) Clone() any {
 func (d *PartitionRingDesc) SplitByID() map[string]any {
 	out := make(map[string]any, len(d.Partitions))
 	for id := range d.Partitions {
-		p := d.Partitions[id]
+		p := clonePartitionDesc(d.Partitions[id])
 		out[id] = &p
 	}
 	return out

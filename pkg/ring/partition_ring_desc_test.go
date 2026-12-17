@@ -1275,6 +1275,7 @@ func TestPartitionRingDesc_AddMember_RegisteredTimestamp(t *testing.T) {
 	})
 
 	t.Run("a stored zero is replaced rather than kept", func(t *testing.T) {
+		d := partitionTestDesc(t, partitionTestZones, []PartitionMember{partitionTestMember("a", "z0")})
 		p := d.Partitions["p-0"]
 		inst := p.Instances["a"]
 		inst.RegisteredTimestamp = 0
@@ -1282,12 +1283,11 @@ func TestPartitionRingDesc_AddMember_RegisteredTimestamp(t *testing.T) {
 		d.Partitions["p-0"] = p
 
 		// A write that changes nothing writes nothing, so the member has to move.
-		promoted := partitionTestMember("a", "z0")
-		promoted.State = ACTIVE
-		require.NotEqual(t, promoted.State, inst.State)
+		moved := partitionTestMember("a", "z0")
+		require.NotEqual(t, moved.State, inst.State)
 
 		later := partitionTestBase.Add(3 * time.Hour)
-		require.NoError(t, d.AddMember("p-0", promoted, partitionTestZones, later))
+		require.NoError(t, d.AddMember("p-0", moved, partitionTestZones, later))
 		require.Equal(t, later.Unix(), d.Partitions["p-0"].Instances["a"].RegisteredTimestamp)
 	})
 }

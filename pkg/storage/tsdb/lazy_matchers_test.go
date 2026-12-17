@@ -3,6 +3,8 @@ package tsdb
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -11,6 +13,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 	"github.com/prometheus/prometheus/tsdb/index"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSplitMatchersForHead(t *testing.T) {
@@ -639,6 +642,194 @@ func TestSplitMatchersForHead_CostRatio(t *testing.T) {
 			_, lazyMs := splitMatchersForHeadWithConfig(ctx, ir, matchers, cfg, newLabelCardinalityCache())
 			assert.Len(t, lazyMs, tc.wantLazyCount,
 				"podCard=%d regex=%q: lazyCount mismatch", tc.podCard, tc.regex)
+		})
+	}
+}
+
+func TestIsLabelPresenceMatcher(t *testing.T) {
+	cases := []struct {
+		matcher *labels.Matcher
+		want    bool
+	}{
+		{labels.MustNewMatcher(labels.MatchEqual, "pod", ""), true},
+		{labels.MustNewMatcher(labels.MatchNotEqual, "pod", ""), true},
+		{labels.MustNewMatcher(labels.MatchRegexp, "pod", ""), true},
+		{labels.MustNewMatcher(labels.MatchNotRegexp, "pod", ""), true},
+		{labels.MustNewMatcher(labels.MatchRegexp, "pod", ".+"), true},
+		{labels.MustNewMatcher(labels.MatchNotRegexp, "pod", ".+"), true},
+
+		{labels.MustNewMatcher(labels.MatchEqual, "pod", "a"), false},
+		{labels.MustNewMatcher(labels.MatchNotEqual, "pod", "a"), false},
+		{labels.MustNewMatcher(labels.MatchRegexp, "pod", ".*"), false},
+		{labels.MustNewMatcher(labels.MatchRegexp, "pod", "a.+"), false},
+		{labels.MustNewMatcher(labels.MatchNotEqual, labels.MetricName, ""), false},
+		{labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".+"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.matcher.String(), func(t *testing.T) {
+			assert.Equal(t, tc.want, isLabelPresenceMatcher(tc.matcher))
+		})
+	}
+}
+
+// TestSplitMatchersForHead_PresenceMatchers verifies that label presence
+// matchers are deferred under the same cardinality and cost ratio gates as
+// regex matchers, using the presence ratio.
+func TestSplitMatchersForHead_PresenceMatchers(t *testing.T) {
+	const (
+		selected       = 10000
+		maxCardinality = 1000
+	)
+	ctx := context.Background()
+	build := func(podCard int) *mockIndexReader {
+		return &mockIndexReader{
+			labelValues: map[string][]string{
+				labels.MetricName: {"metric_a"},
+				"pod":             generateValues("pod-", podCard),
+				"job":             {"a"},
+			},
+			postingsCounts: map[string]int{
+				labels.MetricName + "\xffmetric_a": selected,
+				// A series without "pod" has no posting for pod="", but a
+				// non-empty count here proves pod="" never feeds
+				// minSelectPostings.
+				"pod\xff": 1,
+			},
+		}
+	}
+	presence := []*labels.Matcher{
+		labels.MustNewMatcher(labels.MatchEqual, "pod", ""),
+		labels.MustNewMatcher(labels.MatchNotEqual, "pod", ""),
+		labels.MustNewMatcher(labels.MatchRegexp, "pod", ""),
+		labels.MustNewMatcher(labels.MatchNotRegexp, "pod", ""),
+		labels.MustNewMatcher(labels.MatchRegexp, "pod", ".+"),
+		labels.MustNewMatcher(labels.MatchNotRegexp, "pod", ".+"),
+	}
+	nameMatcher := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "metric_a")
+
+	cases := []struct {
+		name          string
+		podCard       int
+		withName      bool
+		presenceRatio int
+		wantLazy      bool
+	}{
+		// 30000 / 10000 = 3 > 2.
+		{name: "above presence ratio - deferred", podCard: 30000, withName: true, presenceRatio: 2, wantLazy: true},
+		// 15000 / 10000 = 1.5 <= 2.
+		{name: "below presence ratio - NOT deferred", podCard: 15000, withName: true, presenceRatio: 2, wantLazy: false},
+		// 30000 / 10000 = 3 <= 4.
+		{name: "custom presence ratio - NOT deferred", podCard: 30000, withName: true, presenceRatio: 4, wantLazy: false},
+		// Zero ratio uses the default of 2.
+		{name: "zero presence ratio uses default - deferred", podCard: 30000, withName: true, presenceRatio: 0, wantLazy: true},
+		{name: "below max cardinality - NOT deferred", podCard: maxCardinality, withName: true, presenceRatio: 2, wantLazy: false},
+		{name: "no __name__ equality - NOT deferred", podCard: 30000, withName: false, presenceRatio: 2, wantLazy: false},
+	}
+
+	for _, tc := range cases {
+		for _, m := range presence {
+			t.Run(tc.name+"/"+m.String(), func(t *testing.T) {
+				ms := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "job", "a"), m}
+				if tc.withName {
+					ms = append(ms, nameMatcher)
+				}
+				cfg := lazyMatcherConfig{
+					MaxCardinality: maxCardinality,
+					PresenceRatio:  tc.presenceRatio,
+					// Keep the regex ratios far away from the presence ratio so
+					// the test fails if the wrong ratio is applied.
+					SimpleRatio:  100,
+					ComplexRatio: 100,
+				}
+				selectMs, lazyMs := splitMatchersForHeadWithConfig(ctx, build(tc.podCard), ms, cfg, newLabelCardinalityCache())
+				if !tc.wantLazy {
+					assert.Empty(t, lazyMs)
+					assert.Len(t, selectMs, len(ms))
+					return
+				}
+				assert.Equal(t, []*labels.Matcher{m}, lazyMs)
+				assert.Len(t, selectMs, len(ms)-1)
+			})
+		}
+	}
+}
+
+// TestFetchWithLazyMatchers_PresenceMatchersMatchEager checks on a real head
+// that deferring presence matchers returns exactly the series the eager
+// PostingsForMatchers path returns, including series without the label.
+func TestFetchWithLazyMatchers_PresenceMatchersMatchEager(t *testing.T) {
+	const (
+		selectedSeries = 200
+		otherSeries    = 5000
+	)
+	ctx := context.Background()
+	opts := prom_tsdb.DefaultHeadOptions()
+	opts.ChunkDirRoot = t.TempDir()
+	head, err := prom_tsdb.NewHead(nil, nil, nil, nil, opts, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, head.Close()) })
+
+	app := head.Appender(ctx)
+	for i := 0; i < selectedSeries; i++ {
+		b := labels.NewScratchBuilder(5)
+		b.Add(labels.MetricName, "m")
+		b.Add("id", strconv.Itoa(i))
+		b.Add("job", []string{"a", "b"}[i%2])
+		// Every third series has no pod, the others have a distinct pod.
+		if i%3 != 0 {
+			b.Add("pod", "pod-"+strconv.Itoa(i))
+		}
+		// container is missing, "POD" or an application name.
+		switch i % 4 {
+		case 1:
+			b.Add("container", "POD")
+		case 2, 3:
+			b.Add("container", "app-"+strconv.Itoa(i%5))
+		}
+		b.Sort()
+		_, err := app.Append(0, b.Labels(), 0, 0)
+		require.NoError(t, err)
+	}
+	// Raise the cardinality of pod and container well above the selected set.
+	for i := 0; i < otherSeries; i++ {
+		_, err := app.Append(0, labels.FromStrings(labels.MetricName, "other", "pod", "other-"+strconv.Itoa(i), "container", "c-"+strconv.Itoa(i)), 0, 0)
+		require.NoError(t, err)
+	}
+	require.NoError(t, app.Commit())
+
+	ix, err := head.Index()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ix.Close()) })
+
+	cfg := lazyMatcherConfig{MaxCardinality: 100, PresenceRatio: 2}
+	c := &blocksPostingsForMatchersCache{postingsForMatchersFunc: prom_tsdb.PostingsForMatchers}
+	name := labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "m")
+
+	queries := [][]*labels.Matcher{
+		{name, labels.MustNewMatcher(labels.MatchEqual, "pod", "")},
+		{name, labels.MustNewMatcher(labels.MatchNotEqual, "pod", "")},
+		{name, labels.MustNewMatcher(labels.MatchRegexp, "pod", "")},
+		{name, labels.MustNewMatcher(labels.MatchNotRegexp, "pod", "")},
+		{name, labels.MustNewMatcher(labels.MatchRegexp, "pod", ".+")},
+		{name, labels.MustNewMatcher(labels.MatchNotRegexp, "pod", ".+")},
+		// Another matcher on the same label stays in the select set.
+		{name, labels.MustNewMatcher(labels.MatchNotEqual, "container", ""), labels.MustNewMatcher(labels.MatchNotEqual, "container", "POD")},
+		{name, labels.MustNewMatcher(labels.MatchEqual, "container", ""), labels.MustNewMatcher(labels.MatchEqual, "job", "a")},
+		{name, labels.MustNewMatcher(labels.MatchNotEqual, "pod", ""), labels.MustNewMatcher(labels.MatchRegexp, "container", ".+")},
+	}
+	for _, ms := range queries {
+		t.Run(fmt.Sprint(ms), func(t *testing.T) {
+			eagerPostings, err := prom_tsdb.PostingsForMatchers(ctx, ix, ms...)
+			require.NoError(t, err)
+			want, err := index.ExpandPostings(eagerPostings)
+			require.NoError(t, err)
+
+			selectMs, lazyMs := splitMatchersForHeadWithConfig(ctx, ix, ms, cfg, newLabelCardinalityCache())
+			require.NotEmpty(t, lazyMs, "expected at least one deferred matcher")
+
+			got, _, err := c.fetchWithLazyMatchers(ctx, ix, selectMs, lazyMs)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
 		})
 	}
 }

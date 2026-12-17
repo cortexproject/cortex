@@ -54,6 +54,23 @@ func TestPartitionRingDesc_SplitById_JoinIds(t *testing.T) {
 	}
 }
 
+// SplitByID returns copies: changing one leaves the ring as it was.
+func TestPartitionRingDesc_SplitByIDReturnsCopies(t *testing.T) {
+	d := &PartitionRingDesc{Partitions: map[string]PartitionDesc{
+		"p-0": {Tokens: []uint32{1, 2}, Instances: map[string]InstanceDesc{
+			"a": {Zone: "zone-a", Tokens: []uint32{3}},
+		}},
+	}}
+	before := d.Clone()
+
+	p := d.SplitByID()["p-0"].(*PartitionDesc)
+	p.Tokens[0] = 9
+	p.Instances["a"].Tokens[0] = 9
+	p.Instances["b"] = InstanceDesc{Zone: "zone-b"}
+
+	assert.Equal(t, before, d.Clone())
+}
+
 func TestPartitionRingDesc_EncodingMultikey(t *testing.T) {
 	c := GetPartitionRingCodec()
 	ring := &PartitionRingDesc{Partitions: map[string]PartitionDesc{

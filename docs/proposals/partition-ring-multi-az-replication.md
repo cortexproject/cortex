@@ -215,7 +215,7 @@ Where the implementation differs from the proposal above:
 - `PartitionDesc` gains `state_timestamp`, the time of the last state change. Merge tiebreak, and what ages out tombstones.
 - Extra `PARTITION_DELETED` state: a tombstone, so a stale write or gossip peer can't bring a removed partition back. Mirrors `LEFT` for instances.
 - `PARTITION_NON_READY` is the zero value, so a default or partly decoded partition is never writable.
-- Partition assignment: an ingester takes the lowest free partition in its zone by default. `-ingester.partition-ring.partition-id` assigns one explicitly, for example `p-<StatefulSet ordinal>`.
+- Partition assignment: an ingester's partition comes from its pod name, `<statefulset>-<ordinal>`. One StatefulSet per zone, and pod N joins `p-N`; an instance ID in any other form refuses the start.
 - A partition's state follows its members: `READONLY` while any live member is `READONLY`, else `ACTIVE` once every zone has an `ACTIVE` member, else `NON_READY`.
 - Writes go to the first `ACTIVE` partition clockwise from the key's token. Reads go to the partition that owns the token, in any state.
 - An ingester never deletes its partition on shutdown. The last one out leaves it `NON_READY` with its tokens, for the next ingester in that zone. `-ingester.unregister-on-shutdown=true` is refused. Partitions are deleted from the ring page (`forget`, `delete_partition`).

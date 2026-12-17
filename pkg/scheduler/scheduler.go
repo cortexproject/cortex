@@ -122,6 +122,7 @@ func NewScheduler(cfg Config, limits Limits, tenantResolver users.Resolver, log 
 
 		trackedRequests:    map[requestKey]*schedulerRequest{},
 		connectedFrontends: map[string]*connectedFrontend{},
+		subservicesWatcher: services.NewFailureWatcher(),
 
 		fragmentTable:          fragment_table.NewFragmentTable(2 * time.Minute),
 		fragmenter:             plan_fragments.NewPlanFragmenter(),

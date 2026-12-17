@@ -229,6 +229,8 @@ func startTestPartitionLifecycler(t *testing.T, cfg LifecyclerConfig, join parti
 		l.Join()
 	}
 	awaitPartitionMemberState(t, cfg.RingConfig.KVStore.Mock, l.ID, state)
+	// The lifecycler records the state after the ring write returns.
+	test.Poll(t, partitionLifecyclerWait, state, func() any { return l.GetState() })
 	return l
 }
 

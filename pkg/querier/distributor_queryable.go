@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/exemplar"
@@ -109,25 +110,9 @@ func (q *distributorQuerier) Select(ctx context.Context, sortSeries bool, sp *st
 	if err != nil {
 		return storage.ErrSeriesSet(err)
 	}
-
-	queryIngestersWithin := q.limits.QueryIngestersWithin(userID)
-	// We should manipulate the query mint to query samples up until
-	// now - queryIngestersWithin, because older time ranges are covered by the storage. This
-	// optimization is particularly important for the blocks storage where the blocks retention in the
-	// ingesters could be way higher than queryIngestersWithin.
-	if queryIngestersWithin > 0 {
-		now := q.nowFn()
-		origMinT := minT
-		minT = max(minT, util.TimeToMillis(now.Add(-queryIngestersWithin)))
-
-		if origMinT != minT {
-			level.Debug(log).Log("msg", "the min time of the query to ingesters has been manipulated", "original", origMinT, "updated", minT)
-		}
-
-		if minT > maxT {
-			level.Debug(log).Log("msg", "empty query time range after min time manipulation")
-			return storage.EmptySeriesSet()
-		}
+	minT, ok := q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)
+	if !ok {
+		return storage.EmptySeriesSet()
 	}
 
 	partialDataEnabled := q.partialDataEnabled(ctx)
@@ -234,11 +219,52 @@ func (q *distributorQuerier) queryWithRetry(ctx context.Context, queryFunc func(
 	return result, err
 }
 
+// clampMinTimeWithQueryIngestersWithin clamps minT to now - query_ingesters_within when configured,
+// matching Select() so metadata queries never scan ingesters for ranges older than query_ingesters_within.
+// Returns the clamped minT and true if the resulting [minT, maxT] range is non-empty.
+func (q *distributorQuerier) clampMinTimeWithQueryIngestersWithin(log log.Logger, userID string, minT, maxT int64) (int64, bool) {
+	queryIngestersWithin := q.limits.QueryIngestersWithin(userID)
+	if queryIngestersWithin <= 0 {
+		return minT, true
+	}
+
+	now := q.nowFn()
+	origMinT := minT
+	minT = max(minT, util.TimeToMillis(now.Add(-queryIngestersWithin)))
+
+	if origMinT != minT {
+		level.Debug(log).Log("msg", "the min time of the query to ingesters has been manipulated", "original", origMinT, "updated", minT)
+	}
+
+	if minT > maxT {
+		level.Debug(log).Log("msg", "empty query time range after min time manipulation")
+		return minT, false
+	}
+
+	return minT, true
+}
+
+func (q *distributorQuerier) clampMetadataMinTime(ctx context.Context, log log.Logger, minT, maxT int64) (int64, bool) {
+	userID, err := users.TenantID(ctx)
+	if err != nil {
+		return minT, true
+	}
+	return q.clampMinTimeWithQueryIngestersWithin(log, userID, minT, maxT)
+}
+
 func (q *distributorQuerier) LabelValues(ctx context.Context, name string, hints *storage.LabelHints, matchers ...*labels.Matcher) ([]string, annotations.Annotations, error) {
+	log, ctx := spanlogger.New(ctx, "distributorQuerier.LabelValues")
+	defer log.Finish()
+
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
+	if !ok {
+		return nil, nil, nil
+	}
+
 	partialDataEnabled := q.partialDataEnabled(ctx)
 
 	lvs, err := q.labelsWithRetry(ctx, func() ([]string, error) {
-		return q.distributor.LabelValuesForLabelNameStream(ctx, model.Time(q.mint), model.Time(q.maxt), model.LabelName(name), hints, partialDataEnabled, matchers...)
+		return q.distributor.LabelValuesForLabelNameStream(ctx, model.Time(minT), model.Time(q.maxt), model.LabelName(name), hints, partialDataEnabled, matchers...)
 	})
 
 	if partialdata.IsPartialDataError(err) {
@@ -259,8 +285,13 @@ func (q *distributorQuerier) LabelNames(ctx context.Context, hints *storage.Labe
 	log, ctx := spanlogger.New(ctx, "distributorQuerier.LabelNames")
 	defer log.Finish()
 
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
+	if !ok {
+		return nil, nil, nil
+	}
+
 	ln, err := q.labelsWithRetry(ctx, func() ([]string, error) {
-		return q.distributor.LabelNamesStream(ctx, model.Time(q.mint), model.Time(q.maxt), hints, partialDataEnabled, matchers...)
+		return q.distributor.LabelNamesStream(ctx, model.Time(minT), model.Time(q.maxt), hints, partialDataEnabled, matchers...)
 	})
 
 	if partialdata.IsPartialDataError(err) {
@@ -310,7 +341,12 @@ func (q *distributorQuerier) labelNamesWithMatchers(ctx context.Context, hints *
 	log, ctx := spanlogger.New(ctx, "distributorQuerier.labelNamesWithMatchers")
 	defer log.Finish()
 
-	ms, err := q.distributor.MetricsForLabelMatchersStream(ctx, model.Time(q.mint), model.Time(q.maxt), labelHintsToSelectHints(hints), partialDataEnabled, matchers...)
+	minT, ok := q.clampMetadataMinTime(ctx, log, q.mint, q.maxt)
+	if !ok {
+		return nil, nil, nil
+	}
+
+	ms, err := q.distributor.MetricsForLabelMatchersStream(ctx, model.Time(minT), model.Time(q.maxt), labelHintsToSelectHints(hints), partialDataEnabled, matchers...)
 
 	if err != nil && !partialdata.IsPartialDataError(err) {
 		return nil, nil, err

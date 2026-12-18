@@ -238,7 +238,7 @@ jobs:
           IFS=',' read -ra TAGS <<< "${{ needs.discover-tags.outputs.tags_csv }}"
           for tag in "${TAGS[@]}"; do
             names=$(grep -lE "^//go:build.*\b${tag}\b" integration/*.go 2>/dev/null \
-                    | xargs -r grep -hE "^func Test[A-Z]" \
+                    | xargs -r grep -hE "^func Test[A-Z_]" \
                     | sed -E 's/func (Test[A-Za-z0-9_]+).*/\1/' | sort -u | tr '\n' '|' | sed 's/|$//')
             if [ -z "$names" ]; then
               echo "ERROR: no tests found for tag ${tag}" >&2

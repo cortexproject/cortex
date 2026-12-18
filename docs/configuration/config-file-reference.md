@@ -3125,8 +3125,6 @@ The `compactor_config` configures the compactor for the blocks storage.
 [block_merge_fan_in: <int> | default = 0]
 
 # Minimum age of fresh (non-compacted) blocks before they are being processed.
-# Malformed blocks older than the maximum of consistency-delay and 48h0m0s will
-# be removed.
 # CLI flag: -compactor.consistency-delay
 [consistency_delay: <duration> | default = 0s]
 
@@ -3173,6 +3171,14 @@ The `compactor_config` configures the compactor for the blocks storage.
 # failures.
 # CLI flag: -compactor.deletion-delay
 [deletion_delay: <duration> | default = 12h]
+
+# The blocks cleaner deletes a partial block (a block without meta.json and
+# without a deletion mark) once none of its files have been modified for longer
+# than this delay. Partial blocks are never deleted this way on object storages
+# not reporting the modification time when listing objects (Swift, OCI and OSS).
+# 0 disables it.
+# CLI flag: -compactor.partial-block-cleanup-delay
+[partial_block_cleanup_delay: <duration> | default = 48h]
 
 # For tenants marked for deletion, this is time between deleting of last block,
 # and doing final cleanup (marker files, debug files) of the tenant.
@@ -5052,6 +5058,16 @@ query_rejection:
 # CLI flag: -alertmanager.receivers-firewall-block-private-addresses
 [alertmanager_receivers_firewall_block_private_addresses: <boolean> | default = false]
 
+# [Experimental] True to make every webhook the tenant's Alertmanager sends
+# carry the X-Scope-OrgID header set to the tenant ID, replacing any value from
+# the tenant's config. Other integrations do not send an X-Scope-OrgID header
+# from the tenant's config. A tenant config that sets X-Scope-OrgID in
+# http_headers is refused on upload. A change of this limit is used from the
+# next notification. Lets a webhook receiver trust which tenant sent a
+# notification.
+# CLI flag: -alertmanager.receivers-tenant-header-enabled
+[alertmanager_receivers_tenant_header_enabled: <boolean> | default = false]
+
 # Per-user rate limit for sending notifications from Alertmanager in
 # notifications/sec. 0 = rate limit disabled. Negative value = no notifications
 # are allowed.
@@ -5790,10 +5806,8 @@ grpc_client_config:
 The `query_range_config` configures the query splitting and caching in the Cortex query-frontend.
 
 ```yaml
-# Split queries by an interval and execute in parallel, 0 disables it. You
-# should use a multiple of 24 hours (same as the storage bucketing scheme), to
-# avoid queriers downloading and processing the same chunks. This also
-# determines how cache keys are chosen when result caching is enabled
+# Split queries by an interval and execute in parallel, 0 disables it. This also
+# determines how cache keys are chosen when result caching is enabled.
 # CLI flag: -querier.split-queries-by-interval
 [split_queries_by_interval: <duration> | default = 0s]
 

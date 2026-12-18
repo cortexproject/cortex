@@ -12,6 +12,8 @@ import (
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
+
+	cortex_errors "github.com/cortexproject/cortex/pkg/util/errors"
 )
 
 var (
@@ -261,4 +263,76 @@ func (m *mockBucket) Attributes(ctx context.Context, name string) (objstore.Obje
 // Close mocks objstore.Bucket.Close()
 func (m *mockBucket) Close() error {
 	return nil
+}
+
+func TestBucketWithRetries_IterCallbackErrors(t *testing.T) {
+	t.Parallel()
+
+	errStop := errors.New("stop iteration")
+
+	cases := map[string]struct {
+		callbackErr        error
+		expectedListings   int
+		expectedErrIsCause error
+	}{
+		"should not retry when the callback returns a non-retryable error": {
+			callbackErr:        cortex_errors.NewNonRetryableError(errStop),
+			expectedListings:   1,
+			expectedErrIsCause: errStop,
+		},
+		"should still retry when the callback returns a plain error": {
+			callbackErr:        errStop,
+			expectedListings:   3,
+			expectedErrIsCause: errStop,
+		},
+	}
+
+	for name, tc := range cases {
+		for _, withAttributes := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s (withAttributes=%t)", name, withAttributes), func(t *testing.T) {
+				m := &iterMockBucket{objects: []string{"a", "b"}}
+				b := BucketWithRetries{
+					logger:           log.NewNopLogger(),
+					bucket:           m,
+					operationRetries: 3,
+					retryMinBackoff:  time.Millisecond,
+					retryMaxBackoff:  time.Millisecond,
+				}
+
+				var err error
+				if withAttributes {
+					err = b.IterWithAttributes(context.Background(), "", func(objstore.IterObjectAttributes) error { return tc.callbackErr })
+				} else {
+					err = b.Iter(context.Background(), "", func(string) error { return tc.callbackErr })
+				}
+
+				require.ErrorIs(t, err, tc.expectedErrIsCause)
+				require.Equal(t, tc.expectedListings, m.listings)
+			})
+		}
+	}
+}
+
+// iterMockBucket lists a fixed set of objects and passes each one to the callback,
+// returning the callback error unchanged, like the objstore providers do.
+type iterMockBucket struct {
+	mockBucket
+	objects  []string
+	listings int
+}
+
+func (m *iterMockBucket) IterWithAttributes(_ context.Context, _ string, f func(attrs objstore.IterObjectAttributes) error, _ ...objstore.IterOption) error {
+	m.listings++
+	for _, name := range m.objects {
+		if err := f(objstore.IterObjectAttributes{Name: name}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *iterMockBucket) Iter(ctx context.Context, dir string, f func(string) error, options ...objstore.IterOption) error {
+	return m.IterWithAttributes(ctx, dir, func(attrs objstore.IterObjectAttributes) error {
+		return f(attrs.Name)
+	}, options...)
 }

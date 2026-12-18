@@ -425,8 +425,6 @@ func TestDisableChunkTrimmingFuzz(t *testing.T) {
 }
 
 func TestExpandedPostingsCacheFuzz(t *testing.T) {
-	stableCortexImage, err := getLatestReleaseImage()
-	require.NoError(t, err)
 	s, err := e2e.NewScenario(networkName)
 	require.NoError(t, err)
 	defer s.Close()
@@ -493,8 +491,8 @@ func TestExpandedPostingsCacheFuzz(t *testing.T) {
 
 	flags1 = mergeFlags(flags1, map[string]string{"-blocks-storage.filesystem.dir": path1})
 	flags2 = mergeFlags(flags2, map[string]string{"-blocks-storage.filesystem.dir": path2})
-	// Start Cortex replicas.
-	cortex1 := e2ecortex.NewSingleBinary("cortex-1", flags1, stableCortexImage)
+	// Both instances use the local build so the fuzz test isolates expanded postings cache behavior.
+	cortex1 := e2ecortex.NewSingleBinary("cortex-1", flags1, "")
 	cortex2 := e2ecortex.NewSingleBinary("cortex-2", flags2, "")
 	require.NoError(t, s.StartAndWaitReady(cortex1, cortex2))
 

@@ -20,7 +20,7 @@ Below is a closer look at the major features in v1.22.0 — including **concrete
 
 ## 1. Native Histograms Graduate from Experimental
 
-Native histogram ingestion (`-blocks-storage.tsdb.enable-native-histograms`) has officially graduated from experimental status ([#7789](https://github.com/cortexproject/cortex/pull/7789)), and all remaining production histograms in Cortex now expose both native and classic formats.
+Native histogram ingestion (`-blocks-storage.tsdb.enable-native-histograms`) has officially graduated from experimental status ([#7789](https://github.com/cortexproject/cortex/pull/7789)). Separately, all remaining production histograms in Cortex's own metrics now expose both native and classic formats ([#7636](https://github.com/cortexproject/cortex/pull/7636)).
 
 ### Scenario
 You run high-cardinality HTTP or gRPC latency histograms across hundreds of microservices. With classic Prometheus histograms, each metric with 15–20 static `le` buckets multiplies your active series count by 17–22× (buckets + `_sum` + `_count`), driving up ingester memory, WAL size, and compaction cost — while still giving coarse quantile estimates when latencies shift outside pre-defined bucket boundaries.
@@ -75,7 +75,7 @@ Monitor rejected requests via `cortex_querier_rejected_requests_total`.
 ### B. Query Timeout Classification ([#7374](https://github.com/cortexproject/cortex/pull/7374))
 
 #### Scenario
-Your query SLO tracks 5XX error rates to page on-call engineers. When a user writes a runaway PromQL expression that spends 55 seconds inside the PromQL engine and hits the 60s timeout, Cortex previously returned `503 Service Unavailable` / `504 Gateway Timeout` — burning your cluster's error budget and paging on-call for a user query problem.
+Your query SLO tracks 5XX error rates to page on-call engineers. When a user writes a runaway PromQL expression that spends 55 seconds inside the PromQL engine and hits the 60s timeout, Cortex previously returned `503 Service Unavailable` — burning your cluster's error budget and paging on-call for a user query problem.
 
 #### Configuration Example
 ```yaml
@@ -118,13 +118,14 @@ You have tenants with high label-name diversity (e.g., Kubernetes workloads with
 
 ### Configuration Example
 ```bash
-# Automatically shard Parquet output when a block has too many unique label names
+# (Experimental) Shard Parquet output when a block has too many unique label names.
+# Sharding only happens when this flag is set.
 -parquet-converter.max-num-columns=10000
 ```
-Pair this with the new **Parquet row ranges cache** on queriers and store-gateways, and inspect shard distribution via the new **Parquet converter ring status page**.
+Pair this with the new **Parquet row ranges cache** on queriers and store-gateways, and inspect parquet-converter ring membership via the new **Parquet converter ring status page**.
 
 ### Expected Impact
-- **Zero column-limit conversion failures:** Blocks exceeding **32,767 unique label names** that previously failed conversion now shard cleanly into multiple Parquet files and are queried seamlessly in parallel.
+- **No more column-limit conversion failures (Experimental, opt-in):** Once `-parquet-converter.max-num-columns` is set, blocks exceeding **32,767 unique label names** that previously failed conversion now shard cleanly into multiple Parquet files and are queried seamlessly in parallel.
 - **Faster repeated historical queries:** Caching Parquet row ranges avoids redundant row-group filtering work on repeated dashboard refreshes, reducing cold/warm filtering latency and object-storage metadata reads.
 
 ---
@@ -236,7 +237,8 @@ blocks_storage:
   # Step 3 (rolling restart, once step 2 is on every pod): enforce the label
   -memberlist.cluster-label=cortex-prod-us-west
   -memberlist.cluster-label-verification-disabled=false
-  
+  ```
+- **Expected Impact:** Members discard any gossip packet or stream whose cluster label doesn't match their own, so a misconfigured staging pod can no longer join (and corrupt) the production hash ring. The three-step rollout lets you adopt labels on a live cluster without partitioning gossip mid-rollout.
 
 ### PromQL Engine Series Batching ([#7763](https://github.com/cortexproject/cortex/pull/7763))
 - **Scenario:** High-cardinality instant queries in the Thanos PromQL engine allocate all series iterators upfront, creating sharp memory spikes on queriers and rulers.

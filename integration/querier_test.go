@@ -136,6 +136,11 @@ func TestQuerierWithBlocksStorageRunningInSingleBinaryMode(t *testing.T) {
 					flags["-blocks-storage.bucket-store.parquet-labels-cache.backend"] = testCfg.parquetLabelsCache
 					flags["-blocks-storage.bucket-store.parquet-row-ranges-cache.backend"] = testCfg.parquetRowRangesCache
 					flags["-compactor.block-ranges"] = "1ms,12h"
+					// Keep the compactor away from the blocks shipped during the test. Otherwise it may
+					// compact and mark them for deletion before they are converted: the converter skips
+					// blocks marked for deletion, but queriers still query them, and the parquet
+					// store-gateway fails on a block without parquet files.
+					flags["-compactor.consistency-delay"] = "1h"
 				}
 
 				// Add the index cache address to the flags.

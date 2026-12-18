@@ -79,6 +79,8 @@ Your query SLO tracks 5XX error rates to page on-call engineers. When a user wri
 
 #### Configuration Example
 ```yaml
+frontend:
+  query_stats_enabled: true # Required by timeout classification, also on queriers
 querier:
   timeout: 1m
   timeout_classification_enabled: true
@@ -224,15 +226,17 @@ blocks_storage:
 - **Scenario:** Staging and production Cortex clusters share a VPC or overlapping DNS/service discovery, creating a risk of accidental cross-cluster gossip joins that corrupt hash rings.
 - **Example:**
   ```bash
-  # Step 1 (rolling rollout): tag traffic without rejecting unlabeled peers yet
+  # Step 1 (rolling restart): disable verification everywhere, no label yet
+  -memberlist.cluster-label-verification-disabled=true
+
+  # Step 2 (rolling restart, once step 1 is on every pod): add the label
   -memberlist.cluster-label=cortex-prod-us-west
   -memberlist.cluster-label-verification-disabled=true
 
-  # Step 2 (once all pods have the label): enforce strict isolation
+  # Step 3 (rolling restart, once step 2 is on every pod): enforce the label
   -memberlist.cluster-label=cortex-prod-us-west
   -memberlist.cluster-label-verification-disabled=false
-  ```
-- **Expected Impact:** Memberlist rejects gossip from peers with a different cluster label, which prevents accidental cross-cluster joins, with a zero-downtime two-step rollout path.
+  
 
 ### PromQL Engine Series Batching ([#7763](https://github.com/cortexproject/cortex/pull/7763))
 - **Scenario:** High-cardinality instant queries in the Thanos PromQL engine allocate all series iterators upfront, creating sharp memory spikes on queriers and rulers.
@@ -250,7 +254,7 @@ blocks_storage:
 - **Expected Impact:** Directly compare `cortex_ingester_queried_head_series` against `cortex_ingester_memory_series` to see how many head series are never queried, and use that to guide metric relabeling or tiering.
 
 ### Runtime & Container Base Image Upgrades
-- Built on **Go 1.27.3**, **Prometheus v3.9.1**, **Alertmanager v0.33.0**, and **gRPC v1.79.3**.
+- Built on **Go 1.27.3**, **Prometheus v3.9.1**, **Alertmanager v0.33.0**, and **gRPC v1.83.0**.
 - Official container images now use **distroless** base images — shrinking image attack surface (no shell or package manager in the container) and reducing CVE noise in container vulnerability scanners.
 
 ---

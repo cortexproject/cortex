@@ -27,8 +27,7 @@ You run high-cardinality HTTP or gRPC latency histograms across hundreds of micr
 
 ### Configuration Example
 ```yaml
-blocks_storage:
-  tsdb:
+limits:
     enable_native_histograms: true
 ```
 Or via CLI flag:
@@ -38,7 +37,7 @@ Or via CLI flag:
 
 ### Expected Impact
 - **Active series reduction:** Replacing a 20-bucket classic histogram with a single native histogram reduces active series for that metric by **~95% (22 series → 1 series)**.
-- **Memory & storage footprint:** For histogram-heavy workloads, teams typically see **30–60% lower ingester memory and TSDB index overhead** compared to maintaining dense classic bucket layouts, while gaining arbitrary-resolution quantile accuracy without reconfiguring bucket boundaries.
+- **Memory & storage footprint:** For histogram-heavy workloads, fewer series means lower ingester memory and a smaller TSDB index. Native histograms also give finer quantile estimates without the need to choose bucket boundaries in advance.
 
 ---
 
@@ -54,6 +53,9 @@ A single tenant runs an expensive multi-week regex query that spikes a querier p
 #### Configuration Example
 ```bash
 # Reject new queries when a querier is already under pressure
+# Enable the resource monitor (required for the thresholds below)
+-resource-monitor.resources=cpu,heap
+
 -querier.query-protection.rejection.threshold.cpu-utilization=0.80
 -querier.query-protection.rejection.threshold.heap-utilization=0.80
 
@@ -78,13 +80,14 @@ Your query SLO tracks 5XX error rates to page on-call engineers. When a user wri
 #### Configuration Example
 ```yaml
 querier:
+  timeout: 1m
   timeout_classification_enabled: true
   timeout_classification_deadline: 59s       # Fires 1s before a 60s upstream timeout
   timeout_classification_eval_threshold: 40s # >= 40s spent in PromQL eval => 422
 ```
 
 #### Expected Impact
-- **Cleaner SLOs & fewer false pages:** Queries spending **≥ 40s of a 59s deadline (~68%+)** in PromQL evaluation are returned as **`422 Unprocessable Entity`** instead of `503`/`504`. In multi-tenant clusters where user-driven timeouts make up the majority of query timeouts, this can cut **false-positive 5XX SLO burn by 50–80%**.
+- **Cleaner SLOs & fewer false pages:** Queries spending **≥ 40s of a 59s deadline** in PromQL evaluation are returned as **`422 Unprocessable Entity`** instead of `503`. Timeouts caused by expensive user queries no longer count against your 5XX SLO, so they stop paging on-call.
 
 ---
 
@@ -96,7 +99,7 @@ Multiple long-range queries hit the same store-gateway simultaneously, fetching 
 #### Configuration Example
 ```bash
 # Cap concurrently processed postings/series/chunks bytes per store-gateway
--blocks-storage.bucket-store.max-concurrent-data-bytes=2GiB
+-blocks-storage.bucket-store.max-concurrent-data-bytes=2147483648
 ```
 
 #### Expected Impact
@@ -145,7 +148,7 @@ overrides:
 ```
 
 #### Expected Impact
-- **Lower ingester query load:** Shortening `query_ingesters_within` from **12h → 4h** for a heavy tenant shifts **~66% of its recent-window query window** off memory-constrained ingesters onto horizontally scalable store-gateways — without changing behavior for any other tenant.
+- **Lower ingester query load:** Shortening `query_ingesters_within` from **12h → 4h** for a heavy tenant moves 8 of the 12 hours of ingester lookback onto horizontally scalable store-gateways, without changing behavior for any other tenant.
 - **Fewer spurious HA failovers:** Tuning `ha_tracker_failover_timeout` (e.g., **30s → 90s**) per tenant eliminates false replica switches for slow-scraping Prometheus pairs without slowing failover for critical 15s-scrape tenants.
 
 ---
@@ -160,7 +163,7 @@ Different teams in your multi-tenant cluster use different visualization fronten
 overrides:
   team-grafana:
     ruler_alert_generator_url_template: >-
-      {{ .ExternalURL }}/explore?panes={"a":{"datasource":"prom-uid","queries":[{"expr":"{{ jsonEscape .Expression }}"}]}}
+      {{ .ExternalURL }}/explore?schemaVersion=1&panes=%7B%22a%22:%7B%22datasource%22:%22prom-uid%22,%22queries%22:%5B%7B%22refId%22:%22A%22,%22expr%22:%22{{ urlquery (jsonEscape .Expression) }}%22%7D%5D%7D%7D&orgId=1
 ```
 
 #### Expected Impact
@@ -186,7 +189,7 @@ overrides:
 Query the resulting series directly via `cortex_ingester_active_series_per_tracker`.
 
 #### Expected Impact
-- **Real-time cardinality attribution:** Gives continuous, low-overhead visibility into active series per label matcher (including regexes), cutting cardinality root-cause analysis from **tens of minutes of ad-hoc PromQL/TSDB inspection to seconds** on a single dashboard.
+- **Real-time cardinality attribution:** Gives continuous, low-overhead visibility into active series per label matcher (including regexes), so you can find the source of a cardinality spike on a dashboard instead of running ad-hoc PromQL or TSDB inspection.
 
 ---
 
@@ -229,7 +232,7 @@ blocks_storage:
   -memberlist.cluster-label=cortex-prod-us-west
   -memberlist.cluster-label-verification-disabled=false
   ```
-- **Expected Impact:** **100% prevention** of accidental cross-cluster memberlist joins, with a zero-downtime two-step rollout path.
+- **Expected Impact:** Memberlist rejects gossip from peers with a different cluster label, which prevents accidental cross-cluster joins, with a zero-downtime two-step rollout path.
 
 ### PromQL Engine Series Batching ([#7763](https://github.com/cortexproject/cortex/pull/7763))
 - **Scenario:** High-cardinality instant queries in the Thanos PromQL engine allocate all series iterators upfront, creating sharp memory spikes on queriers and rulers.
@@ -244,7 +247,7 @@ blocks_storage:
 ### Head-Only Queried Series Metric (Experimental, [#7500](https://github.com/cortexproject/cortex/pull/7500))
 - **Scenario:** You want to know how much of your ingester head memory is actually being queried so you can right-size retention, drop unused metrics, or tune `query_ingesters_within`.
 - **Example:** `-ingester.head-queried-series-metrics-enabled=true` → exposes `cortex_ingester_queried_head_series` via HyperLogLog.
-- **Expected Impact:** Directly compare `cortex_ingester_queried_head_series` against `cortex_ingester_memory_series` to quantify unused head series (often **40–70%+** in large orgs) and guide metric relabeling or tiering.
+- **Expected Impact:** Directly compare `cortex_ingester_queried_head_series` against `cortex_ingester_memory_series` to see how many head series are never queried, and use that to guide metric relabeling or tiering.
 
 ### Runtime & Container Base Image Upgrades
 - Built on **Go 1.27.3**, **Prometheus v3.9.1**, **Alertmanager v0.33.0**, and **gRPC v1.79.3**.

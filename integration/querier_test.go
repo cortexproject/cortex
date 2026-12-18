@@ -123,6 +123,12 @@ func TestQuerierWithBlocksStorageRunningInSingleBinaryMode(t *testing.T) {
 						"-compactor.ring.wait-stability-min-duration": "0",
 						"-compactor.ring.wait-stability-max-duration": "0",
 						"-compactor.cleanup-interval":                 "1s",
+						// Keep the compactor away from the blocks shipped during the test. The two replicas
+						// ship overlapping blocks, so a compaction would add a block and mark the sources for
+						// deletion, while queriers keep querying them. This changes the number of index cache
+						// requests (TSDB), or leaves a source block that the converter skips because of the
+						// deletion mark, which the parquet store-gateway then fails to open (Parquet).
+						"-compactor.consistency-delay": "1h",
 					},
 				)
 				require.NoError(t, writeFileToSharedDir(s, "alertmanager_configs/user-1.yaml", []byte(cortexAlertmanagerUserConfigYaml)))
@@ -136,11 +142,6 @@ func TestQuerierWithBlocksStorageRunningInSingleBinaryMode(t *testing.T) {
 					flags["-blocks-storage.bucket-store.parquet-labels-cache.backend"] = testCfg.parquetLabelsCache
 					flags["-blocks-storage.bucket-store.parquet-row-ranges-cache.backend"] = testCfg.parquetRowRangesCache
 					flags["-compactor.block-ranges"] = "1ms,12h"
-					// Keep the compactor away from the blocks shipped during the test. Otherwise it may
-					// compact and mark them for deletion before they are converted: the converter skips
-					// blocks marked for deletion, but queriers still query them, and the parquet
-					// store-gateway fails on a block without parquet files.
-					flags["-compactor.consistency-delay"] = "1h"
 				}
 
 				// Add the index cache address to the flags.

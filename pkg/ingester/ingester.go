@@ -861,7 +861,9 @@ func newTSDBState(bucketClient objstore.Bucket, registerer prometheus.Registerer
 func New(cfg Config, limits *validation.Overrides, registerer prometheus.Registerer, logger log.Logger, resourceMonitor *resource.Monitor) (*Ingester, error) {
 	defaultInstanceLimits = &cfg.DefaultLimits
 	if cfg.ingesterClientFactory == nil {
-		cfg.ingesterClientFactory = client.MakeIngesterClient
+		cfg.ingesterClientFactory = func(addr string, clientCfg client.Config, useStreamConnection bool) (client.HealthAndIngesterClient, error) {
+			return client.MakeIngesterClient(addr, clientCfg, useStreamConnection, logger)
+		}
 	}
 
 	bucketClient, err := bucket.NewClient(context.Background(), cfg.BlocksStorageConfig.Bucket, nil, "ingester", logger, registerer)

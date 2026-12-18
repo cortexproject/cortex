@@ -81,6 +81,7 @@ type closableHealthAndIngesterClient struct {
 	streamPushChan          chan *streamWriteJob
 	streamCtx               context.Context
 	streamCancel            context.CancelFunc
+	logger                  log.Logger
 }
 
 func (c *closableHealthAndIngesterClient) PushPreAlloc(ctx context.Context, in *cortexpb.PreallocWriteRequest, opts ...grpc.CallOption) (*cortexpb.WriteResponse, error) {
@@ -120,7 +121,7 @@ func (c *closableHealthAndIngesterClient) PushStreamConnection(ctx context.Conte
 
 		if err := cortexpb.InjectSpanIntoStreamWriteRequest(opentracing.GlobalTracer(), opentracing.SpanFromContext(ctx), streamReq); err != nil {
 			// Tracing must not fail the write: send the request without the trace context.
-			level.Warn(util_log.WithContext(ctx, util_log.Logger)).Log("msg", "failed to inject trace context into stream write request", "err", err)
+			level.Warn(util_log.WithContext(ctx, c.logger)).Log("msg", "failed to inject trace context into stream write request", "err", err)
 		}
 
 		job := &streamWriteJob{
@@ -151,7 +152,10 @@ func (c *closableHealthAndIngesterClient) handlePushRequest(mainFunc func() (*co
 }
 
 // MakeIngesterClient makes a new IngesterClient
-func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool) (HealthAndIngesterClient, error) {
+func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool, logger log.Logger) (HealthAndIngesterClient, error) {
+	if logger == nil {
+		logger = log.NewNopLogger()
+	}
 	unaryClientInterceptor, streamClientInterceptor := grpcclient.Instrument(ingesterClientRequestDuration)
 	if useStreamConnection {
 		unaryClientInterceptor, streamClientInterceptor = grpcclient.InstrumentReusableStream(ingesterClientRequestDuration)
@@ -171,6 +175,7 @@ func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool) (Heal
 		addr:                    addr,
 		maxInflightPushRequests: cfg.MaxInflightPushRequests,
 		inflightPushRequests:    ingesterClientInflightPushRequests,
+		logger:                  logger,
 	}
 	if useStreamConnection {
 		streamCtx, streamCancel := context.WithCancel(context.Background())

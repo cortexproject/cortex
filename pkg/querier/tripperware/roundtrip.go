@@ -246,7 +246,6 @@ func NewRoundTripper(next http.RoundTripper, codec Codec, headers []string, midd
 }
 
 func (q roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
-
 	// include the headers specified in the roundTripper during decoding the request.
 	request, err := q.codec.DecodeRequest(r.Context(), r, q.headers)
 	if err != nil {
@@ -261,6 +260,9 @@ func (q roundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The limit is forwarded to queriers to reduce the size of their responses, but split and sharded
+	// queries return up to limit series each, so it has to be applied again to the merged response.
+	TruncateResponse(response, GetLimit(request))
 
 	return q.codec.EncodeResponse(r.Context(), r, response)
 }

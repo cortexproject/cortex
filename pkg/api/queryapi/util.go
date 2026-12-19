@@ -119,3 +119,26 @@ func DecorateWithParamName(err error, field string) error {
 	}
 	return fmt.Errorf(errTmpl, field, err)
 }
+
+// truncateResults truncates the vector or matrix result to at most limit series, keeping the
+// first ones in the result order. It is a no-op when limit is 0 or for other result types.
+// It returns true if the result was truncated.
+func truncateResults(result *promql.Result, limit int) bool {
+	if limit <= 0 {
+		return false
+	}
+
+	switch v := result.Value.(type) {
+	case promql.Matrix:
+		if len(v) > limit {
+			result.Value = v[:limit]
+			return true
+		}
+	case promql.Vector:
+		if len(v) > limit {
+			result.Value = v[:limit]
+			return true
+		}
+	}
+	return false
+}

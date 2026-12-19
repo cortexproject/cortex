@@ -134,6 +134,11 @@ func (c prometheusCodec) DecodeRequest(_ context.Context, r *http.Request, forwa
 		return nil, queryapi.ErrStepTooSmall
 	}
 
+	result.Limit, err = util.ParseLimitParam(r.FormValue(util.QueryLimitParam))
+	if err != nil {
+		return nil, queryapi.DecorateWithParamName(err, util.QueryLimitParam)
+	}
+
 	result.Query = r.FormValue("query")
 	result.Stats = r.FormValue("stats")
 	result.Path = r.URL.Path
@@ -184,6 +189,9 @@ func (c prometheusCodec) EncodeRequest(ctx context.Context, r tripperware.Reques
 		"step":  []string{encodeDurationMs(promReq.Step)},
 		"query": []string{promReq.Query},
 		"stats": []string{promReq.Stats},
+	}
+	if promReq.Limit > 0 {
+		params.Add(util.QueryLimitParam, strconv.Itoa(promReq.Limit))
 	}
 	u := &url.URL{
 		Path:     promReq.Path,

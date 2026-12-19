@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -77,6 +78,11 @@ func (c instantQueryCodec) DecodeRequest(_ context.Context, r *http.Request, for
 	result.Time, err = util.ParseTimeParam(r, "time", c.now().Unix())
 	if err != nil {
 		return nil, queryapi.DecorateWithParamName(err, "time")
+	}
+
+	result.Limit, err = util.ParseLimitParam(r.FormValue(util.QueryLimitParam))
+	if err != nil {
+		return nil, queryapi.DecorateWithParamName(err, util.QueryLimitParam)
 	}
 
 	result.Query = r.FormValue("query")
@@ -193,6 +199,9 @@ func (c instantQueryCodec) EncodeRequest(ctx context.Context, r tripperware.Requ
 
 	if promReq.Stats != "" {
 		params.Add("stats", promReq.Stats)
+	}
+	if promReq.Limit > 0 {
+		params.Add(util.QueryLimitParam, strconv.Itoa(promReq.Limit))
 	}
 
 	u := &url.URL{

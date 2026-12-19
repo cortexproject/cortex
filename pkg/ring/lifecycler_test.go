@@ -1308,6 +1308,62 @@ func TestTokenFileOnDisk(t *testing.T) {
 	}
 }
 
+func TestTokenFileOnDisk_MinimizeSpreadOrdinalTakesMoreTokens(t *testing.T) {
+	ctx := context.Background()
+	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	var ringConfig Config
+	flagext.DefaultValues(&ringConfig)
+	ringConfig.KVStore.Mock = ringStore
+
+	cfg := testLifecyclerConfig(ringConfig, "ing-1")
+	cfg.NumTokens = 2
+	cfg.TokensFilePath = t.TempDir() + "/tokens"
+	cfg.TokensGeneratorStrategy = "minimize-spread-ordinal"
+	l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, false, true, log.NewNopLogger(), nil)
+	require.NoError(t, err)
+
+	// The instance left the ring. Its tokens file holds the one token that the strategy gave it.
+	restored := l.tg.GenerateTokens(NewDesc(), cfg.ID, cfg.Zone, 1, false, false)
+	require.NoError(t, (&TokenFile{PreviousState: ACTIVE, Tokens: restored}).StoreToFile(cfg.TokensFilePath))
+	alreadyInRing, err := l.initRing(ctx)
+	require.NoError(t, err)
+	require.False(t, alreadyInRing)
+
+	// The first update of the ring is lost: another instance takes the token that it picked.
+	var picked []uint32
+	l.KVStore = &MockClient{CASFunc: func(ctx context.Context, key string, f func(in any) (out any, retry bool, err error)) error {
+		out, _, err := f(nil)
+		require.NoError(t, err)
+		picked = slices.DeleteFunc(slices.Clone(out.(*Desc).Ingesters[cfg.ID].Tokens), func(token uint32) bool {
+			return token == restored[0]
+		})
+		require.Len(t, picked, 1)
+		require.NoError(t, ringStore.CAS(ctx, key, func(any) (any, bool, error) {
+			desc := NewDesc()
+			desc.AddIngester("ing-2", "", cfg.Zone, picked, ACTIVE, time.Now())
+			return desc, true, nil
+		}))
+		return ringStore.CAS(ctx, key, f)
+	}}
+	require.NoError(t, l.autoJoin(ctx, ACTIVE, alreadyInRing))
+
+	// The instance keeps the restored token and takes one that no other instance holds.
+	d, err := ringStore.Get(ctx, ringKey)
+	require.NoError(t, err)
+	desc := d.(*Desc)
+	require.Len(t, desc.Ingesters[cfg.ID].Tokens, 2)
+	require.Contains(t, desc.Ingesters[cfg.ID].Tokens, restored[0])
+	require.Equal(t, picked, desc.Ingesters["ing-2"].Tokens)
+	requireUniqueTokens(t, desc)
+
+	// An update that the store applied without confirming it runs again. The tokens stay.
+	l.KVStore = ringStore
+	require.NoError(t, l.autoJoin(ctx, ACTIVE, alreadyInRing))
+	require.Equal(t, Tokens(desc.Ingesters[cfg.ID].Tokens), l.getTokens())
+}
+
 func TestRegisteredAtOnBackToActive(t *testing.T) {
 	ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
 	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
@@ -1731,4 +1787,31 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 
 		return check(instance)
 	})
+}
+
+func TestNewLifecycler_MinimizeSpreadOrdinalStrategyNeedsOrdinal(t *testing.T) {
+	// No KV store is set: the instance ID is checked before the KV client is created.
+	cfg := testLifecyclerConfig(Config{}, "ingester")
+	cfg.TokensGeneratorStrategy = "minimize-spread-ordinal"
+
+	// A component that does not create this lifecycler validates the config too.
+	require.NoError(t, cfg.Validate())
+
+	_, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+	require.Equal(t, errOrdinalStrategyNeedsOrdinal, err)
+}
+
+func TestNewLifecycler_TokensGenerator(t *testing.T) {
+	for strategy, expected := range map[string]TokenGenerator{
+		"random":                  NewRandomTokenGenerator(),
+		"Minimize-Spread":         NewMinimizeSpreadTokenGenerator(),
+		"Minimize-Spread-Ordinal": NewMinimizeSpreadOrdinalTokenGenerator(),
+	} {
+		cfg := testLifecyclerConfig(Config{}, "ing-1")
+		cfg.RingConfig.KVStore.Store = "inmemory"
+		cfg.TokensGeneratorStrategy = strategy
+		l, err := NewLifecycler(cfg, &nopFlushTransferer{}, "ingester", ringKey, true, true, log.NewNopLogger(), nil)
+		require.NoError(t, err)
+		require.Equal(t, expected, l.tg, strategy)
+	}
 }

@@ -66,6 +66,7 @@
 * [BUGFIX] Ruler: Stop logging `error starting notifier discovery manager` with `err="context canceled"` when a tenant's notifier is stopped, which happens whenever a tenant no longer has rule groups on a ruler (for example after rule groups are resharded) and for every tenant on ruler shutdown. #8013
 * [BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing `msg` key or an unpaired value. #8030
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
+* [BUGFIX] Ingester: Fix tracing of write requests when `-distributor.use-stream-push` is enabled. Every push received over a `PushStream` connection was attached to the span of the connection itself, gluing all of them into a single trace growing for as long as the connection lived. #7757
 
 ## 1.22.0 2026-11-19
 

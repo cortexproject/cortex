@@ -100,6 +100,11 @@ type TSDBPostingsCacheConfig struct {
 	// when unset.
 	LazyMatcherComplexCostRatio int `yaml:"lazy_matcher_complex_cost_ratio"`
 
+	// LazyMatcherPresenceCostRatio is the cardinality:postings ratio above which a
+	// label presence matcher (l="", l!="", l=~"", l!~"", l=~".+", l!~".+") is
+	// deferred. Defaults to 2 when unset.
+	LazyMatcherPresenceCostRatio int `yaml:"lazy_matcher_presence_cost_ratio"`
+
 	// The configurations below are used only for testing purpose
 	PostingsForMatchers func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) `yaml:"-"`
 	SeedSize            int                                                                                           `yaml:"-"`
@@ -119,6 +124,7 @@ func (cfg *TSDBPostingsCacheConfig) RegisterFlagsWithPrefix(prefix string, f *fl
 	f.IntVar(&cfg.LazyMatcherMaxCardinality, prefix+"expanded_postings_cache.head.lazy-matcher-max-cardinality", 0, "[EXPERIMENTAL] Maximum label cardinality for deferring regex matchers on the head block. When a regex matcher targets a label with more unique values than this threshold, it is applied lazily during iteration instead of postings lookup. 0 disables.")
 	f.IntVar(&cfg.LazyMatcherSimpleCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-simple-cost-ratio", defaultSimpleCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a simple regex (prefix-only, single contains) is deferred to lazy iteration. Lower = more aggressive deferral. Calibrated empirically; defaults to 6.")
 	f.IntVar(&cfg.LazyMatcherComplexCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-complex-cost-ratio", defaultComplexCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a complex regex (multi-substring, capture groups, character classes) is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
+	f.IntVar(&cfg.LazyMatcherPresenceCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-presence-cost-ratio", defaultPresenceCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a label presence matcher (l=\"\", l!=\"\", l=~\"\", l!~\"\", l=~\".+\", l!~\".+\") is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
 }
 
 // RegisterFlagsWithPrefix adds the flags required to config this to the given FlagSet
@@ -199,6 +205,7 @@ func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfi
 			MaxCardinality: cfg.LazyMatcherMaxCardinality,
 			SimpleRatio:    cfg.LazyMatcherSimpleCostRatio,
 			ComplexRatio:   cfg.LazyMatcherComplexCostRatio,
+			PresenceRatio:  cfg.LazyMatcherPresenceCostRatio,
 		},
 		labelCardinalityCache: newLabelCardinalityCache(),
 		metrics:               metrics,

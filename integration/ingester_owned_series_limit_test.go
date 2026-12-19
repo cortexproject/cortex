@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-kit/log"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -26,14 +27,15 @@ import (
 )
 
 const (
-	ownedSeriesUser         = "owned-series"
-	ownedSeriesGlobalLimit  = 4000
-	ownedSeriesMetricName   = "ownership_limits"
-	ownedSeriesLabelName    = "cardinality"
-	ownedSeriesMetricWait   = 60 * time.Second
-	ownedSeriesCreatedTotal = "cortex_ingester_memory_series_created_total"
-	ownedSeriesOwnedGauge   = "cortex_ingester_owned_series"
-	ownedSeriesShareGauge   = "cortex_ingester_ring_ownership_share"
+	ownedSeriesUser            = "owned-series"
+	ownedSeriesGlobalLimit     = 4000
+	ownedSeriesMetricName      = "ownership_limits"
+	ownedSeriesLabelName       = "cardinality"
+	ownedSeriesMetricWait      = 60 * time.Second
+	ownedSeriesCreatedTotal    = "cortex_ingester_memory_series_created_total"
+	ownedSeriesIngesterAppends = "cortex_distributor_ingester_appends_total"
+	ownedSeriesOwnedGauge      = "cortex_ingester_owned_series"
+	ownedSeriesShareGauge      = "cortex_ingester_ring_ownership_share"
 
 	// Pushed before the scale-up. Low enough that every ingester stays under
 	// its limit, high enough that ingester -3 still holds more series than
@@ -233,7 +235,7 @@ func TestIngesterOwnedSeriesLimit(t *testing.T) {
 			require.NoError(t, err)
 
 			// 1. Before the scale-up, every series is accepted.
-			require.Zero(t, pushOwnedSeries(t, c, seriesLabels, 0, ownedSeriesBefore), "pushes before the scale-up are under every limit")
+			require.Zero(t, pushOwnedSeries(t, c, distributor, seriesLabels, ownersBefore, 0, ownedSeriesBefore), "pushes before the scale-up are under every limit")
 			assertCreatedSeries(t, ingesters, heldBefore)
 
 			// 2. Scale up: add -2 to every zone and wait until -3 sees its
@@ -259,7 +261,7 @@ func TestIngesterOwnedSeriesLimit(t *testing.T) {
 			// 3. The tenant keeps pushing the same series. The ones that moved
 			// are created on -2, under every limit. Wait until -2 has its own
 			// share, so its limit is no longer the equal split.
-			require.Zero(t, pushOwnedSeries(t, c, seriesLabels, 0, ownedSeriesBefore), "re-pushing the same series is under every limit")
+			require.Zero(t, pushOwnedSeries(t, c, distributor, seriesLabels, ownersAfter, 0, ownedSeriesBefore), "re-pushing the same series is under every limit")
 			for _, instance := range after {
 				if _, ok := heldBefore[instance.id]; !ok {
 					waitForUserGauge(t, ingesters[instance.id], ownedSeriesShareGauge, shares[instance.id], 0.001)
@@ -267,7 +269,7 @@ func TestIngesterOwnedSeriesLimit(t *testing.T) {
 			}
 
 			// 4. The tenant grows well past its global limit.
-			rejected := pushOwnedSeries(t, c, seriesLabels, ownedSeriesBefore, ownedSeriesTotal)
+			rejected := pushOwnedSeries(t, c, distributor, seriesLabels, ownersAfter, ownedSeriesBefore, ownedSeriesTotal)
 			assert.Positive(t, rejected, "pushing past the global limit is rejected")
 
 			created := createdSeries(t, ingesters)
@@ -318,9 +320,61 @@ func TestIngesterOwnedSeriesLimit(t *testing.T) {
 
 // pushOwnedSeries pushes series [from, to) of seriesLabels and returns how many
 // requests were rejected.
-func pushOwnedSeries(t *testing.T, c *e2ecortex.Client, seriesLabels []string, from, to int) int {
+func pushOwnedSeries(t *testing.T, c *e2ecortex.Client, distributor *e2ecortex.CortexService, seriesLabels []string, owners [][]string, from, to int) (rejected int) {
 	t.Helper()
-	return pushOwnershipLimitsSeriesRejected(t, c, seriesLabels, from, to)
+	now := time.Now()
+
+	for start := from; start < to; start += ownershipLimitsSeriesPerRequest {
+		size := min(ownershipLimitsSeriesPerRequest, to-start)
+		batch := make([]prompb.TimeSeries, 0, size)
+		ingesters := map[string]struct{}{}
+		for i := start; i < start+size; i++ {
+			series, _ := generateSeries(ownedSeriesMetricName, now, prompb.Label{
+				Name:  ownedSeriesLabelName,
+				Value: seriesLabels[i],
+			})
+			batch = append(batch, series...)
+			for _, id := range owners[i] {
+				ingesters[id] = struct{}{}
+			}
+		}
+
+		appends := ingesterAppends(t, distributor)
+		res, err := c.Push(batch)
+		require.NoError(t, err)
+
+		switch res.StatusCode {
+		case 200:
+		case 400:
+			// A partial write: the series that fit were written and the rest
+			// rejected.
+			rejected++
+		default:
+			require.Failf(t, "unexpected status code pushing series", "got %d", res.StatusCode)
+		}
+
+		// The distributor answers once a quorum of zones has written the push,
+		// so wait until every ingester it was sent to has answered. Otherwise
+		// the next push can reach an ingester that is still handling this one,
+		// and the counters can be read before the last zone is done.
+		require.NoError(t, distributor.WaitSumMetricsWithOptions(e2e.GreaterOrEqual(appends+float64(len(ingesters))), []string{ownedSeriesIngesterAppends},
+			e2e.WithLabelMatchers(labels.MustNewMatcher(labels.MatchEqual, "type", "samples"))))
+	}
+	return rejected
+}
+
+// ingesterAppends returns how many sample pushes the distributor has sent to
+// ingesters and got an answer for.
+func ingesterAppends(t *testing.T, distributor *e2ecortex.CortexService) float64 {
+	t.Helper()
+	values, err := distributor.SumMetrics([]string{ownedSeriesIngesterAppends},
+		e2e.WithLabelMatchers(labels.MustNewMatcher(labels.MatchEqual, "type", "samples")),
+		e2e.SkipMissingMetrics)
+	require.NoError(t, err)
+	if len(values) == 0 {
+		return 0
+	}
+	return values[0]
 }
 
 func waitForActiveIngesters(t *testing.T, distributor *e2ecortex.CortexService, n int) {

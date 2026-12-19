@@ -568,9 +568,11 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 	}
 
 	// Total series limit.
-	numSeries := int64(u.Head().NumSeries())
+	var numSeries int64
 	if u.ownedSeries != nil {
-		numSeries = max(0, u.ownedSeries.tracked.Load()-u.ownedSeries.notOwned.Load())
+		numSeries = u.ownedSeries.owned()
+	} else {
+		numSeries = int64(u.Head().NumSeries())
 	}
 	if err := u.limiter.AssertMaxSeriesPerUser(u.userID, int(numSeries)); err != nil {
 		return err

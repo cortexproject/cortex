@@ -66,6 +66,7 @@
 * [BUGFIX] Ruler: Stop logging `error starting notifier discovery manager` with `err="context canceled"` when a tenant's notifier is stopped, which happens whenever a tenant no longer has rule groups on a ruler (for example after rule groups are resharded) and for every tenant on ruler shutdown. #8013
 * [BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing `msg` key or an unpaired value. #8030
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
+* [BUGFIX] Querier: Reset the worker's reconnect backoff once a stream delivers a request, and log a stream closed to cancel a query at debug level instead of error. Previously the backoff never reset, so each cancelled query could idle a worker. #7996
 
 ## 1.22.0 2026-11-19
 

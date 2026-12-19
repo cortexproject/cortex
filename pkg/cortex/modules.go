@@ -156,14 +156,34 @@ func (t *Cortex) initServer() (services.Service, error) {
 
 func (t *Cortex) initRing() (serv services.Service, err error) {
 	t.Cfg.Ingester.LifecyclerConfig.RingConfig.KVStore.Multi.ConfigProvider = multiClientRuntimeConfigChannel(t.RuntimeConfig)
-	t.Ring, err = ring.New(t.Cfg.Ingester.LifecyclerConfig.RingConfig, "ingester", ingester.RingKey, util_log.Logger, prometheus.WrapRegistererWithPrefix("cortex_", prometheus.DefaultRegisterer))
+	registerer := prometheus.WrapRegistererWithPrefix("cortex_", prometheus.DefaultRegisterer)
+
+	if t.Cfg.Ingester.PartitionRing.Enabled {
+		partitionRing, err := ring.NewPartitionRing(t.Cfg.Ingester.LifecyclerConfig.RingConfig, "ingester", ingester.PartitionRingKey, util_log.Logger, registerer)
+		if err != nil {
+			return nil, err
+		}
+
+		admin, err := ring.NewPartitionRingAdmin(t.Cfg.Ingester.LifecyclerConfig.RingConfig, "ingester",
+			ingester.PartitionRingKey, util_log.Logger, registerer)
+		if err != nil {
+			return nil, err
+		}
+		t.API.RegisterPartitionRing(partitionRing, admin)
+
+		t.Ring = partitionRing
+		return partitionRing, nil
+	}
+
+	instanceRing, err := ring.New(t.Cfg.Ingester.LifecyclerConfig.RingConfig, "ingester", ingester.RingKey, util_log.Logger, registerer)
 	if err != nil {
 		return nil, err
 	}
 
-	t.API.RegisterRing(t.Ring)
+	t.API.RegisterRing(instanceRing)
 
-	return t.Ring, nil
+	t.Ring = instanceRing
+	return instanceRing, nil
 }
 
 func (t *Cortex) initRuntimeConfig() (services.Service, error) {
@@ -536,7 +556,7 @@ func (t *Cortex) initIngesterService() (serv services.Service, err error) {
 }
 
 func (t *Cortex) initIngester() (serv services.Service, err error) {
-	t.API.RegisterIngester(t.Ingester, t.Cfg.Distributor, t.OverridesConfig)
+	t.API.RegisterIngester(t.Ingester, t.Cfg.Distributor, t.OverridesConfig, t.Cfg.Ingester.PartitionRing.Enabled)
 
 	return nil, nil
 }
@@ -877,6 +897,9 @@ func (t *Cortex) initMemberlistKV() (services.Service, error) {
 	t.Cfg.MemberlistKV.Codecs = []codec.Codec{
 		ring.GetCodec(),
 		ha.GetReplicaDescCodec(),
+	}
+	if t.Cfg.Ingester.PartitionRing.Enabled {
+		t.Cfg.MemberlistKV.Codecs = append(t.Cfg.MemberlistKV.Codecs, ring.GetPartitionRingCodec())
 	}
 	dnsProviderReg := prometheus.WrapRegistererWithPrefix(
 		"cortex_",

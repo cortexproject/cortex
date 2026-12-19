@@ -293,6 +293,36 @@ func TestConfigValidation(t *testing.T) {
 			},
 			expectedError: nil,
 		},
+		{
+			name: "should fail when the partition ring is enabled and shard by all labels is disabled",
+			getTestConfig: func() *Config {
+				configuration := newDefaultConfig()
+				configuration.Ingester.PartitionRing.Enabled = true
+				configuration.Distributor.ShardByAllLabels = false
+				return configuration
+			},
+			expectedError: errPartitionRingRequiresShardByAllLabels,
+		},
+		{
+			name: "should pass when the partition ring is enabled and shard by all labels is enabled",
+			getTestConfig: func() *Config {
+				configuration := newDefaultConfig()
+				configuration.Ingester.PartitionRing.Enabled = true
+				configuration.Distributor.ShardByAllLabels = true
+				return configuration
+			},
+			expectedError: nil,
+		},
+		{
+			name: "should pass when the partition ring is disabled and shard by all labels is disabled",
+			getTestConfig: func() *Config {
+				configuration := newDefaultConfig()
+				configuration.Ingester.PartitionRing.Enabled = false
+				configuration.Distributor.ShardByAllLabels = false
+				return configuration
+			},
+			expectedError: nil,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.getTestConfig().Validate(nil)

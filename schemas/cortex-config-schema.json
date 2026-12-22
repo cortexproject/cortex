@@ -7463,6 +7463,12 @@
           "type": "boolean",
           "x-cli-flag": "experimental.ruler.api-deduplicate-rules"
         },
+        "api_max_skipped_rulers": {
+          "default": 0,
+          "description": "EXPERIMENTAL: Maximum number of rulers that can fail to respond to a prometheus rules or alerts API request before the request fails. Rule groups of a skipped ruler may be missing from the response, which then includes a warning. 0 to disable.",
+          "type": "number",
+          "x-cli-flag": "experimental.ruler.api-max-skipped-rulers"
+        },
         "concurrent_evals_enabled": {
           "default": false,
           "description": "If enabled, rules from a single rule group can be evaluated concurrently if there is no dependency between each other. Max concurrency for each rule group is controlled via ruler.max-concurrent-evals flag.",

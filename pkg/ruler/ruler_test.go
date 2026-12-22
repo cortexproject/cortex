@@ -297,15 +297,20 @@ type mockRulerClientsPool struct {
 	cfg           Config
 	rulerAddrMap  map[string]*Ruler
 	numberOfCalls atomic.Int32
+	rulesErrors   sync.Map
 }
 
 type mockRulerClient struct {
 	ruler         *Ruler
 	numberOfCalls *atomic.Int32
+	rulesErr      error
 }
 
 func (c *mockRulerClient) Rules(ctx context.Context, in *RulesRequest, _ ...grpc.CallOption) (*RulesResponse, error) {
 	c.numberOfCalls.Inc()
+	if c.rulesErr != nil {
+		return nil, c.rulesErr
+	}
 	return c.ruler.Rules(ctx, in)
 }
 
@@ -322,9 +327,14 @@ func (c *mockRulerClient) LivenessCheck(ctx context.Context, in *LivenessCheckRe
 func (p *mockRulerClientsPool) GetClientFor(addr string) (RulerClient, error) {
 	for _, r := range p.rulerAddrMap {
 		if r.lifecycler.GetInstanceAddr() == addr {
+			var rulesErr error
+			if v, ok := p.rulesErrors.Load(addr); ok {
+				rulesErr = v.(error)
+			}
 			return &mockRulerClient{
 				ruler:         r,
 				numberOfCalls: &p.numberOfCalls,
+				rulesErr:      rulesErr,
 			}, nil
 		}
 	}
@@ -1952,6 +1962,169 @@ func getRulesHATest(replicationFactor int) func(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 5, len(ruleResponse.Groups))
 	}
+}
+
+func TestGetRules_SkipFailedRulers(t *testing.T) {
+	const tenantID = "user1"
+	errUnavailable := errors.New("ruler unavailable")
+	partialWarning := []string{errPartialRules.Error()}
+
+	tests := map[string]struct {
+		replicationFactor int
+		maxSkippedRulers  int
+		failingRulers     []string
+		expectedErr       bool
+		expectedGroups    int
+		expectedWarnings  []string
+	}{
+		"no backups, skipping disabled, one ruler fails": {
+			replicationFactor: 1,
+			failingRulers:     []string{"ruler1"},
+			expectedErr:       true,
+		},
+		"no backups, one ruler skipped": {
+			replicationFactor: 1,
+			maxSkippedRulers:  1,
+			failingRulers:     []string{"ruler1"},
+			expectedGroups:    2,
+			expectedWarnings:  partialWarning,
+		},
+		"no backups, more rulers fail than can be skipped": {
+			replicationFactor: 1,
+			maxSkippedRulers:  1,
+			failingRulers:     []string{"ruler1", "ruler2"},
+			expectedErr:       true,
+		},
+		"no backups, two rulers skipped": {
+			replicationFactor: 1,
+			maxSkippedRulers:  2,
+			failingRulers:     []string{"ruler1", "ruler2"},
+			expectedGroups:    1,
+			expectedWarnings:  partialWarning,
+		},
+		"backups, skipping disabled, one ruler fails": {
+			replicationFactor: 2,
+			failingRulers:     []string{"ruler1"},
+			expectedGroups:    4,
+		},
+		"backups, skipping enabled, one ruler returned from backups": {
+			replicationFactor: 2,
+			maxSkippedRulers:  1,
+			failingRulers:     []string{"ruler1"},
+			expectedGroups:    4,
+		},
+		"backups, skipping disabled, two rulers fail": {
+			replicationFactor: 2,
+			failingRulers:     []string{"ruler1", "ruler2"},
+			expectedErr:       true,
+		},
+		"backups, one ruler returned from backups and one skipped": {
+			replicationFactor: 2,
+			maxSkippedRulers:  1,
+			failingRulers:     []string{"ruler1", "ruler2"},
+			expectedGroups:    -1,
+			expectedWarnings:  partialWarning,
+		},
+		"no rulers fail": {
+			replicationFactor: 1,
+			maxSkippedRulers:  1,
+			expectedGroups:    4,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			apiRuler, pool, addrOf := setupSkipFailedRulersTest(t, tenantID, tc.replicationFactor, tc.maxSkippedRulers)
+			for _, id := range tc.failingRulers {
+				pool.rulesErrors.Store(addrOf(id), errUnavailable)
+			}
+
+			ctx := user.InjectOrgID(context.Background(), tenantID)
+			resp, warnings, err := apiRuler.getRulesWithWarnings(ctx, RulesRequest{MaxRuleGroups: -1}, 0)
+			if tc.expectedErr {
+				require.ErrorIs(t, err, errUnavailable)
+				return
+			}
+			require.NoError(t, err)
+			if tc.expectedGroups >= 0 {
+				require.Len(t, resp.Groups, tc.expectedGroups)
+			}
+			require.Equal(t, tc.expectedWarnings, warnings)
+
+			api := NewAPI(apiRuler, apiRuler.store, log.NewNopLogger())
+			req := httptest.NewRequest("GET", "/api/v1/rules", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			api.PrometheusRules(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			var apiResp util_api.Response
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &apiResp))
+			require.Equal(t, tc.expectedWarnings, apiResp.Warnings)
+		})
+	}
+}
+
+func setupSkipFailedRulersTest(t *testing.T, tenantID string, replicationFactor, maxSkippedRulers int) (*Ruler, *mockRulerClientsPool, func(string) string) {
+	rules := []*rulespb.RuleDesc{
+		{Record: "rtest_user1_1", Expr: "sum(rate(node_cpu_seconds_total[3h:10m]))"},
+	}
+	groupsByRuler := map[string]rulespb.RuleGroupList{
+		"ruler1": {
+			&rulespb.RuleGroupDesc{User: tenantID, Namespace: "namespace", Name: "g1", Rules: rules},
+			&rulespb.RuleGroupDesc{User: tenantID, Namespace: "namespace", Name: "g2", Rules: rules},
+		},
+		"ruler2": {
+			&rulespb.RuleGroupDesc{User: tenantID, Namespace: "namespace", Name: "g3", Rules: rules},
+		},
+		"ruler3": {
+			&rulespb.RuleGroupDesc{User: tenantID, Namespace: "namespace", Name: "g4", Rules: rules},
+		},
+	}
+
+	kvStore, cleanUp := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, cleanUp.Close()) })
+	allRulesByUser := map[string]rulespb.RuleGroupList{}
+	rulerAddrMap := map[string]*Ruler{}
+	for _, groups := range groupsByRuler {
+		allRulesByUser[tenantID] = append(allRulesByUser[tenantID], groups...)
+	}
+
+	for id := range groupsByRuler {
+		cfg := defaultRulerConfig(t)
+		cfg.ShardingStrategy = util.ShardingStrategyShuffle
+		cfg.EnableSharding = true
+		cfg.APIMaxSkippedRulers = maxSkippedRulers
+		cfg.Ring = RingConfig{
+			InstanceID:        id,
+			InstanceAddr:      id,
+			KVStore:           kv.Config{Mock: kvStore},
+			ReplicationFactor: replicationFactor,
+		}
+		r, _ := buildRuler(t, cfg, nil, newMockRuleStore(allRulesByUser, nil), rulerAddrMap)
+		r.limits = &ruleLimits{tenantShard: 3}
+		rulerAddrMap[id] = r
+		require.NoError(t, services.StartAndAwaitRunning(context.Background(), r.ring))
+		t.Cleanup(r.ring.StopAsync)
+	}
+
+	require.NoError(t, kvStore.CAS(context.Background(), ringKey, func(in any) (out any, retry bool, err error) {
+		d, _ := in.(*ring.Desc)
+		if d == nil {
+			d = ring.NewDesc()
+		}
+		for id, groups := range groupsByRuler {
+			d.AddIngester(id, rulerAddrMap[id].lifecycler.GetInstanceAddr(), "", generateTokenForGroups(groups, 1), ring.ACTIVE, time.Now())
+		}
+		return d, true, nil
+	}))
+	time.Sleep(100 * time.Millisecond)
+
+	for _, r := range rulerAddrMap {
+		require.NoError(t, r.syncRules(context.Background(), rulerSyncReasonInitial))
+	}
+
+	apiRuler := rulerAddrMap["ruler3"]
+	addrOf := func(id string) string { return rulerAddrMap[id].lifecycler.GetInstanceAddr() }
+	return apiRuler, apiRuler.clientsPool.(*mockRulerClientsPool), addrOf
 }
 
 func TestSharding(t *testing.T) {

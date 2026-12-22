@@ -6358,6 +6358,13 @@ ring:
 # CLI flag: -experimental.ruler.api-deduplicate-rules
 [api_deduplicate_rules: <boolean> | default = false]
 
+# EXPERIMENTAL: Maximum number of rulers that can fail to respond to a
+# prometheus rules or alerts API request before the request fails. Rule groups
+# of a skipped ruler may be missing from the response, which then includes a
+# warning. 0 to disable.
+# CLI flag: -experimental.ruler.api-max-skipped-rulers
+[api_max_skipped_rulers: <int> | default = 0]
+
 # Comma separated list of tenants whose rules this ruler can evaluate. If
 # specified, only these tenants will be handled by ruler, otherwise this ruler
 # can process rules from all tenants. Subject to sharding.

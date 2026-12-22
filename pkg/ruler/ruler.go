@@ -62,6 +62,8 @@ var (
 	errInvalidMaxConcurrentEvals  = errors.New("invalid max concurrent evals, the value must be greater than 0")
 	errInvalidQueryResponseFormat = errors.New("invalid query response format")
 	errInvalidNotificationRetries = errors.New("invalid notification backoff retries, the value must not be negative")
+	errInvalidAPIMaxSkippedRulers = errors.New("invalid ruler API max skipped rulers, the value must not be negative")
+	errPartialRules               = errors.New("ruler API result may contain partial data")
 )
 
 const (
@@ -171,6 +173,7 @@ type Config struct {
 
 	EnableAPI           bool `yaml:"enable_api"`
 	APIDeduplicateRules bool `yaml:"api_deduplicate_rules"`
+	APIMaxSkippedRulers int  `yaml:"api_max_skipped_rulers"`
 
 	EnabledTenants  flagext.StringSliceCSV `yaml:"enabled_tenants"`
 	DisabledTenants flagext.StringSliceCSV `yaml:"disabled_tenants"`
@@ -233,6 +236,10 @@ func (cfg *Config) Validate(limits validation.Limits, log log.Logger) error {
 		return errInvalidNotificationRetries
 	}
 
+	if cfg.APIMaxSkippedRulers < 0 {
+		return errInvalidAPIMaxSkippedRulers
+	}
+
 	if err := cfg.ThanosEngine.Validate(); err != nil {
 		return err
 	}
@@ -283,6 +290,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.EnableAPI, "ruler.enable-api", false, "Enable the ruler api")
 	f.BoolVar(&cfg.EnableAPI, "experimental.ruler.enable-api", false, "Deprecated: Use -ruler.enable-api instead.")
 	f.BoolVar(&cfg.APIDeduplicateRules, "experimental.ruler.api-deduplicate-rules", false, "EXPERIMENTAL: Remove duplicate rules in the prometheus rules and alerts API response. If there are duplicate rules the rule with the latest evaluation timestamp will be kept.")
+	f.IntVar(&cfg.APIMaxSkippedRulers, "experimental.ruler.api-max-skipped-rulers", 0, "EXPERIMENTAL: Maximum number of rulers that can fail to respond to a prometheus rules or alerts API request before the request fails. Rule groups of a skipped ruler may be missing from the response, which then includes a warning. 0 to disable.")
 	f.DurationVar(&cfg.OutageTolerance, "ruler.for-outage-tolerance", time.Hour, `Max time to tolerate outage for restoring "for" state of alert.`)
 	f.DurationVar(&cfg.ForGracePeriod, "ruler.for-grace-period", 10*time.Minute, `Minimum duration between alert and restored "for" state. This is maintained only for alerts with configured "for" time greater than grace period.`)
 	f.DurationVar(&cfg.ResendDelay, "ruler.resend-delay", time.Minute, `Minimum amount of time to wait before resending an alert to Alertmanager.`)
@@ -1226,24 +1234,31 @@ func (r *Ruler) filterBackupRuleGroups(userID string, ruleGroups []*rulespb.Rule
 // GetRules retrieves the running rules from this ruler and all running rulers in the ring if
 // sharding is enabled
 func (r *Ruler) GetRules(ctx context.Context, rulesRequest RulesRequest, maxRules uint) (*RulesResponse, error) {
+	resp, _, err := r.getRulesWithWarnings(ctx, rulesRequest, maxRules)
+	return resp, err
+}
+
+// getRulesWithWarnings is like GetRules but also returns a warning
+// when rulers that failed to respond were skipped.
+func (r *Ruler) getRulesWithWarnings(ctx context.Context, rulesRequest RulesRequest, maxRules uint) (*RulesResponse, []string, error) {
 	userID, err := users.TenantID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("no user id found in context")
+		return nil, nil, fmt.Errorf("no user id found in context")
 	}
 
 	if r.cfg.EnableSharding {
-		resp, err := r.getShardedRules(ctx, userID, rulesRequest, maxRules)
+		resp, warnings, err := r.getShardedRules(ctx, userID, rulesRequest, maxRules)
 		if resp == nil {
 			return &RulesResponse{
 				Groups:    make([]*GroupStateDesc, 0),
 				NextToken: "",
-			}, err
+			}, nil, err
 		}
-		return resp, err
+		return resp, warnings, err
 	}
 
 	response, err := r.getLocalRules(userID, rulesRequest, maxRules, false)
-	return &response, err
+	return &response, nil, err
 }
 
 func (r *Ruler) getLocalRules(userID string, rulesRequest RulesRequest, maxRules uint, includeBackups bool) (RulesResponse, error) {
@@ -1552,7 +1567,7 @@ func (r *Ruler) getShardSizeForUser(userID string) int {
 	return max(newShardSize, r.cfg.Ring.ReplicationFactor)
 }
 
-func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest RulesRequest, maxRules uint) (*RulesResponse, error) {
+func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest RulesRequest, maxRules uint) (*RulesResponse, []string, error) {
 	ring := ring.ReadRing(r.ring)
 
 	if shardSize := r.limits.RulerTenantShardSize(userID); shardSize > 0 && r.cfg.ShardingStrategy == util.ShardingStrategyShuffle {
@@ -1561,18 +1576,19 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 
 	rulers, failedZones, err := GetReplicationSetForListRule(ring, &r.cfg.Ring)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ctx, err = user.InjectIntoGRPCRequest(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("unable to inject user ID into grpc request, %v", err)
+		return nil, nil, fmt.Errorf("unable to inject user ID into grpc request, %v", err)
 	}
 
 	var (
 		mtx      sync.Mutex
 		merged   []*RulesResponse
 		errCount int
+		skipped  int
 	)
 
 	zoneByAddress := make(map[string]string)
@@ -1609,17 +1625,21 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 		if err != nil {
 			level.Error(r.logger).Log("msg", "unable to retrieve rules from ruler", "addr", addr, "err", err)
 			r.rulerGetRulesFailures.WithLabelValues(addr).Inc()
+			mtx.Lock()
+			defer mtx.Unlock()
 			// If rules backup is enabled and there are enough rulers replicating the rules, we should
 			// be able to handle failures.
 			if r.cfg.RulesBackupEnabled() && len(jobs) >= r.cfg.Ring.ReplicationFactor {
-				mtx.Lock()
 				failedZones[zoneByAddress[addr]] = struct{}{}
 				errCount += 1
 				failed := (rulers.MaxUnavailableZones > 0 && len(failedZones) > rulers.MaxUnavailableZones) || (rulers.MaxUnavailableZones <= 0 && errCount > rulers.MaxErrors)
-				mtx.Unlock()
 				if !failed {
 					return nil
 				}
+			}
+			if skipped < r.cfg.APIMaxSkippedRulers {
+				skipped++
+				return nil
 			}
 			return errors.Wrapf(err, "unable to retrieve rules from ruler %s", addr)
 		}
@@ -1635,11 +1655,15 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 		return &RulesResponse{
 			Groups:    make([]*GroupStateDesc, 0),
 			NextToken: "",
-		}, err
+		}, nil, err
 	}
 
+	var warnings []string
+	if skipped > 0 {
+		warnings = []string{errPartialRules.Error()}
+	}
 	backup := r.cfg.RulesBackupEnabled() || r.cfg.APIDeduplicateRules
-	return mergeGroupStateDesc(merged, rulesRequest.MaxRuleGroups, maxRules, backup), nil
+	return mergeGroupStateDesc(merged, rulesRequest.MaxRuleGroups, maxRules, backup), warnings, nil
 }
 
 // Rules implements the rules service

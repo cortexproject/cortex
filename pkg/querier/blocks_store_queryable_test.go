@@ -1687,6 +1687,12 @@ func TestBlocksStoreQuerier_Select(t *testing.T) {
 			}
 
 			set := q.Select(ctx, true, hints, matchers...)
+
+			// All attempts must pick tiers with the same time.
+			for _, now := range stores.nows {
+				assert.Equal(t, stores.nows[0], now)
+			}
+
 			if testData.expectedErr != nil {
 				assert.EqualError(t, set.Err(), testData.expectedErr.Error())
 				assert.IsType(t, set.Err(), testData.expectedErr)
@@ -2646,13 +2652,15 @@ type blocksStoreSetMock struct {
 	mockedResponses []any
 	nextResult      int
 	queriedBlocks   []ulid.ULID
+	nows            []time.Time
 }
 
-func (m *blocksStoreSetMock) GetClientsFor(_ string, b []ulid.ULID, _ map[ulid.ULID][]string, _ map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error) {
+func (m *blocksStoreSetMock) GetClientsFor(_ string, b []ulid.ULID, _ map[ulid.ULID]int64, now time.Time, _ map[ulid.ULID][]string, _ map[ulid.ULID]map[string]int) (map[BlocksStoreClient][]ulid.ULID, error) {
 	if m.nextResult >= len(m.mockedResponses) {
 		panic("not enough mocked results")
 	}
 	m.queriedBlocks = append(m.queriedBlocks, b...)
+	m.nows = append(m.nows, now)
 
 	res := m.mockedResponses[m.nextResult]
 	m.nextResult++
@@ -2670,6 +2678,7 @@ func (m *blocksStoreSetMock) GetClientsFor(_ string, b []ulid.ULID, _ map[ulid.U
 func (m *blocksStoreSetMock) Reset() {
 	m.nextResult = 0
 	m.queriedBlocks = nil
+	m.nows = nil
 }
 
 type blocksFinderMock struct {

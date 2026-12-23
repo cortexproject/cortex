@@ -2,7 +2,7 @@ package ingester
 
 import (
 	"errors"
-
+	"fmt"
 	"math"
 	"testing"
 
@@ -244,6 +244,56 @@ func runLimiterMaxFunctionTest(
 			actual = runMaxFn(limiter)
 			assert.Equal(t, testData.expectedShuffleSharding, actual)
 		})
+	}
+}
+
+// TestLimiter_convertGlobalToLocalLimitShardSize checks the partition ring divides a
+// shard size by the replication factor, not the zone count.
+func TestLimiter_convertGlobalToLocalLimitShardSize(t *testing.T) {
+	const (
+		globalLimit       = 900
+		replicationFactor = 3
+
+		// Far more ingesters than any shard here needs, so the shard size decides the local limit.
+		healthyInstances = 100
+	)
+
+	// shardInstances is how many ingesters a shard of shardSize spreads over when it takes a whole
+	// group at a time, written out so the test doesn't assert the production helper against itself.
+	shardInstances := func(shardSize, groupSize int) int {
+		groups := (shardSize + groupSize - 1) / groupSize
+		return groups * groupSize
+	}
+
+	localLimit := func(instances int) int {
+		return int((float64(globalLimit) / float64(instances)) * float64(replicationFactor))
+	}
+
+	for _, zones := range []int{3, 4, 5} {
+		for shardSize := 1; shardSize <= 12; shardSize++ {
+			t.Run(fmt.Sprintf("zones=%d shard-size=%d", zones, shardSize), func(t *testing.T) {
+				ring := &ringCountMock{}
+				ring.On("HealthyInstancesCount").Return(healthyInstances)
+				ring.On("ZonesCount").Return(zones)
+
+				overrides := validation.NewOverrides(validation.Limits{
+					IngestionTenantShardSize: shardSize,
+					MaxGlobalSeriesPerUser:   globalLimit,
+				}, nil)
+
+				newLimiter := func(partitionRingEnabled bool) *Limiter {
+					limiter := NewLimiter(overrides, ring, util.ShardingStrategyShuffle, true, replicationFactor, true, "")
+					limiter.partitionRingEnabled = partitionRingEnabled
+					return limiter
+				}
+
+				// A partition holds one ingester per zone, up to the replication factor.
+				assert.Equal(t, localLimit(shardInstances(shardSize, replicationFactor)), newLimiter(true).maxSeriesPerUser("test"))
+
+				// The instance ring takes the shard size in every zone.
+				assert.Equal(t, localLimit(shardInstances(shardSize, zones)), newLimiter(false).maxSeriesPerUser("test"))
+			})
+		}
 	}
 }
 

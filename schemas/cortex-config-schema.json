@@ -5497,6 +5497,17 @@
           "type": "boolean",
           "x-cli-flag": "ingester.owned-series-limit-enabled"
         },
+        "partition_ring": {
+          "properties": {
+            "enabled": {
+              "default": false,
+              "description": "Experimental: Make the distributor, querier and ingester use the partition ring, where tokens belong to partitions of one ingester per zone, instead of the ingester ring. The ingesters must run in exactly as many zones as the replication factor, and an ingester in an extra zone refuses to start. Each ingester's instance ID must be a StatefulSet pod name, \u003cstatefulset\u003e-\u003cordinal\u003e, from one StatefulSet per zone, each with its own name, and pod N of each zone joins partition p-N. The partition ring's DynamoDB items never expire, whatever -dynamodb.ttl-time the ingester ring is given, so an ingester stopped without being forgotten stays in the partition ring.",
+              "type": "boolean",
+              "x-cli-flag": "ingester.partition-ring.enabled"
+            }
+          },
+          "type": "object"
+        },
         "query_protection": {
           "properties": {
             "eviction": {

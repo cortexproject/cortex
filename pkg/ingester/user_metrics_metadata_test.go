@@ -110,7 +110,9 @@ func Test_UserMetricsMetadata(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
-			userMetricsMetadata := newMetadataMap(limiter, m, validation.NewValidateMetrics(reg), userId, test.skipMetadataLimits)
+			validateMetrics := validation.NewValidateMetrics(reg)
+			defer validateMetrics.Stop()
+			userMetricsMetadata := newMetadataMap(limiter, m, validateMetrics, userId, test.skipMetadataLimits)
 
 			addMetricMetadata := func(name string, i int) {
 				metadata := &cortexpb.MetricMetadata{

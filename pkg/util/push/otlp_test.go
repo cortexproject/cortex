@@ -27,6 +27,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/distributor"
 	"github.com/cortexproject/cortex/pkg/querier"
+	"github.com/cortexproject/cortex/pkg/util/clientid"
 	"github.com/cortexproject/cortex/pkg/util/validation"
 )
 
@@ -1046,6 +1047,27 @@ func TestOTLPHandler_MetricCollection(t *testing.T) {
 
 	val := testutil.ToFloat64(counter.WithLabelValues("otlp"))
 	assert.Equal(t, 1.0, val)
+}
+
+func TestOTLPHandler_InjectsClientID(t *testing.T) {
+	cfg := distributor.OTLPConfig{}
+	overrides := validation.NewOverrides(querier.DefaultLimitsConfig(), nil)
+	exportRequest := generateOTLPWriteRequest()
+
+	req, err := getOTLPHttpRequest(&exportRequest, pbContentType, "")
+	require.NoError(t, err)
+	req.Header.Set(clientid.HeaderName, "team-a")
+
+	var got string
+	push := func(ctx context.Context, _ *cortexpb.WriteRequest) (*cortexpb.WriteResponse, error) {
+		got = clientid.FromContext(ctx)
+		return &cortexpb.WriteResponse{}, nil
+	}
+	recorder := httptest.NewRecorder()
+	OTLPHandler(100000, overrides, cfg, nil, push, nil).ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusOK, recorder.Result().StatusCode)
+	require.Equal(t, "team-a", got)
 }
 
 func TestOTLPHandler_ClientCancellation(t *testing.T) {

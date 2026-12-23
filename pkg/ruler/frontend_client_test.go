@@ -72,7 +72,7 @@ func TestFailedQueriesMetricViaQueryFrontend(t *testing.T) {
 		},
 		"canceled": {
 			returnedError:         status.Error(codes.Canceled, "test error"),
-			expectedFailedQueries: 0, // Not interesting.
+			expectedFailedQueries: 0, // Canceled queries are not reported as failures.
 		},
 		"4xx response": {
 			// The Query Frontend returns 4xx as a response, not as a gRPC error.

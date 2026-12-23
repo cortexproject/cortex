@@ -1589,6 +1589,7 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 		merged   []*RulesResponse
 		errCount int
 		skipped  int
+		skipErr  error
 	)
 
 	zoneByAddress := make(map[string]string)
@@ -1639,6 +1640,7 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 			}
 			if skipped < r.cfg.APIMaxSkippedRulers {
 				skipped++
+				skipErr = errors.Wrapf(err, "unable to retrieve rules from ruler %s", addr)
 				return nil
 			}
 			return errors.Wrapf(err, "unable to retrieve rules from ruler %s", addr)
@@ -1656,6 +1658,13 @@ func (r *Ruler) getShardedRules(ctx context.Context, userID string, rulesRequest
 			Groups:    make([]*GroupStateDesc, 0),
 			NextToken: "",
 		}, nil, err
+	}
+
+	if skipped > 0 && len(merged) == 0 {
+		return &RulesResponse{
+			Groups:    make([]*GroupStateDesc, 0),
+			NextToken: "",
+		}, nil, skipErr
 	}
 
 	var warnings []string

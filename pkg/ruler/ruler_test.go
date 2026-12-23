@@ -2025,6 +2025,18 @@ func TestGetRules_SkipFailedRulers(t *testing.T) {
 			expectedGroups:    -1,
 			expectedWarnings:  partialWarning,
 		},
+		"no backups, all rulers skipped": {
+			replicationFactor: 1,
+			maxSkippedRulers:  3,
+			failingRulers:     []string{"ruler1", "ruler2", "ruler3"},
+			expectedErr:       true,
+		},
+		"backups, all rulers fail": {
+			replicationFactor: 2,
+			maxSkippedRulers:  3,
+			failingRulers:     []string{"ruler1", "ruler2", "ruler3"},
+			expectedErr:       true,
+		},
 		"no rulers fail": {
 			replicationFactor: 1,
 			maxSkippedRulers:  1,

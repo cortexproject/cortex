@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-kit/log"
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/objstore"
 	"github.com/weaveworks/common/user"
 
+	"github.com/cortexproject/cortex/pkg/storage/bucket/s3"
 	"github.com/cortexproject/cortex/pkg/util/users"
 )
 
@@ -87,4 +89,25 @@ func TestDeleteTenantStatus(t *testing.T) {
 			require.Equal(t, tc.expectedBlocksDeleted, res)
 		})
 	}
+}
+
+// The S3 bucket client retries failed operations. The sentinel that stops the
+// listing once a block is found must not be retried, otherwise the status call
+// lists the tenant again for every retry and only returns after all of them.
+func TestDeleteTenantStatus_ShouldNotRetryWhenBlockFound(t *testing.T) {
+	const retryMinBackoff = 2 * time.Second
+
+	inmem := objstore.NewInMemBucket()
+	require.NoError(t, inmem.Upload(context.Background(), "user/01EQK4QKFHVSZYVJ908Y7HH9E0/meta.json", bytes.NewReader([]byte("data"))))
+
+	retrying, err := s3.NewBucketWithRetries(inmem, 5, retryMinBackoff, retryMinBackoff, log.NewNopLogger())
+	require.NoError(t, err)
+
+	api := newTenantDeletionAPI(objstore.WithNoopInstr(retrying), nil, log.NewNopLogger())
+
+	start := time.Now()
+	deleted, err := api.isBlocksForUserDeleted(context.Background(), "user")
+	require.NoError(t, err)
+	require.False(t, deleted)
+	require.Less(t, time.Since(start), retryMinBackoff, "the block-found sentinel was retried")
 }

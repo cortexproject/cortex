@@ -381,7 +381,7 @@ func (c *BlocksCleaner) cleanUpActiveUsers(ctx context.Context, users []string, 
 func (c *BlocksCleaner) runDeleteUserCleanup(ctx context.Context, jobChan chan *cleanerJob) {
 	for job := range jobChan {
 		if job.timestamp < time.Now().Add(-c.cfg.CleanupInterval).Unix() {
-			level.Warn(c.logger).Log("Delete users cleaner job too old. Ignoring to get recent data")
+			level.Warn(c.logger).Log("msg", "Delete users cleaner job too old. Ignoring to get recent data")
 			continue
 		}
 		err := c.cleanDeletedUsers(ctx, job.users)

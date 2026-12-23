@@ -46,6 +46,10 @@ func FormatMillisToSeconds(ms int64) string {
 // ParseTime parses the string into an int64, milliseconds since epoch.
 func ParseTime(s string) (int64, error) {
 	if t, err := strconv.ParseFloat(s, 64); err == nil {
+		// NaN, Inf and values that overflow time.Time's int64 nanoseconds cannot be a valid timestamp.
+		if math.IsNaN(t) || math.Abs(t) > float64(math.MaxInt64/int64(time.Second)) {
+			return 0, httpgrpc.Errorf(http.StatusBadRequest, "cannot parse %q to a valid timestamp", s)
+		}
 		s, ns := math.Modf(t)
 		ns = math.Round(ns*1000) / 1000
 		tm := time.Unix(int64(s), int64(ns*float64(time.Second)))

@@ -104,11 +104,11 @@ func (p *PartitionCompactionPlanner) PlanWithPartition(_ context.Context, metasB
 	}
 	if visitMarkerExists {
 		if existingPartitionVisitMarker.GetStatus() == Completed {
-			level.Warn(p.logger).Log("msg", "partition is in completed status", "partitioned_group_id", partitionedGroupID, "partition_id", partitionID, "compactor_id", p.ringLifecyclerID, existingPartitionVisitMarker.String())
+			level.Warn(p.logger).Log("msg", "partition is in completed status", "partitioned_group_id", partitionedGroupID, "partition_id", partitionID, "compactor_id", p.ringLifecyclerID, "partition_visit_marker", existingPartitionVisitMarker.String())
 			return nil, plannerCompletedPartitionError
 		}
 		if !existingPartitionVisitMarker.IsPendingByCompactor(p.partitionVisitMarkerTimeout, partitionID, p.ringLifecyclerID) {
-			level.Warn(p.logger).Log("msg", "partition is not visited by current compactor", "partitioned_group_id", partitionedGroupID, "partition_id", partitionID, "compactor_id", p.ringLifecyclerID, existingPartitionVisitMarker.String())
+			level.Warn(p.logger).Log("msg", "partition is not visited by current compactor", "partitioned_group_id", partitionedGroupID, "partition_id", partitionID, "compactor_id", p.ringLifecyclerID, "partition_visit_marker", existingPartitionVisitMarker.String())
 			return nil, plannerVisitedPartitionError
 		}
 	}

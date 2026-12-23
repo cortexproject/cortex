@@ -3064,6 +3064,12 @@ tsdb:
     # CLI flag: -blocks-storage.expanded_postings_cache.head.lazy-matcher-complex-cost-ratio
     [lazy_matcher_complex_cost_ratio: <int> | default = 2]
 
+    # [EXPERIMENTAL] Cardinality:postings ratio above which a label presence
+    # matcher (l="", l!="", l=~"", l!~"", l=~".+", l!~".+") is deferred. Lower =
+    # more aggressive deferral. Calibrated empirically; defaults to 2.
+    # CLI flag: -blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio
+    [lazy_matcher_presence_cost_ratio: <int> | default = 2]
+
 users_scanner:
   # Strategy to use to scan users. Supported values are: list, user_index.
   # CLI flag: -blocks-storage.users-scanner.strategy
@@ -5792,10 +5798,8 @@ grpc_client_config:
 The `query_range_config` configures the query splitting and caching in the Cortex query-frontend.
 
 ```yaml
-# Split queries by an interval and execute in parallel, 0 disables it. You
-# should use a multiple of 24 hours (same as the storage bucketing scheme), to
-# avoid queriers downloading and processing the same chunks. This also
-# determines how cache keys are chosen when result caching is enabled
+# Split queries by an interval and execute in parallel, 0 disables it. This also
+# determines how cache keys are chosen when result caching is enabled.
 # CLI flag: -querier.split-queries-by-interval
 [split_queries_by_interval: <duration> | default = 0s]
 

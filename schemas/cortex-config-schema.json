@@ -3573,6 +3573,12 @@
                   "type": "number",
                   "x-cli-flag": "blocks-storage.expanded_postings_cache.head.lazy-matcher-max-cardinality"
                 },
+                "lazy_matcher_presence_cost_ratio": {
+                  "default": 2,
+                  "description": "[EXPERIMENTAL] Cardinality:postings ratio above which a label presence matcher (l=\"\", l!=\"\", l=~\"\", l!~\"\", l=~\".+\", l!~\".+\") is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.",
+                  "type": "number",
+                  "x-cli-flag": "blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio"
+                },
                 "lazy_matcher_simple_cost_ratio": {
                   "default": 6,
                   "description": "[EXPERIMENTAL] Cardinality:postings ratio above which a simple regex (prefix-only, single contains) is deferred to lazy iteration. Lower = more aggressive deferral. Calibrated empirically; defaults to 6.",
@@ -7309,7 +7315,7 @@
         },
         "split_queries_by_interval": {
           "default": "0s",
-          "description": "Split queries by an interval and execute in parallel, 0 disables it. You should use a multiple of 24 hours (same as the storage bucketing scheme), to avoid queriers downloading and processing the same chunks. This also determines how cache keys are chosen when result caching is enabled",
+          "description": "Split queries by an interval and execute in parallel, 0 disables it. This also determines how cache keys are chosen when result caching is enabled.",
           "type": "string",
           "x-cli-flag": "querier.split-queries-by-interval",
           "x-format": "duration"

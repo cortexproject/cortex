@@ -3706,7 +3706,11 @@ func Test_Ingester_LabelNames(t *testing.T) {
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
 			// Get label names
-			res, err := i.LabelNames(ctx, &client.LabelNamesRequest{Limit: int64(testData.limit)})
+			res, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+				StartTimestampMs: 0,
+				EndTimestampMs:   math.MaxInt64,
+				Limit:            int64(testData.limit),
+			})
 			require.NoError(t, err)
 			assert.ElementsMatch(t, testData.expected, res.LabelNames)
 		})
@@ -3766,7 +3770,12 @@ func Test_Ingester_LabelValues(t *testing.T) {
 	for testName, testData := range tests {
 		t.Run(testName, func(t *testing.T) {
 			for labelName, expectedValues := range expected {
-				req := &client.LabelValuesRequest{LabelName: labelName, Limit: testData.limit}
+				req := &client.LabelValuesRequest{
+					LabelName:        labelName,
+					StartTimestampMs: 0,
+					EndTimestampMs:   math.MaxInt64,
+					Limit:            testData.limit,
+				}
 				res, err := i.LabelValues(ctx, req)
 				require.NoError(t, err)
 				if testData.limit > 0 && len(expectedValues) > int(testData.limit) {
@@ -3777,6 +3786,124 @@ func Test_Ingester_LabelValues(t *testing.T) {
 		})
 	}
 
+}
+
+func Test_Ingester_MetadataTimeRange(t *testing.T) {
+	series := []struct {
+		lbls      labels.Labels
+		value     float64
+		timestamp int64
+	}{
+		{labels.FromStrings("__name__", "test_1", "env", "prod", "only_old", "1"), 1, 100000},
+		{labels.FromStrings("__name__", "test_2", "env", "staging", "only_new", "1"), 2, 200000},
+	}
+
+	envProdMatcher := &client.LabelMatchers{
+		Matchers: []*client.LabelMatcher{
+			{Type: client.EQUAL, Name: "env", Value: "prod"},
+		},
+	}
+	allSeriesMatchers := []*client.LabelMatchers{{
+		Matchers: []*client.LabelMatcher{
+			{Type: client.REGEX_MATCH, Name: model.MetricNameLabel, Value: ".*"},
+		},
+	}}
+
+	cfg := defaultIngesterTestConfig(t)
+	i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+
+	test.Poll(t, 1*time.Second, ring.ACTIVE, func() any {
+		return i.lifecycler.GetState()
+	})
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	for _, s := range series {
+		req, _ := mockWriteRequest(t, s.lbls, s.value, s.timestamp)
+		_, err := i.Push(ctx, req)
+		require.NoError(t, err)
+	}
+
+	tests := map[string]struct {
+		startMs          int64
+		endMs            int64
+		expectedNames    []string
+		expectedProdName []string
+		expectedValues   []string
+		expectedSeries   int
+	}{
+		"before head min": {
+			startMs: 100,
+			endMs:   1000,
+		},
+		"partially overlapping head min": {
+			startMs: 50000,
+			endMs:   150000,
+			// LabelNames and LabelValues are head-level index lookups in TSDB when the range
+			// overlaps [Head.MinTime(), Head.MaxTime()], while matchers/series check sample intervals.
+			expectedNames:    []string{"__name__", "env", "only_new", "only_old"},
+			expectedProdName: []string{"__name__", "env", "only_old"},
+			expectedValues:   []string{"prod", "staging"},
+			expectedSeries:   1,
+		},
+		"after head max": {
+			startMs: 300000,
+			endMs:   400000,
+		},
+		"overlapping full head range": {
+			startMs:          90000,
+			endMs:            210000,
+			expectedNames:    []string{"__name__", "env", "only_new", "only_old"},
+			expectedProdName: []string{"__name__", "env", "only_old"},
+			expectedValues:   []string{"prod", "staging"},
+			expectedSeries:   2,
+		},
+		"unbounded [0, MaxInt64]": {
+			startMs:          0,
+			endMs:            math.MaxInt64,
+			expectedNames:    []string{"__name__", "env", "only_new", "only_old"},
+			expectedProdName: []string{"__name__", "env", "only_old"},
+			expectedValues:   []string{"prod", "staging"},
+			expectedSeries:   2,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			lnRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+				StartTimestampMs: tc.startMs,
+				EndTimestampMs:   tc.endMs,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.expectedNames, lnRes.LabelNames)
+
+			lnMatchRes, err := i.LabelNames(ctx, &client.LabelNamesRequest{
+				StartTimestampMs: tc.startMs,
+				EndTimestampMs:   tc.endMs,
+				Matchers:         envProdMatcher,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.expectedProdName, lnMatchRes.LabelNames)
+
+			lvRes, err := i.LabelValues(ctx, &client.LabelValuesRequest{
+				LabelName:        "env",
+				StartTimestampMs: tc.startMs,
+				EndTimestampMs:   tc.endMs,
+			})
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.expectedValues, lvRes.LabelValues)
+
+			seriesRes, err := i.MetricsForLabelMatchers(ctx, &client.MetricsForLabelMatchersRequest{
+				StartTimestampMs: tc.startMs,
+				EndTimestampMs:   tc.endMs,
+				MatchersSet:      allSeriesMatchers,
+			})
+			require.NoError(t, err)
+			assert.Len(t, seriesRes.Metric, tc.expectedSeries)
+		})
+	}
 }
 
 func Test_Ingester_LabelValue_MaxInflightQueryRequest(t *testing.T) {
@@ -4236,7 +4363,7 @@ func Test_Ingester_MetricsForLabelMatchers(t *testing.T) {
 				{Labels: cortexpb.FromLabelsToLabelAdapters(fixtures[2].lbls)},
 			},
 		},
-		"should NOT filter metrics by time range to always return known metrics even when queried for older time ranges": {
+		"should filter metrics by time range and return empty when queried for older time ranges": {
 			from: 100,
 			to:   1000,
 			matchers: []*client.LabelMatchers{{
@@ -4244,10 +4371,7 @@ func Test_Ingester_MetricsForLabelMatchers(t *testing.T) {
 					{Type: client.EQUAL, Name: model.MetricNameLabel, Value: "test_1"},
 				},
 			}},
-			expected: []*cortexpb.Metric{
-				{Labels: cortexpb.FromLabelsToLabelAdapters(fixtures[0].lbls)},
-				{Labels: cortexpb.FromLabelsToLabelAdapters(fixtures[1].lbls)},
-			},
+			expected: []*cortexpb.Metric{},
 		},
 		"should filter metrics by time range if queryIngestersWithin is enabled": {
 			from: 99999,

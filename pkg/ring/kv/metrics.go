@@ -86,6 +86,17 @@ func (m metrics) Get(ctx context.Context, key string) (any, error) {
 	return result, err
 }
 
+// GetInstance is tracked as a GET, like Get.
+func (m metrics) GetInstance(ctx context.Context, key, instanceID string) (any, error) {
+	var result any
+	err := instrument.CollectedRequest(ctx, "GET", m.requestDuration, instrument.ErrorCode, func(ctx context.Context) error {
+		var err error
+		result, err = m.c.GetInstance(ctx, key, instanceID)
+		return err
+	})
+	return result, err
+}
+
 func (m metrics) Delete(ctx context.Context, key string) error {
 	err := instrument.CollectedRequest(ctx, "Delete", m.requestDuration, instrument.ErrorCode, func(ctx context.Context) error {
 		return m.c.Delete(ctx, key)

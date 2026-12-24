@@ -169,14 +169,13 @@ func testMetadataQueriesWithBlocksStorage(
 			},
 			labelNames: model.LabelNames{labels.MetricName, model.LabelName(lastSeriesInStorageName), model.LabelName(lastSeriesInIngesterBlocksName), model.LabelName(firstSeriesInIngesterHeadName)},
 		},
-		"query metadata entirely outside the ingester range should return the head data as well": {
+		"query metadata entirely outside the ingester range should not return head data": {
 			from: lastSeriesInStorageTs.Add(-2 * blockRangePeriod),
 			to:   lastSeriesInStorageTs,
 			seriesTests: []seriesTest{
 				{
 					lookup: firstSeriesInIngesterHeadName,
-					ok:     true,
-					resp:   firstSeriesInIngesterHead.Labels,
+					ok:     false,
 				},
 				{
 					lookup: lastSeriesInIngesterBlocksName,
@@ -191,7 +190,7 @@ func testMetadataQueriesWithBlocksStorage(
 			labelValuesTests: []labelValuesTest{
 				{
 					label: labels.MetricName,
-					resp:  []string{lastSeriesInStorageName, firstSeriesInIngesterHeadName},
+					resp:  []string{lastSeriesInStorageName},
 				},
 				{
 					label:   labels.MetricName,
@@ -200,11 +199,11 @@ func testMetadataQueriesWithBlocksStorage(
 				},
 				{
 					label:   labels.MetricName,
-					resp:    []string{firstSeriesInIngesterHeadName},
+					resp:    []string{},
 					matches: []string{firstSeriesInIngesterHeadName},
 				},
 			},
-			labelNames: model.LabelNames{labels.MetricName, model.LabelName(lastSeriesInStorageName), model.LabelName(firstSeriesInIngesterHeadName)},
+			labelNames: model.LabelNames{labels.MetricName, model.LabelName(lastSeriesInStorageName)},
 		},
 	}
 

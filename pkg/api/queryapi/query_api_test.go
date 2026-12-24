@@ -258,6 +258,40 @@ func Test_InvalidCodec(t *testing.T) {
 	require.Equal(t, http.StatusNotAcceptable, rec.Code)
 }
 
+func Test_InvalidParamReturnsBadRequest(t *testing.T) {
+	engine := engine2.New(
+		promql.EngineOpts{
+			MaxSamples: 100,
+			Timeout:    time.Second * 2,
+		},
+		engine2.ThanosEngineConfig{Enabled: false},
+		prometheus.NewRegistry())
+
+	queryAPI := NewQueryAPI(engine, &mockSampleAndChunkQueryable{}, querier.StatsRenderer, log.NewNopLogger(), []v1.Codec{v1.JSONCodec{}}, regexp.MustCompile(".*"), stats.PhaseTrackerConfig{})
+	router := mux.NewRouter()
+	router.Path("/api/v1/query").Methods("POST").Handler(queryAPI.Wrap(queryAPI.InstantQueryHandler))
+	router.Path("/api/v1/query_range").Methods("POST").Handler(queryAPI.Wrap(queryAPI.RangeQueryHandler))
+
+	for _, path := range []string{
+		"/api/v1/query?query=test&time=invalid",
+		"/api/v1/query_range?query=test&start=invalid&end=1&step=1",
+		"/api/v1/query_range?query=test&start=0&end=invalid&step=1",
+		"/api/v1/query_range?query=test&start=0&end=1&step=invalid",
+	} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			ctx := context.Background()
+			_, ctx = stats.ContextWithEmptyStats(ctx)
+			req = req.WithContext(user.InjectOrgID(ctx, "user1"))
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), `"errorType":"bad_data"`)
+		})
+	}
+}
+
 func Test_CustomAPI_StatsRenderer(t *testing.T) {
 	engine := engine2.New(
 		promql.EngineOpts{

@@ -3,6 +3,7 @@ package querier
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 	"github.com/prometheus/prometheus/scrape"
 	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"github.com/prometheus/prometheus/tsdb/tsdbutil"
 	"github.com/prometheus/prometheus/util/annotations"
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/thanos-io/promql-engine/engine"
 	"github.com/thanos-io/promql-engine/logicalplan"
+	"github.com/thanos-io/thanos/pkg/store/storepb"
 	"github.com/weaveworks/common/user"
 
 	"github.com/cortexproject/cortex/pkg/chunk"
@@ -38,6 +41,7 @@ import (
 	cortexparser "github.com/cortexproject/cortex/pkg/parser"
 	"github.com/cortexproject/cortex/pkg/querier/batch"
 	"github.com/cortexproject/cortex/pkg/querier/series"
+	"github.com/cortexproject/cortex/pkg/querysharding"
 	"github.com/cortexproject/cortex/pkg/util"
 	"github.com/cortexproject/cortex/pkg/util/chunkcompat"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
@@ -2017,4 +2021,318 @@ func TestQuerier_ResourceBasedLimiter_Nil(t *testing.T) {
 
 	_, _, err = q.LabelNames(ctx, nil)
 	require.NoError(t, err)
+}
+
+func TestQuerier_SkipsVerticalShardThatCannotMatch(t *testing.T) {
+	t.Parallel()
+	const totalShards = 3
+	start := time.Now().Add(-2 * time.Hour)
+	end := time.Now()
+	ctx := user.InjectOrgID(context.Background(), "0")
+
+	tests := map[string]struct {
+		matchers []*labels.Matcher
+		// pinned is true when only one shard queries storage.
+		pinned bool
+	}{
+		"pinned sharding label": {
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "up"),
+				labels.MustNewMatcher(labels.MatchEqual, "cluster", "c1"),
+			},
+			pinned: true,
+		},
+		"regex literal on the sharding label": {
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "up"),
+				labels.MustNewMatcher(labels.MatchRegexp, "cluster", "c1"),
+			},
+			pinned: true,
+		},
+		"regex that is not a set of literals on the sharding label": {
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "up"),
+				labels.MustNewMatcher(labels.MatchRegexp, "cluster", "c.*"),
+			},
+		},
+		"missing matcher on the sharding label": {
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "up"),
+			},
+		},
+	}
+
+	for testName, testData := range tests {
+		t.Run(testName, func(t *testing.T) {
+			t.Parallel()
+			var cfg Config
+			flagext.DefaultValues(&cfg)
+			cfg.ActiveQueryTrackerDir = ""
+
+			overrides := validation.NewOverrides(DefaultLimitsConfig(), nil)
+			distributor := &MockDistributor{}
+			distributor.On("QueryStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&client.QueryStreamResponse{}, nil)
+
+			queryingShards := 0
+			for shard := range int64(totalShards) {
+				storeQueryable := &wrappedSampleAndChunkQueryable{
+					QueryableWithFilter: UseAlwaysQueryable(NewMockStoreQueryable(&emptyChunkStore{})),
+				}
+				distributorQueryable := &wrappedSampleAndChunkQueryable{
+					QueryableWithFilter: newDistributorQueryable(distributor, cfg.IngesterLabelNamesWithMatchers, batch.NewChunkMergeIterator, nil, 1, overrides, nil),
+				}
+				queryable := NewQueryable(distributorQueryable, []QueryableWithFilter{storeQueryable}, cfg, overrides, nil, log.NewNopLogger(), nil)
+				q, err := queryable.Querier(util.TimeToMillis(start), util.TimeToMillis(end))
+				require.NoError(t, err)
+
+				shardInfo := &storepb.ShardInfo{TotalShards: totalShards, ShardIndex: shard, By: true, Labels: []string{"cluster"}}
+				encoded, err := shardInfo.Marshal()
+				require.NoError(t, err)
+				matchers := append(append([]*labels.Matcher{}, testData.matchers...), labels.MustNewMatcher(labels.MatchEqual, querysharding.CortexShardByLabel, base64.StdEncoding.EncodeToString(encoded)))
+
+				set := q.Select(ctx, false, &storage.SelectHints{Start: util.TimeToMillis(start), End: util.TimeToMillis(end)}, matchers...)
+				require.False(t, set.Next())
+				require.NoError(t, set.Err())
+
+				calls := len(storeQueryable.queriers[0].selectCallsArgs) + len(distributorQueryable.queriers[0].selectCallsArgs)
+				if calls > 0 {
+					require.Equal(t, 2, calls, "both the ingesters and the store must be queried")
+					queryingShards++
+				}
+			}
+
+			if testData.pinned {
+				require.Equal(t, 1, queryingShards)
+			} else {
+				require.Equal(t, totalShards, queryingShards)
+			}
+		})
+	}
+}
+
+type tsdbQueryable struct {
+	*tsdb.DB
+}
+
+func (q *tsdbQueryable) UseQueryable(_ time.Time, _ string, _, _ int64) bool {
+	return true
+}
+
+func TestQuerier_LabelQueries_ExplicitStartZero(t *testing.T) {
+	t.Parallel()
+
+	var cfg Config
+	flagext.DefaultValues(&cfg)
+	cfg.ActiveQueryTrackerDir = ""
+
+	limits := DefaultLimitsConfig()
+	overrides := validation.NewOverrides(limits, nil)
+
+	distributor := &MockDistributor{}
+	distributor.On("LabelNamesStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"__name__"}, nil)
+	distributor.On("LabelValuesForLabelNameStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"head_metric"}, nil)
+	distributor.On("MetricsForLabelMatchersStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]labels.Labels{labels.FromStrings("__name__", "head_metric")}, nil)
+
+	db, err := tsdb.Open(t.TempDir(), promslog.NewNopLogger(), nil, tsdb.DefaultOptions(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	app := db.Appender(context.Background())
+	_, err = app.Append(0, labels.FromStrings("__name__", "store_metric", "store_label", "1"), 500, 1)
+	require.NoError(t, err)
+	require.NoError(t, app.Commit())
+
+	distributorQueryable := newDistributorQueryable(distributor, cfg.IngesterLabelNamesWithMatchers, batch.NewChunkMergeIterator, nil, 1, overrides, nil)
+	queryable := NewQueryable(distributorQueryable, []QueryableWithFilter{&tsdbQueryable{DB: db}}, cfg, overrides, nil, log.NewNopLogger(), nil)
+	ctx := user.InjectOrgID(context.Background(), "test")
+
+	// Explicit start=0, end=1000 must still query stores (not fall into the omitted-start shortcut).
+	q, err := queryable.Querier(0, 1000)
+	require.NoError(t, err)
+
+	names, _, err := q.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "store_label"}, names)
+
+	vals, _, err := q.LabelValues(ctx, "__name__", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"head_metric", "store_metric"}, vals)
+
+	ss := q.Select(ctx, true, &storage.SelectHints{Func: "series", Start: 0, End: 1000}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+	var selected []string
+	for ss.Next() {
+		selected = append(selected, ss.At().Labels().Get(labels.MetricName))
+	}
+	require.NoError(t, ss.Err())
+	assert.Equal(t, []string{"head_metric", "store_metric"}, selected)
+
+	// Negative start (omitted start in Prometheus API) with max_query_lookback=0 still uses ingester-only path.
+	qOmitted, err := queryable.Querier(-1, 1000)
+	require.NoError(t, err)
+
+	names, _, err = qOmitted.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__"}, names)
+
+	vals, _, err = qOmitted.LabelValues(ctx, "__name__", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"head_metric"}, vals)
+
+	ssOmitted := qOmitted.Select(ctx, true, &storage.SelectHints{Func: "series", Start: -1, End: 1000}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+	var selectedOmitted []string
+	for ssOmitted.Next() {
+		selectedOmitted = append(selectedOmitted, ssOmitted.At().Labels().Get(labels.MetricName))
+	}
+	require.NoError(t, ssOmitted.Err())
+	assert.Equal(t, []string{"head_metric"}, selectedOmitted)
+
+	// Explicit start=0 with a bounded end must also enforce MaxQueryLength, whereas omitted start (-1) bypasses it.
+	boundedLimits := DefaultLimitsConfig()
+	boundedLimits.MaxQueryLength = model.Duration(500 * time.Millisecond)
+	boundedOverrides := validation.NewOverrides(boundedLimits, nil)
+	boundedQueryable := NewQueryable(distributorQueryable, []QueryableWithFilter{&tsdbQueryable{DB: db}}, cfg, boundedOverrides, nil, log.NewNopLogger(), nil)
+
+	qBounded, err := boundedQueryable.Querier(0, 1000)
+	require.NoError(t, err)
+	_, _, err = qBounded.LabelNames(ctx, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the query time range exceeds the limit")
+	_, _, err = qBounded.LabelValues(ctx, "__name__", nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the query time range exceeds the limit")
+	ssBounded := qBounded.Select(ctx, true, &storage.SelectHints{Func: "series", Start: 0, End: 1000}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+	require.False(t, ssBounded.Next())
+	require.Error(t, ssBounded.Err())
+	assert.Contains(t, ssBounded.Err().Error(), "the query time range exceeds the limit")
+
+	qOmittedBounded, err := boundedQueryable.Querier(-1, 1000)
+	require.NoError(t, err)
+	names, _, err = qOmittedBounded.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__"}, names)
+	vals, _, err = qOmittedBounded.LabelValues(ctx, "__name__", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"head_metric"}, vals)
+	ssOmittedBounded := qOmittedBounded.Select(ctx, true, &storage.SelectHints{Func: "series", Start: -1, End: 1000}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+	selectedOmitted = nil
+	for ssOmittedBounded.Next() {
+		selectedOmitted = append(selectedOmitted, ssOmittedBounded.At().Labels().Get(labels.MetricName))
+	}
+	require.NoError(t, ssOmittedBounded.Err())
+	assert.Equal(t, []string{"head_metric"}, selectedOmitted)
+
+	// Reusing the same *storage.SelectHints across multiple match[] calls (as Prometheus /api/v1/series does)
+	// must not mutate Start from -1 to 0, both sequentially and concurrently.
+	sharedHints := &storage.SelectHints{Func: "series", Start: -1, End: 1000}
+	for range 2 {
+		ssShared := qOmittedBounded.Select(ctx, true, sharedHints, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+		var selectedShared []string
+		for ssShared.Next() {
+			selectedShared = append(selectedShared, ssShared.At().Labels().Get(labels.MetricName))
+		}
+		require.NoError(t, ssShared.Err())
+		assert.Equal(t, []string{"head_metric"}, selectedShared)
+		assert.Equal(t, int64(-1), sharedHints.Start)
+		assert.Equal(t, int64(1000), sharedHints.End)
+	}
+
+	const concurrentCalls = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrentCalls)
+	results := make(chan []string, concurrentCalls)
+	for range concurrentCalls {
+		wg.Go(func() {
+			ssConcurrent := qOmittedBounded.Select(ctx, true, sharedHints, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+			var got []string
+			for ssConcurrent.Next() {
+				got = append(got, ssConcurrent.At().Labels().Get(labels.MetricName))
+			}
+			errs <- ssConcurrent.Err()
+			results <- got
+		})
+	}
+	wg.Wait()
+	close(errs)
+	close(results)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	for got := range results {
+		assert.Equal(t, []string{"head_metric"}, got)
+	}
+	assert.Equal(t, int64(-1), sharedHints.Start)
+	assert.Equal(t, int64(1000), sharedHints.End)
+
+	// LabelHints.Limit truncates merged results across ingester and store.
+	namesLimited, _, err := q.LabelNames(ctx, &storage.LabelHints{Limit: 1})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__"}, namesLimited)
+
+	valsLimited, _, err := q.LabelValues(ctx, "__name__", &storage.LabelHints{Limit: 1})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"head_metric"}, valsLimited)
+
+	// Single-querier path (QueryIngestersWithin filters out distributorQueryable for [0, 1000]).
+	oldLimits := DefaultLimitsConfig()
+	oldLimits.QueryIngestersWithin = model.Duration(time.Hour)
+	oldOverrides := validation.NewOverrides(oldLimits, nil)
+	oldDistributorQueryable := newDistributorQueryable(distributor, cfg.IngesterLabelNamesWithMatchers, batch.NewChunkMergeIterator, nil, 1, oldOverrides, nil)
+	storeOnlyQueryable := NewQueryable(oldDistributorQueryable, []QueryableWithFilter{&tsdbQueryable{DB: db}}, cfg, oldOverrides, nil, log.NewNopLogger(), nil)
+	qStoreOnly, err := storeOnlyQueryable.Querier(0, 1000)
+	require.NoError(t, err)
+	names, _, err = qStoreOnly.LabelNames(ctx, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"__name__", "store_label"}, names)
+	vals, _, err = qStoreOnly.LabelValues(ctx, "__name__", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"store_metric"}, vals)
+	ssStoreOnly := qStoreOnly.Select(ctx, true, &storage.SelectHints{Func: "series", Start: 0, End: 1000}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+	var selectedStoreOnly []string
+	for ssStoreOnly.Next() {
+		selectedStoreOnly = append(selectedStoreOnly, ssStoreOnly.At().Labels().Get(labels.MetricName))
+	}
+	require.NoError(t, ssStoreOnly.Err())
+	assert.Equal(t, []string{"store_metric"}, selectedStoreOnly)
+
+	// Omitted start (-1) with MaxQueryLookback > 0 advances mint > 0, so stores ARE queried.
+	t.Run("omitted start with max_query_lookback queries stores", func(t *testing.T) {
+		recentDB, err := tsdb.Open(t.TempDir(), promslog.NewNopLogger(), nil, tsdb.DefaultOptions(), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, recentDB.Close())
+		})
+
+		recentTs := util.TimeToMillis(time.Now().Add(-10 * time.Minute))
+		recentApp := recentDB.Appender(context.Background())
+		_, err = recentApp.Append(0, labels.FromStrings("__name__", "recent_store_metric", "recent_store_label", "1"), recentTs, 1)
+		require.NoError(t, err)
+		require.NoError(t, recentApp.Commit())
+
+		lookbackLimits := DefaultLimitsConfig()
+		lookbackLimits.MaxQueryLookback = model.Duration(time.Hour)
+		lookbackOverrides := validation.NewOverrides(lookbackLimits, nil)
+		lookbackDistQ := newDistributorQueryable(distributor, cfg.IngesterLabelNamesWithMatchers, batch.NewChunkMergeIterator, nil, 1, lookbackOverrides, nil)
+		lookbackQueryable := NewQueryable(lookbackDistQ, []QueryableWithFilter{&tsdbQueryable{DB: recentDB}}, cfg, lookbackOverrides, nil, log.NewNopLogger(), nil)
+
+		qLookback, err := lookbackQueryable.Querier(-1, util.TimeToMillis(time.Now()))
+		require.NoError(t, err)
+
+		names, _, err := qLookback.LabelNames(ctx, nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"__name__", "recent_store_label"}, names)
+
+		vals, _, err := qLookback.LabelValues(ctx, "__name__", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"head_metric", "recent_store_metric"}, vals)
+
+		ssLookback := qLookback.Select(ctx, true, &storage.SelectHints{Func: "series", Start: -1, End: util.TimeToMillis(time.Now())}, labels.MustNewMatcher(labels.MatchRegexp, labels.MetricName, ".*"))
+		var selectedLookback []string
+		for ssLookback.Next() {
+			selectedLookback = append(selectedLookback, ssLookback.At().Labels().Get(labels.MetricName))
+		}
+		require.NoError(t, ssLookback.Err())
+		assert.Equal(t, []string{"head_metric", "recent_store_metric"}, selectedLookback)
+	})
 }

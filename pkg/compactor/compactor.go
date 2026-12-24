@@ -1115,14 +1115,9 @@ func (c *Compactor) compactUser(ctx, shutdownCtx context.Context, userID string)
 	ulogger := util_log.WithUserID(userID, c.logger)
 	ulogger = util_log.WithExecutionID(ulid.MustNew(ulid.Now(), crypto_rand.Reader).String(), ulogger)
 
-	// Filters out duplicate blocks that can be formed from two or more overlapping
-	// blocks that fully submatches the source blocks of the older blocks.
-	var deduplicateBlocksFilter CortexMetadataFilter
-	if c.compactorCfg.ShardingStrategy == util.ShardingStrategyShuffle && c.compactorCfg.CompactionStrategy == util.CompactionStrategyPartitioning {
-		deduplicateBlocksFilter = &disabledDeduplicateFilter{}
-	} else {
-		deduplicateBlocksFilter = block.NewDeduplicateFilter(c.compactorCfg.BlockSyncConcurrency)
-	}
+	// Source-based deduplication is disabled for every strategy: partition blocks share the same sources
+	// but hold different series, so it would mark them as duplicates after switching to the default strategy.
+	deduplicateBlocksFilter := &disabledDeduplicateFilter{}
 
 	// While fetching blocks, we filter out blocks that were marked for deletion by using IgnoreDeletionMarkFilter.
 	// No delay is used -- all blocks with deletion marker are ignored, and not considered for compaction.
@@ -1430,15 +1425,9 @@ func (c *Compactor) isPermissionDeniedErr(err error) bool {
 	return s.Code() == codes.PermissionDenied
 }
 
-type CortexMetadataFilter interface {
-	block.DeduplicateFilter
-	block.MetadataFilter
-}
-
-// disabledDeduplicateFilter is only used by Partitioning Compaction. Because Partitioning Compaction
-// would always generate multiple result blocks (different partitions) for the same time range compaction.
-// Those result blocks would always have same source blocks. Those result blocks should not be marked
-// as duplicates when grouping for the next level of compaction. So DeduplicateFilter is disabled.
+// disabledDeduplicateFilter never reports duplicates. Partitioning Compaction generates multiple result blocks
+// (different partitions) with the same sources for one time range, and a default compaction of only some of them
+// does too, so sources cannot tell a duplicate block from a partial one. Vertical compaction merges real overlaps.
 type disabledDeduplicateFilter struct {
 }
 

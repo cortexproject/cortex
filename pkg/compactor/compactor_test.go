@@ -3043,3 +3043,66 @@ func TestCompactor_UserIndexUpdateLoop(t *testing.T) {
 		}
 	}
 }
+
+// Blocks that share compaction.sources (as partition blocks of one group do, or a merged block next to its sources)
+// must not be treated as duplicates of each other, e.g. after switching from the partitioning to the default strategy.
+func TestCompactor_ShouldNotMarkBlocksSharingSourcesAsDuplicates(t *testing.T) {
+	sources := []ulid.ULID{ulid.MustNew(1, rand.Reader), ulid.MustNew(2, rand.Reader), ulid.MustNew(3, rand.Reader), ulid.MustNew(4, rand.Reader)}
+
+	tests := map[string]func() []metadata.Meta{
+		"four partition blocks with the same sources": func() []metadata.Meta {
+			var metas []metadata.Meta
+			for range 4 {
+				metas = append(metas, metadata.Meta{ULID: ulid.MustNew(ulid.Now(), rand.Reader), Compaction: tsdb.BlockMetaCompaction{Level: 2, Sources: sources}})
+			}
+			return metas
+		},
+		"merged block next to the level-1 blocks it was built from": func() []metadata.Meta {
+			metas := []metadata.Meta{{ULID: ulid.MustNew(ulid.Now(), rand.Reader), Compaction: tsdb.BlockMetaCompaction{Level: 2, Sources: sources}}}
+			for _, id := range sources {
+				metas = append(metas, metadata.Meta{ULID: id, Compaction: tsdb.BlockMetaCompaction{Level: 1, Sources: []ulid.ULID{id}}})
+			}
+			return metas
+		},
+		// A+B and C+D compacted separately by the default strategy: same sources, different series.
+		"two partial merges of partition blocks with the same sources": func() []metadata.Meta {
+			var metas []metadata.Meta
+			for range 2 {
+				metas = append(metas, metadata.Meta{ULID: ulid.MustNew(ulid.Now(), rand.Reader), Compaction: tsdb.BlockMetaCompaction{Level: 3, Sources: sources}})
+			}
+			return metas
+		},
+	}
+
+	for name, buildMetas := range tests {
+		t.Run(name, func(t *testing.T) {
+			bucketClient := objstore.WithNoopInstr(objstore.NewInMemBucket())
+
+			var ids []ulid.ULID
+			for _, meta := range buildMetas() {
+				meta.MaxTime, meta.Version = 7200000, 1
+				meta.Thanos = metadata.Thanos{Labels: map[string]string{"__org_id__": "user-1"}}
+				ids = append(ids, meta.ULID)
+				content, err := json.Marshal(meta)
+				require.NoError(t, err)
+				require.NoError(t, bucketClient.Upload(context.Background(), "user-1/"+meta.ULID.String()+"/meta.json", bytes.NewReader(content)))
+			}
+
+			c, _, tsdbPlanner, _, _ := prepare(t, prepareConfig(), bucketClient, nil)
+			tsdbPlanner.On("Plan", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]*metadata.Meta{}, nil)
+
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), c))
+			defer services.StopAndAwaitTerminated(context.Background(), c) //nolint:errcheck
+
+			cortex_testutil.Poll(t, 20*time.Second, 1.0, func() any {
+				return prom_testutil.ToFloat64(c.CompactionRunsCompleted)
+			})
+
+			for _, id := range ids {
+				exists, err := bucketClient.Exists(context.Background(), "user-1/"+id.String()+"/"+metadata.DeletionMarkFilename)
+				require.NoError(t, err)
+				assert.False(t, exists, "block %s was marked for deletion", id)
+			}
+		})
+	}
+}

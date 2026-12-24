@@ -1735,7 +1735,7 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 			failedSamplesCount++
 
-      matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
+			matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
 			if rollback := handleAppendFailure(err, s.TimestampMs, ts.Labels, copiedLabels, matchedLabelSetLimits, value.IsStaleNaN(s.Value), validation.SampleTypeFloat); !rollback {
 				continue
 			}
@@ -1794,7 +1794,7 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 				failedHistogramsCount++
 
-        matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
+				matchedLabelSetLimits := i.limiter.limitsPerLabelSets(userID, copiedLabels)
 				if rollback := handleAppendFailure(err, hp.TimestampMs, ts.Labels, copiedLabels, matchedLabelSetLimits, false, validation.SampleTypeHistogram); !rollback {
 					continue
 				}

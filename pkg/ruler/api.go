@@ -185,7 +185,7 @@ func (a *API) PrometheusRules(w http.ResponseWriter, req *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	response, err := a.ruler.GetRules(req.Context(), rulesRequest, a.ruler.cfg.ListRulesMaxRules)
+	response, warnings, err := a.ruler.getRulesWithWarnings(req.Context(), rulesRequest, a.ruler.cfg.ListRulesMaxRules)
 
 	if err != nil {
 		util_api.RespondError(logger, w, v1.ErrServer, err.Error(), http.StatusInternalServerError)
@@ -264,8 +264,9 @@ func (a *API) PrometheusRules(w http.ResponseWriter, req *http.Request) {
 	})
 
 	b, err := json.Marshal(&util_api.Response{
-		Status: "success",
-		Data:   &RuleDiscovery{RuleGroups: groups, GroupNextToken: response.NextToken},
+		Status:   "success",
+		Data:     &RuleDiscovery{RuleGroups: groups, GroupNextToken: response.NextToken},
+		Warnings: warnings,
 	})
 	if err != nil {
 		level.Error(logger).Log("msg", "error marshaling json response", "err", err)
@@ -345,7 +346,7 @@ func (a *API) PrometheusAlerts(w http.ResponseWriter, req *http.Request) {
 		Type:          alertingRuleFilter,
 		MaxRuleGroups: -1,
 	}
-	rulesResponse, err := a.ruler.GetRules(req.Context(), rulesRequest, 0)
+	rulesResponse, warnings, err := a.ruler.getRulesWithWarnings(req.Context(), rulesRequest, 0)
 
 	if err != nil {
 		util_api.RespondError(logger, w, v1.ErrServer, err.Error(), http.StatusInternalServerError)
@@ -377,8 +378,9 @@ func (a *API) PrometheusAlerts(w http.ResponseWriter, req *http.Request) {
 	}
 
 	b, err := json.Marshal(&util_api.Response{
-		Status: "success",
-		Data:   &AlertDiscovery{Alerts: alerts},
+		Status:   "success",
+		Data:     &AlertDiscovery{Alerts: alerts},
+		Warnings: warnings,
 	})
 	if err != nil {
 		level.Error(logger).Log("msg", "error marshaling json response", "err", err)

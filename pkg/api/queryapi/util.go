@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/gogo/status"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/util/annotations"
 	"github.com/weaveworks/common/httpgrpc"
+	"google.golang.org/grpc/status"
 
 	"github.com/cortexproject/cortex/pkg/util"
 )

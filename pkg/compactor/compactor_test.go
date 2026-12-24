@@ -128,6 +128,13 @@ func TestConfig_Validate(t *testing.T) {
 			initLimits: func(_ *validation.Limits) {},
 			expected:   errors.Errorf("compactor block range period cannot be zero").Error(),
 		},
+		"should fail with a negative partial block cleanup delay": {
+			setup: func(cfg *Config) {
+				cfg.PartialBlockCleanupDelay = -time.Hour
+			},
+			initLimits: func(_ *validation.Limits) {},
+			expected:   errInvalidPartialBlockCleanupDelay.Error(),
+		},
 		"should pass with valid shuffle sharding config": {
 			setup: func(cfg *Config) {
 				cfg.ShardingStrategy = util.ShardingStrategyShuffle
@@ -2993,7 +3000,7 @@ func (l *mockTenantLimits) setLimits(userID string, limits *validation.Limits) {
 
 func TestCompactor_UserIndexUpdateLoop(t *testing.T) {
 	// Prepare test dependencies
-	bucketClient, _ := testutil.PrepareFilesystemBucket(t)
+	bucketClient := objstore.WithNoopInstr(objstore.NewInMemBucket())
 	bucketClient = bucketindex.BucketWithGlobalMarkers(bucketClient)
 
 	ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
@@ -3009,6 +3016,12 @@ func TestCompactor_UserIndexUpdateLoop(t *testing.T) {
 
 	// Start the compactor service
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), compactor))
+	t.Cleanup(func() {
+		// Stopping during the initial compaction jitter returns context.Canceled.
+		if err := services.StopAndAwaitTerminated(context.Background(), compactor); err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	})
 
 	// Wait for the user index file to be created
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

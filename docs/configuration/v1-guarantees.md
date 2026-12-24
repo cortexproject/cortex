@@ -42,6 +42,7 @@ Currently experimental features are:
 - S3 Server Side Encryption (SSE) using KMS (including per-tenant KMS config overrides).
 - Alertmanager:
   - Receiver integrations firewall (configured via `-alertmanager.receivers-firewall.*`)
+  - Receivers tenant header (`-alertmanager.receivers-tenant-header-enabled`)
 - gRPC Store.
 - TLS configuration in gRPC and HTTP clients.
 - TLS configuration in Etcd client.
@@ -152,6 +153,7 @@ Currently experimental features are:
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-max-cardinality` (int) CLI flag
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-simple-cost-ratio` (int) CLI flag
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-complex-cost-ratio` (int) CLI flag
+  - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio` (int) CLI flag
 - Ingester: Ring ownership for limits
   - `-ingester.use-ring-ownership-for-limits` (boolean) CLI flag
   - `-ingester.owned-series-limit-enabled` (boolean) CLI flag

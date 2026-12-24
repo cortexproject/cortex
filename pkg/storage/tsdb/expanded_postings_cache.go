@@ -2,6 +2,7 @@ package tsdb
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"slices"
@@ -99,6 +100,11 @@ type TSDBPostingsCacheConfig struct {
 	// when unset.
 	LazyMatcherComplexCostRatio int `yaml:"lazy_matcher_complex_cost_ratio"`
 
+	// LazyMatcherPresenceCostRatio is the cardinality:postings ratio above which a
+	// label presence matcher (l="", l!="", l=~"", l!~"", l=~".+", l!~".+") is
+	// deferred. Defaults to 2 when unset.
+	LazyMatcherPresenceCostRatio int `yaml:"lazy_matcher_presence_cost_ratio"`
+
 	// The configurations below are used only for testing purpose
 	PostingsForMatchers func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) `yaml:"-"`
 	SeedSize            int                                                                                           `yaml:"-"`
@@ -118,6 +124,7 @@ func (cfg *TSDBPostingsCacheConfig) RegisterFlagsWithPrefix(prefix string, f *fl
 	f.IntVar(&cfg.LazyMatcherMaxCardinality, prefix+"expanded_postings_cache.head.lazy-matcher-max-cardinality", 0, "[EXPERIMENTAL] Maximum label cardinality for deferring regex matchers on the head block. When a regex matcher targets a label with more unique values than this threshold, it is applied lazily during iteration instead of postings lookup. 0 disables.")
 	f.IntVar(&cfg.LazyMatcherSimpleCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-simple-cost-ratio", defaultSimpleCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a simple regex (prefix-only, single contains) is deferred to lazy iteration. Lower = more aggressive deferral. Calibrated empirically; defaults to 6.")
 	f.IntVar(&cfg.LazyMatcherComplexCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-complex-cost-ratio", defaultComplexCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a complex regex (multi-substring, capture groups, character classes) is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
+	f.IntVar(&cfg.LazyMatcherPresenceCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-presence-cost-ratio", defaultPresenceCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a label presence matcher (l=\"\", l!=\"\", l=~\"\", l!~\"\", l=~\".+\", l!~\".+\") is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
 }
 
 // RegisterFlagsWithPrefix adds the flags required to config this to the given FlagSet
@@ -198,6 +205,7 @@ func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfi
 			MaxCardinality: cfg.LazyMatcherMaxCardinality,
 			SimpleRatio:    cfg.LazyMatcherSimpleCostRatio,
 			ComplexRatio:   cfg.LazyMatcherComplexCostRatio,
+			PresenceRatio:  cfg.LazyMatcherPresenceCostRatio,
 		},
 		labelCardinalityCache: newLabelCardinalityCache(),
 		metrics:               metrics,
@@ -395,6 +403,8 @@ func (c *blocksPostingsForMatchersCache) getSeedForMetricName(metricName string)
 	return c.seedByHash.getSeed(c.userId, metricName)
 }
 
+// cacheKey encodes the seed, block and sorted matchers. Each string is length-prefixed
+// so that distinct matcher sets, such as a="~x" and a=~"x", cannot produce the same key.
 func cacheKey(seed string, blockID ulid.ULID, ms ...*labels.Matcher) string {
 	slices.SortFunc(ms, func(i, j *labels.Matcher) int {
 		if i.Type != j.Type {
@@ -409,29 +419,40 @@ func cacheKey(seed string, blockID ulid.ULID, ms ...*labels.Matcher) string {
 		return 0
 	})
 
-	const (
-		typeLen = 2
-		sepLen  = 1
-	)
-
-	size := len(seed) + len(blockID.String()) + 2*sepLen
-	for _, m := range ms {
-		size += len(m.Name) + len(m.Value) + typeLen + sepLen
-	}
 	sb := strings.Builder{}
-	sb.Grow(size)
-	sb.WriteString(seed)
-	sb.WriteByte('|')
-	sb.WriteString(blockID.String())
-	sb.WriteByte('|')
+	sb.Grow(cacheKeySize(seed, ms))
+	writeLengthPrefixed(&sb, seed)
+	sb.Write(blockID[:])
 	for _, m := range ms {
-		sb.WriteString(m.Name)
-		sb.WriteString(m.Type.String())
-		sb.WriteString(m.Value)
-		sb.WriteByte('|')
+		sb.WriteByte(byte(m.Type))
+		writeLengthPrefixed(&sb, m.Name)
+		writeLengthPrefixed(&sb, m.Value)
 	}
-	key := sb.String()
-	return key
+	return sb.String()
+}
+
+// cacheKeySize returns the exact length of the key cacheKey builds.
+func cacheKeySize(seed string, ms []*labels.Matcher) int {
+	size := lengthPrefixedSize(seed) + len(ulid.ULID{})
+	for _, m := range ms {
+		size += 1 + lengthPrefixedSize(m.Name) + lengthPrefixedSize(m.Value)
+	}
+	return size
+}
+
+func writeLengthPrefixed(sb *strings.Builder, s string) {
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], uint64(len(s)))
+	sb.Write(buf[:n])
+	sb.WriteString(s)
+}
+
+func lengthPrefixedSize(s string) int {
+	n := 1
+	for x := uint64(len(s)); x >= 0x80; x >>= 7 {
+		n++
+	}
+	return n + len(s)
 }
 
 func isHeadBlock(blockID ulid.ULID) bool {

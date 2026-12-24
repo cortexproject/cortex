@@ -123,6 +123,12 @@ func TestQuerierWithBlocksStorageRunningInSingleBinaryMode(t *testing.T) {
 						"-compactor.ring.wait-stability-min-duration": "0",
 						"-compactor.ring.wait-stability-max-duration": "0",
 						"-compactor.cleanup-interval":                 "1s",
+						// Keep the compactor away from the blocks shipped during the test. The two replicas
+						// ship overlapping blocks, so a compaction would add a block and mark the sources for
+						// deletion, while queriers keep querying them. This changes the number of index cache
+						// requests (TSDB), or leaves a source block that the converter skips because of the
+						// deletion mark, which the parquet store-gateway then fails to open (Parquet).
+						"-compactor.consistency-delay": "1h",
 					},
 				)
 				require.NoError(t, writeFileToSharedDir(s, "alertmanager_configs/user-1.yaml", []byte(cortexAlertmanagerUserConfigYaml)))

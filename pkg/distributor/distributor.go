@@ -551,6 +551,14 @@ func (d *Distributor) running(ctx context.Context) error {
 	}
 }
 
+// addSamplesOfType adds n to the user's counter for sampleType. A zero count creates no series,
+// so a tenant that never sends a sample type does not export a counter that is always 0.
+func addSamplesOfType(c *prometheus.CounterVec, userID, sampleType string, n int) {
+	if n > 0 {
+		c.WithLabelValues(userID, sampleType).Add(float64(n))
+	}
+}
+
 func (d *Distributor) cleanupInactiveUser(userID string) {
 	d.ingestersRing.CleanupShuffleShardCache(userID)
 
@@ -762,9 +770,9 @@ func (d *Distributor) Push(ctx context.Context, req *cortexpb.WriteRequest) (*co
 		numExemplars += len(ts.Exemplars)
 	}
 	// Count the total samples, exemplars in, prior to validation or deduplication, for comparison with other metrics.
-	d.incomingSamples.WithLabelValues(userID, sampleMetricTypeFloat).Add(float64(numFloatSamples))
-	d.incomingSamples.WithLabelValues(userID, sampleMetricTypeHistogram).Add(float64(numHistogramSamples))
-	d.incomingSamples.WithLabelValues(userID, sampleMetricTypeHistogramNHCB).Add(float64(numNHCBSamples))
+	addSamplesOfType(d.incomingSamples, userID, sampleMetricTypeFloat, numFloatSamples)
+	addSamplesOfType(d.incomingSamples, userID, sampleMetricTypeHistogram, numHistogramSamples)
+	addSamplesOfType(d.incomingSamples, userID, sampleMetricTypeHistogramNHCB, numNHCBSamples)
 	d.incomingExemplars.WithLabelValues(userID).Add(float64(numExemplars))
 	// Count the total number of metadata in.
 	d.incomingMetadata.WithLabelValues(userID).Add(float64(len(req.Metadata)))
@@ -825,9 +833,9 @@ func (d *Distributor) Push(ctx context.Context, req *cortexpb.WriteRequest) (*co
 	}
 	metadataKeys, validatedMetadata, firstPartialErr := d.prepareMetadataKeys(req, limits, userID, firstPartialErr)
 
-	d.receivedSamples.WithLabelValues(userID, sampleMetricTypeFloat).Add(float64(validatedFloatSamples))
-	d.receivedSamples.WithLabelValues(userID, sampleMetricTypeHistogram).Add(float64(validatedHistogramSamples))
-	d.receivedSamples.WithLabelValues(userID, sampleMetricTypeHistogramNHCB).Add(float64(validatedNHCBSamples))
+	addSamplesOfType(d.receivedSamples, userID, sampleMetricTypeFloat, validatedFloatSamples)
+	addSamplesOfType(d.receivedSamples, userID, sampleMetricTypeHistogram, validatedHistogramSamples)
+	addSamplesOfType(d.receivedSamples, userID, sampleMetricTypeHistogramNHCB, validatedNHCBSamples)
 	d.receivedExemplars.WithLabelValues(userID).Add(float64(validatedExemplars))
 	d.receivedMetadata.WithLabelValues(userID).Add(float64(len(validatedMetadata)))
 

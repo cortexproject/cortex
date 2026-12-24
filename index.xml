@@ -952,6 +952,7 @@ service:
 &lt;li&gt;[BUGFIX] Ruler: Stop logging &lt;code&gt;error starting notifier discovery manager&lt;/code&gt; with &lt;code&gt;err=&amp;quot;context canceled&amp;quot;&lt;/code&gt; when a tenant&amp;rsquo;s notifier is stopped, which happens whenever a tenant no longer has rule groups on a ruler (for example after rule groups are resharded) and for every tenant on ruler shutdown. &lt;a href="https://github.com/cortexproject/cortex/pull/8013"&gt;#8013&lt;/a&gt;&lt;/li&gt;
 &lt;li&gt;[BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing &lt;code&gt;msg&lt;/code&gt; key or an unpaired value. &lt;a href="https://github.com/cortexproject/cortex/pull/8030"&gt;#8030&lt;/a&gt;&lt;/li&gt;
 &lt;li&gt;[BUGFIX] Purger: Fix &lt;code&gt;delete_tenant_status&lt;/code&gt; taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. &lt;a href="https://github.com/cortexproject/cortex/pull/8034"&gt;#8034&lt;/a&gt;&lt;/li&gt;
+&lt;li&gt;[BUGFIX] Ruler: Count failed queries in &lt;code&gt;cortex_ruler_queries_failed_total&lt;/code&gt; when rules are evaluated through the Query Frontend (&lt;code&gt;-ruler.frontend-address&lt;/code&gt;). Previously the metric always stayed at 0 in this mode. &lt;a href="https://github.com/cortexproject/cortex/pull/8044"&gt;#8044&lt;/a&gt;&lt;/li&gt;
 &lt;/ul&gt;
 &lt;h2 id="1220-2026-11-19"&gt;1.22.0 2026-11-19&lt;/h2&gt;
 &lt;ul&gt;

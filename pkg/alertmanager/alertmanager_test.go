@@ -19,10 +19,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/cortexproject/cortex/pkg/util"
 	"github.com/cortexproject/cortex/pkg/util/test"
 )
 
@@ -366,6 +368,45 @@ func testLimiter(t *testing.T, limits Limits, ops []callbackOp) {
 		assert.Equal(t, op.expectedCount, count, "wrong count, op %d", ix)
 		assert.Equal(t, op.expectedTotalSize, totalSize, "wrong total size, op %d", ix)
 	}
+}
+
+func TestAlertmanagerHTTPHandlerLabels(t *testing.T) {
+	am, err := New(&Config{
+		UserID:        "test",
+		Logger:        log.NewNopLogger(),
+		Limits:        &mockAlertManagerLimits{},
+		TenantDataDir: t.TempDir(),
+		ExternalURL:   &url.URL{Path: "/am"},
+		GCInterval:    30 * time.Minute,
+	}, prometheus.NewRegistry())
+	require.NoError(t, err)
+	defer am.StopAndWait()
+
+	for path, status := range map[string]int{
+		"silences":  http.StatusOK,
+		"unknown-a": http.StatusNotFound,
+		"unknown-b": http.StatusNotFound,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/am/api/v2/"+path, nil)
+		rec := httptest.NewRecorder()
+		am.mux.ServeHTTP(rec, req)
+		require.Equal(t, status, rec.Code, path)
+	}
+
+	metrics := newAlertmanagerMetrics()
+	metrics.addUserRegistry("test", am.registry)
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(metrics)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	const name = "cortex_alertmanager_http_request_duration_seconds"
+	require.Equal(t, uint64(1), util.GetSumOfHistogramSampleCount(families, name, labels.Selector{
+		labels.MustNewMatcher(labels.MatchEqual, "handler", "/api/v2/silences"),
+	}))
+	require.Equal(t, uint64(2), util.GetSumOfHistogramSampleCount(families, name, labels.Selector{
+		labels.MustNewMatcher(labels.MatchEqual, "handler", "other"),
+	}))
 }
 
 // TestAlertmanagerAPIReportsAlertStatus verifies that the Alertmanager API

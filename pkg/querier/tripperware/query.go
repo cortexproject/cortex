@@ -156,6 +156,8 @@ type PrometheusRequest struct {
 	Stats          string
 	CachingOptions CachingOptions
 	LogicalPlan    logicalplan.Plan
+	// Limit is the maximum number of series to return. 0 means no limit.
+	Limit int
 }
 
 func (m *PrometheusRequest) GetPath() string {
@@ -240,6 +242,21 @@ func (m *PrometheusRequest) WithStartEnd(start int64, end int64) Request {
 func (m *PrometheusRequest) WithQuery(query string) Request {
 	new := *m
 	new.Query = query
+	return &new
+}
+
+// GetLimit returns the maximum number of series to return. 0 means no limit.
+func (m *PrometheusRequest) GetLimit() int {
+	if m != nil {
+		return m.Limit
+	}
+	return 0
+}
+
+// WithLimit clones the current `PrometheusRequest` with a new limit.
+func (m *PrometheusRequest) WithLimit(limit int) Request {
+	new := *m
+	new.Limit = limit
 	return &new
 }
 

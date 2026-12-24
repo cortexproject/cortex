@@ -274,6 +274,12 @@ func (s resultsCache) Do(ctx context.Context, r tripperware.Request) (tripperwar
 		return s.next.Do(ctx, r)
 	}
 
+	// Queriers truncate their results when the request has a limit. The cache must only store full
+	// results, since cached extents are reused for other limits and for sub-ranges, where a different
+	// set of series might come first. The limit is applied to the merged response by the round tripper.
+	// Requests which are too recent to be cached returned above and keep their limit.
+	r = tripperware.WithoutLimit(r)
+
 	ttl := s.getTTLForExtents(tenantIDs, []tripperware.Extent{{Start: r.GetStart(), End: r.GetEnd()}})
 	cached, ok := s.get(ctx, key, ttl)
 	if ok {

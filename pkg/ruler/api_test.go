@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +17,14 @@ import (
 	"github.com/go-kit/log"
 	"github.com/gorilla/mux"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/common/model"
+	promRules "github.com/prometheus/prometheus/rules"
 	"github.com/stretchr/testify/require"
+	"github.com/weaveworks/common/middleware"
 	"github.com/weaveworks/common/user"
 
 	"github.com/cortexproject/cortex/pkg/ruler/rulespb"
+	"github.com/cortexproject/cortex/pkg/ruler/rulestore/local"
 	util_api "github.com/cortexproject/cortex/pkg/util/api"
 	"github.com/cortexproject/cortex/pkg/util/services"
 )
@@ -730,6 +736,41 @@ func TestRuler_DeleteNamespace(t *testing.T) {
 	router.ServeHTTP(w, req)
 	require.Equal(t, http.StatusInternalServerError, w.Code)
 	require.Equal(t, "{\"status\":\"error\",\"errorType\":\"server_error\",\"error\":\"unable to delete rg\"}", w.Body.String())
+}
+
+func TestRuler_ListRules_LocalStoreTenantIsolation(t *testing.T) {
+	dir := t.TempDir()
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		content := fmt.Sprintf("groups:\n- name: %s-group\n  rules:\n  - record: test_rule\n    expr: up\n", tenant)
+		require.NoError(t, os.Mkdir(filepath.Join(dir, tenant), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, tenant, "rules.yaml"), []byte(content), 0644))
+	}
+
+	store, err := local.NewLocalRulesClient(local.Config{Directory: dir}, promRules.FileLoader{}, model.UTF8Validation)
+	require.NoError(t, err)
+
+	// Use the encoded path and read the tenant from the header, like the Cortex API does.
+	a := NewAPI(nil, store, log.NewNopLogger())
+	router := mux.NewRouter().UseEncodedPath()
+	router.Path("/api/v1/rules/{namespace}").Methods(http.MethodGet).Handler(middleware.AuthenticateUser.Wrap(http.HandlerFunc(a.ListRules)))
+
+	listRules := func(namespace string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://localhost:8080/api/v1/rules/"+namespace, nil)
+		req.Header.Set(user.OrgIDHeaderName, "tenant-a")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// The tenant can read its own rules.
+	w := listRules("rules.yaml")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "tenant-a-group")
+
+	// The tenant can't read the rules of another tenant.
+	w = listRules("..%2Ftenant-b%2Frules.yaml")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "invalid namespace: it must be a file name without any path\n", w.Body.String())
 }
 
 func TestRuler_LimitsPerGroup(t *testing.T) {

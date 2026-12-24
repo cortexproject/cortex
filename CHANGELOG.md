@@ -2,6 +2,7 @@
 
 ## master / unreleased
 
+* [CHANGE] Distributor/Ingester: Add `type` label to `cortex_discarded_samples_total` metric to distinguish between float and native histogram samples. #7898
 * [CHANGE] Ingester: Make `close_idle_tsdb_timeout` a per-tenant limit (`-limits.close-idle-tsdb-timeout`). `-blocks-storage.tsdb.close-idle-tsdb-timeout` is deprecated and will be removed in v1.24.0. A positive `close_idle_tsdb_timeout` must now be at least `query_store_after` when `query_ingesters_within` is 0. #7813
 * [CHANGE] Compactor: Add the `time_range_milliseconds` label to `cortex_compactor_remaining_planned_compactions` and `cortex_compactor_oldest_partition_offset`, reporting them per compaction time range instead of summed over all of them. #7959
 * [CHANGE] Ingester: Enable native histogram ingestion by default (`-blocks-storage.tsdb.enable-native-histograms=true`). Set it to `false`, globally or per tenant via `enable_native_histograms`, to keep discarding native histogram samples. During a rolling upgrade, recent native histogram samples may be missing from query results because ingesters still running the previous version discard them. #7968

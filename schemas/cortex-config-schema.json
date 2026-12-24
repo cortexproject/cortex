@@ -3573,6 +3573,12 @@
                   "type": "number",
                   "x-cli-flag": "blocks-storage.expanded_postings_cache.head.lazy-matcher-max-cardinality"
                 },
+                "lazy_matcher_presence_cost_ratio": {
+                  "default": 2,
+                  "description": "[EXPERIMENTAL] Cardinality:postings ratio above which a label presence matcher (l=\"\", l!=\"\", l=~\"\", l!~\"\", l=~\".+\", l!~\".+\") is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.",
+                  "type": "number",
+                  "x-cli-flag": "blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio"
+                },
                 "lazy_matcher_simple_cost_ratio": {
                   "default": 6,
                   "description": "[EXPERIMENTAL] Cardinality:postings ratio above which a simple regex (prefix-only, single contains) is deferred to lazy iteration. Lower = more aggressive deferral. Calibrated empirically; defaults to 6.",

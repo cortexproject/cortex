@@ -64,14 +64,17 @@ func (s shardBy) Do(ctx context.Context, r Request) (Response, error) {
 		return nil, httpgrpc.Errorf(http.StatusBadRequest, "%s", err.Error())
 	}
 
+	// The order of the merged result can't match Prometheus for queries with an unmergeable sort order.
+	isShardable := analysis.IsShardable() && !hasUnmergeableSortOrder(r.GetQuery())
+
 	stats.AddExtraFields(
-		"shard_by.is_shardable", analysis.IsShardable(),
+		"shard_by.is_shardable", isShardable,
 		"shard_by.max_num_shards", maxVerticalShardSize,
 		"shard_by.num_shards", verticalShardSize,
 		"shard_by.sharding_labels", analysis.ShardingLabels(),
 	)
 
-	if !analysis.IsShardable() {
+	if !isShardable {
 		return s.next.Do(ctx, r)
 	}
 

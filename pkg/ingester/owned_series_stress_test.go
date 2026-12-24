@@ -72,10 +72,10 @@ func stressToken(id uint64, space uint32) uint32 {
 }
 
 // trackerState is only exact once hooks and recounts have stopped.
-func trackerState(tr *ownedSeriesTracker) (total, notOwned, card int64, extra int64) {
-	total, notOwned = tr.totals()
+func trackerState(tr *ownedSeriesTracker) (total, owned, card int64, extra int64) {
+	total, owned = tr.totals()
 	_, _, card, extra = tr.bitmapStats()
-	return total, notOwned, card, extra
+	return total, owned, card, extra
 }
 
 // TestOwnedSeriesTracker_Stress runs concurrent creates and deletes against
@@ -143,8 +143,8 @@ func runOwnedTrackerStress(t *testing.T, space uint32) {
 		go func() {
 			defer rwg.Done()
 			for !stopRecount.Load() {
-				total, notOwned, _, _ := trackerState(tr)
-				if notOwned < 0 || notOwned > total {
+				total, owned, _, _ := trackerState(tr)
+				if owned < 0 || owned > total || tr.owned() < 0 {
 					violations.Add(1)
 				}
 			}
@@ -161,30 +161,31 @@ func runOwnedTrackerStress(t *testing.T, space uint32) {
 		stopWorkers.Store(true)
 		wwg.Wait()
 
-		var wantTotal, wantNotOwned int64
+		var wantTotal, wantOwned int64
 		for w := range live {
 			for i, l := range live[w] {
 				if l {
 					wantTotal++
-					if !inRangesBrute(tok(w, i), final) {
-						wantNotOwned++
+					if inRangesBrute(tok(w, i), final) {
+						wantOwned++
 					}
 				}
 			}
 		}
-		total, notOwned, card, extra := trackerState(tr)
+		total, owned, card, extra := trackerState(tr)
 		require.Equal(t, wantTotal, total, "round %d total", round)
 		require.Equal(t, card+extra, total, "round %d bitmap+extra", round)
-		require.Equal(t, wantNotOwned, notOwned, "round %d incremental notOwned", round)
-		require.Equal(t, notOwned, tr.notOwned.Load(), "round %d atomic sum vs stripes", round)
+		require.Equal(t, wantOwned, owned, "round %d incremental owned", round)
+		require.Equal(t, owned, tr.owned(), "round %d atomic sum vs stripes", round)
 
 		// A recount from scratch must agree with the incremental count.
 		tr.setRanges([]ring.TokenRange{{Start: 7, End: 7}})
 		tr.setRanges(final)
-		_, notOwned, _, _ = trackerState(tr)
-		require.Equal(t, wantNotOwned, notOwned, "round %d recount notOwned", round)
+		_, owned, _, _ = trackerState(tr)
+		require.Equal(t, wantOwned, owned, "round %d recount owned", round)
+		require.Equal(t, wantOwned, tr.owned(), "round %d recount atomic owned", round)
 	}
-	require.Zero(t, violations.Load(), "notOwned outside [0,total]")
+	require.Zero(t, violations.Load(), "owned outside [0,total]")
 	t.Logf("hook ops %d, recounts %d, rounds %d", hookOps.Load(), recounts.Load(), rounds)
 }
 

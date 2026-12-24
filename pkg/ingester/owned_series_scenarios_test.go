@@ -483,3 +483,90 @@ func TestOwnedSeries_HeadGCDoesNotRejectUnderTheLimit(t *testing.T) {
 	require.Equal(t, uint64(1), db.Head().NumSeries(), "compaction removed the leftovers")
 	assert.Zero(t, rejected.Load(), "only one owned series exists, so nothing may be rejected")
 }
+
+// Not-owned series being added or removed must not inflate PreCreation's owned
+// series count and trigger spurious per-user series limit rejections.
+func TestOwnedSeries_PreCreationDoesNotRejectDuringNotOwnedChurn(t *testing.T) {
+	const (
+		tenant  = "tenant"
+		series  = 200_000
+		writers = 4
+		readers = 4
+	)
+	me := ownershipTestInstanceID(0, 0)
+	desc := newOwnershipTestDesc(rand.New(rand.NewSource(ownershipTestSeed)), ownedTestLayout)
+	tenantLimits := &staticTenantLimits{limits: map[string]*validation.Limits{tenant: {MaxLocalSeriesPerUser: 1}}}
+	i := newOwnedScenarioIngester(t, me, "", tenantLimits, &desc, nil)
+	t.Cleanup(i.closeAllTSDB)
+	db, err := i.getOrCreateTSDB(tenant, true)
+	require.NoError(t, err)
+
+	// Stripe 0 holds the owned range; every generated token lies in stripes 1..511.
+	owned := []ring.TokenRange{{Start: 0, End: 1 << ownedStripeShift}}
+	notOwnedTokens := make([]uint32, series)
+	for k := range series {
+		stripe := uint32(1 + k%(ownedStripeCount-1))
+		notOwnedTokens[k] = stripe<<ownedStripeShift | uint32(k/(ownedStripeCount-1))
+	}
+	runWhileProbing := func(t *testing.T, op func(uint32)) {
+		t.Helper()
+		require.NoError(t, db.PreCreation(labels.FromStrings(labels.MetricName, "probe")))
+		var (
+			ready    sync.WaitGroup
+			wWG      sync.WaitGroup
+			rWG      sync.WaitGroup
+			stop     atomic.Bool
+			rejected atomic.Int64
+			start    = make(chan struct{})
+		)
+		ready.Add(readers + writers)
+		for range readers {
+			rWG.Go(func() {
+				// Each goroutine needs its own Labels slice because PreCreation interns strings in place.
+				probe := labels.FromStrings(labels.MetricName, "probe")
+				ready.Done()
+				<-start
+				for !stop.Load() {
+					if err := db.PreCreation(probe); err != nil {
+						rejected.Inc()
+					}
+				}
+			})
+		}
+		for w := range writers {
+			lo, hi := w*series/writers, (w+1)*series/writers
+			wWG.Go(func() {
+				ready.Done()
+				<-start
+				for _, tok := range notOwnedTokens[lo:hi] {
+					op(tok)
+				}
+			})
+		}
+		ready.Wait()
+		close(start)
+		wWG.Wait()
+		stop.Store(true)
+		rWG.Wait()
+		assert.Zero(t, rejected.Load(), "zero owned series exist, so PreCreation must not reject")
+	}
+
+	t.Run("add", func(t *testing.T) {
+		db.ownedSeries = newOwnedSeriesTracker()
+		db.ownedSeries.setRanges(owned)
+		runWhileProbing(t, db.ownedSeries.add)
+		assert.Equal(t, int64(series), db.ownedSeries.total())
+		assert.Zero(t, db.ownedSeries.owned())
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		db.ownedSeries = newOwnedSeriesTracker()
+		db.ownedSeries.setRanges(owned)
+		for _, tok := range notOwnedTokens {
+			db.ownedSeries.add(tok)
+		}
+		runWhileProbing(t, db.ownedSeries.remove)
+		assert.Zero(t, db.ownedSeries.total())
+		assert.Zero(t, db.ownedSeries.owned())
+	})
+}

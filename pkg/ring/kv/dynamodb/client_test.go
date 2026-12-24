@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/go-kit/log"
 	"github.com/gogo/protobuf/proto"
 	"github.com/pkg/errors"
@@ -371,6 +373,57 @@ func Test_UpdateStaleData(t *testing.T) {
 	require.EqualValues(t, c.staleData[key].data, staleData)
 	require.EqualValues(t, c.staleData[key].timestamp, timestamp)
 
+}
+
+func Test_GetInstance(t *testing.T) {
+	equals := func(value string) types.Condition {
+		return types.Condition{
+			ComparisonOperator: types.ComparisonOperatorEq,
+			AttributeValueList: []types.AttributeValue{&types.AttributeValueMemberS{Value: value}},
+		}
+	}
+	var conditions map[string]types.Condition
+	ddbClientMock := &mockDynamodb{
+		query: func(input *dynamodb.QueryInput) (*dynamodb.QueryOutput, error) {
+			conditions = input.KeyConditions
+			return &dynamodb.QueryOutput{}, nil
+		},
+	}
+	// The instrumentation layer and the real Query, down to the DynamoDB API.
+	ddb := dynamodbInstrumentation{
+		kv:         *newDynamodbClientMock("TEST", ddbClientMock, 0),
+		ddbMetrics: newDynamoDbMetrics(prometheus.NewPedanticRegistry()),
+	}
+	codecMock := &CodecMock{}
+	descMock := &DescMock{}
+	c := NewClientMock(ddb, codecMock, TestLogger{}, prometheus.NewPedanticRegistry(), defaultPullTime, defaultBackoff)
+	codecMock.On("DecodeMultiKey").Return(descMock, nil)
+
+	value, err := c.GetInstance(context.TODO(), key, "ing-a")
+
+	require.NoError(t, err)
+	require.EqualValues(t, descMock, value)
+	require.Equal(t, map[string]types.Condition{primaryKey: equals(key), sortKey: equals("ing-a")}, conditions)
+
+	// The read saw one row, so the client keeps neither data nor a time for the whole key.
+	require.Empty(t, c.staleData)
+	require.True(t, c.LastUpdateTime(key).IsZero())
+
+	// A read of the whole key still has no condition on the sort key.
+	_, err = c.Get(context.TODO(), key)
+	require.NoError(t, err)
+	require.Equal(t, map[string]types.Condition{primaryKey: equals(key)}, conditions)
+}
+
+func Test_GetInstance_EmptyInstanceID(t *testing.T) {
+	ddbMock := NewDynamodbClientMock()
+	c := NewClientMock(ddbMock, &CodecMock{}, TestLogger{}, prometheus.NewPedanticRegistry(), defaultPullTime, defaultBackoff)
+
+	// An empty sort key would read every row of the key.
+	_, err := c.GetInstance(context.TODO(), key, "")
+
+	require.Error(t, err)
+	ddbMock.AssertNotCalled(t, "Query")
 }
 
 func Test_DynamodbKVWithTimeout(t *testing.T) {

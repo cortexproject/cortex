@@ -55,6 +55,8 @@ import (
 	"github.com/cortexproject/cortex/pkg/ruler/rulestore"
 	"github.com/cortexproject/cortex/pkg/ruler/rulestore/bucketclient"
 	"github.com/cortexproject/cortex/pkg/util"
+	util_api "github.com/cortexproject/cortex/pkg/util/api"
+	"github.com/cortexproject/cortex/pkg/util/concurrency"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 	"github.com/cortexproject/cortex/pkg/util/services"
 	"github.com/cortexproject/cortex/pkg/util/test"
@@ -2742,6 +2744,64 @@ func TestRuler_ListAllRules(t *testing.T) {
 	expectedResponse, err := yaml.Marshal(gs)
 	require.NoError(t, err)
 	require.YAMLEq(t, string(expectedResponse), string(body))
+}
+
+// listAllUsersRuleStore overrides ListAllUsers. Other methods panic if called.
+type listAllUsersRuleStore struct {
+	rulestore.RuleStore
+	userIDs []string
+	err     error
+}
+
+func (s *listAllUsersRuleStore) ListAllUsers(_ context.Context) ([]string, error) {
+	return s.userIDs, s.err
+}
+
+func TestRuler_ListAllRules_ClientCancellation(t *testing.T) {
+	tests := map[string]struct {
+		store          *listAllUsersRuleStore
+		cancelRequest  bool
+		expectedStatus int
+		expectErrorLog bool
+	}{
+		"list users canceled by the client returns 499 without logging": {
+			store:          &listAllUsersRuleStore{err: fmt.Errorf("unable to list users in rule store bucket: %w", context.Canceled)},
+			expectedStatus: util_api.StatusClientClosedRequest,
+		},
+		"list users failing for another reason returns 500 with error log": {
+			store:          &listAllUsersRuleStore{err: errors.New("bucket unavailable")},
+			expectedStatus: http.StatusInternalServerError,
+			expectErrorLog: true,
+		},
+		"client canceling after the users are listed does not log": {
+			store:          &listAllUsersRuleStore{userIDs: []string{"user-1", "user-2"}},
+			cancelRequest:  true,
+			expectedStatus: http.StatusOK,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			logs := &concurrency.SyncBuffer{}
+			r := &Ruler{store: tc.store, logger: log.NewLogfmtLogger(logs)}
+
+			req := httptest.NewRequest(http.MethodGet, "/ruler/rule_groups", nil)
+			if tc.cancelRequest {
+				ctx, cancel := context.WithCancel(req.Context())
+				cancel()
+				req = req.WithContext(ctx)
+			}
+			w := httptest.NewRecorder()
+			r.ListAllRules(w, req)
+
+			assert.Equal(t, tc.expectedStatus, w.Code)
+			if tc.expectErrorLog {
+				assert.Contains(t, logs.String(), "level=error")
+			} else {
+				assert.Empty(t, logs.String())
+			}
+		})
+	}
 }
 
 type senderFunc func(alerts ...*notifier.Alert)

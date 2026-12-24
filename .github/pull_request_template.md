@@ -14,3 +14,4 @@ Fixes #<issue number>
 - [ ] Documentation added
 - [ ] `CHANGELOG.md` updated - the order of entries should be `[CHANGE]`, `[FEATURE]`, `[ENHANCEMENT]`, `[BUGFIX]`
 - [ ] `docs/configuration/v1-guarantees.md` updated if this PR introduces experimental flags
+- [ ] I did not look at code from AGPL licensed projects to make this PR

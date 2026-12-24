@@ -72,6 +72,11 @@ func (c *Client) Get(ctx context.Context, key string) (any, error) {
 	return c.kv.Get(key, c.codec)
 }
 
+// GetInstance is part of kv.Client interface. Memberlist keeps the value as one entry, so it reads the whole value.
+func (c *Client) GetInstance(ctx context.Context, key, _ string) (any, error) {
+	return c.Get(ctx, key)
+}
+
 // Delete is part of kv.Client interface.
 func (c *Client) Delete(ctx context.Context, key string) error {
 	err := c.awaitKVRunningOrStopping(ctx)

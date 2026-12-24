@@ -25,6 +25,10 @@ func (m mockClient) Get(ctx context.Context, key string) (any, error) {
 	return "", nil
 }
 
+func (m mockClient) GetInstance(ctx context.Context, key, instanceID string) (any, error) {
+	return m.Get(ctx, key)
+}
+
 func (m mockClient) Delete(ctx context.Context, key string) error {
 	return nil
 }

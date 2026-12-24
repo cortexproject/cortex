@@ -1270,7 +1270,7 @@ func TestMultitenantAlertmanager_InitialSyncWithSharding(t *testing.T) {
 			name:          "with an instance already in the ring with ACTIVE state and all tokens",
 			existing:      true,
 			initialState:  ring.ACTIVE,
-			initialTokens: tg.GenerateTokens(ring.NewDesc(), "id1", "", 128, true),
+			initialTokens: tg.GenerateTokens(ring.NewDesc(), "id1", "", 128, true, false),
 		},
 		{
 			name:          "with an instance already in the ring with LEAVING state and all tokens",
@@ -1759,7 +1759,7 @@ func TestMultitenantAlertmanager_RingLifecyclerShouldAutoForgetUnhealthyInstance
 	tg := ring.NewRandomTokenGenerator()
 	require.NoError(t, ringStore.CAS(ctx, RingKey, func(in any) (any, bool, error) {
 		ringDesc := ring.GetOrCreateRingDesc(in)
-		instance := ringDesc.AddIngester(unhealthyInstanceID, "127.0.0.1", "", tg.GenerateTokens(ringDesc, unhealthyInstanceID, "", RingNumTokens, true), ring.ACTIVE, time.Now())
+		instance := ringDesc.AddIngester(unhealthyInstanceID, "127.0.0.1", "", tg.GenerateTokens(ringDesc, unhealthyInstanceID, "", RingNumTokens, true, false), ring.ACTIVE, time.Now())
 		instance.Timestamp = time.Now().Add(-(ringAutoForgetUnhealthyPeriods + 1) * heartbeatTimeout).Unix()
 		ringDesc.Ingesters[unhealthyInstanceID] = instance
 
@@ -2487,6 +2487,7 @@ type mockAlertManagerLimits struct {
 	maxAlertsSizeBytes             int
 	maxSilencesCount               int
 	maxSilencesSizeBytes           int
+	tenantHeaderEnabled            bool
 }
 
 func (m *mockAlertManagerLimits) AlertmanagerMaxConfigSize(tenant string) int {
@@ -2507,6 +2508,10 @@ func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockCIDRNetworks(user str
 
 func (m *mockAlertManagerLimits) AlertmanagerReceiversBlockPrivateAddresses(user string) bool {
 	panic("implement me")
+}
+
+func (m *mockAlertManagerLimits) AlertmanagerReceiversTenantHeaderEnabled(user string) bool {
+	return m.tenantHeaderEnabled
 }
 
 func (m *mockAlertManagerLimits) NotificationRateLimit(_ string, integration string) rate.Limit {

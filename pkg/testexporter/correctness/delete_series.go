@@ -154,7 +154,7 @@ func (d *DeleteSeriesTest) Test(ctx context.Context, client v1.API, selectors st
 	}
 
 	level.Debug(log).Log("start", start.Unix(), "query-start", queryInterval.start.Unix(),
-		"query-end", queryInterval.end.Unix(), "non-deleted-intervals")
+		"query-end", queryInterval.end.Unix(), "non-deleted-intervals", len(nonDeletedIntervals))
 
 	verifyPairsFrom, verifyPairsTo := 0, 0
 	for _, nonDeletedInterval := range nonDeletedIntervals {

@@ -39,6 +39,14 @@ message InstanceDesc {
 	// was already registered before "now". If unknown (0), it should be left as is, and the
 	// code will properly deal with that.
 	int64 registered_timestamp = 8;
+
+	// Unix timestamp (with seconds precision) of when the instance last renewed its tokens,
+	// or 0 if it never did. Only the read path uses it, until the renewal is older than the
+	// lookback period: a shuffle-shard subring with lookback treats the instance like one
+	// registered at that time, so it keeps including the previous owners of its new
+	// tokens' ranges, and includes it for every tenant, because it may still hold data of
+	// tenants whose subring it left.
+	int64 renewed_timestamp = 9;
 }
 
 enum InstanceState {

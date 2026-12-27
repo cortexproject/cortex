@@ -617,7 +617,16 @@ func (a *API) CreateRuleGroup(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		if err := a.ruler.AssertMaxRuleGroups(userID, len(rgs)+1); err != nil {
+		// Updating an existing rule group does not add one, so it must not count against the limit.
+		groupsAfter := len(rgs) + 1
+		for _, existing := range rgs {
+			if existing.Namespace == namespace && existing.Name == rg.Name {
+				groupsAfter = len(rgs)
+				break
+			}
+		}
+
+		if err := a.ruler.AssertMaxRuleGroups(userID, groupsAfter); err != nil {
 			level.Error(logger).Log("msg", "limit validation failure", "err", err.Error(), "user", userID)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

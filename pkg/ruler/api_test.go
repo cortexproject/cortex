@@ -700,6 +700,65 @@ rules:
 	}
 }
 
+func TestRuler_UpdateExistingRuleGroupAtGroupLimit(t *testing.T) {
+	store := newMockRuleStore(make(map[string]rulespb.RuleGroupList), nil)
+	cfg := defaultRulerConfig(t)
+
+	r := newTestRuler(t, cfg, store, nil)
+	defer services.StopAndAwaitTerminated(context.Background(), r) //nolint:errcheck
+
+	r.limits = &ruleLimits{maxRuleGroups: 1, maxRulesPerRuleGroup: 1}
+
+	a := NewAPI(r, r.store, log.NewNopLogger())
+	router := mux.NewRouter()
+	router.Path("/api/v1/rules/{namespace}").Methods(http.MethodPost).HandlerFunc(a.CreateRuleGroup)
+
+	post := func(input string) *httptest.ResponseRecorder {
+		req := requestFor(t, http.MethodPost, "https://localhost:8080/api/v1/rules/namespace", strings.NewReader(input), "user1")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// The tenant has one group, which is the limit.
+	w := post(`
+name: test
+interval: 15s
+rules:
+- record: up_rule
+  expr: up{}
+`)
+	require.Equal(t, http.StatusAccepted, w.Code)
+
+	// Updating that group is allowed.
+	w = post(`
+name: test
+interval: 15s
+rules:
+- record: up_rule
+  expr: up == 1
+`)
+	require.Equal(t, http.StatusAccepted, w.Code, w.Body.String())
+	require.Equal(t, "{\"status\":\"success\"}", w.Body.String())
+
+	// Adding a new group is still rejected.
+	w = post(`
+name: test_second_group
+interval: 15s
+rules:
+- record: up_rule
+  expr: up{}
+`)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "per-user rule groups limit (limit: 1 actual: 2) exceeded\n", w.Body.String())
+
+	// The update was stored.
+	got, err := r.store.ListRuleGroupsForUserAndNamespace(context.Background(), "user1", "namespace")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "up == 1", got[0].Rules[0].Expr)
+}
+
 func TestRuler_DeleteNamespace(t *testing.T) {
 	store := newMockRuleStore(mockRulesNamespaces, nil)
 	cfg := defaultRulerConfig(t)

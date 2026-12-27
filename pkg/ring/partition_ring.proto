@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package ring;
+
+import "gogoproto/gogo.proto";
+import "ring.proto";
+
+option (gogoproto.marshaler_all) = true;
+option (gogoproto.unmarshaler_all) = true;
+
+// PartitionRingDesc is the partition ring, stored under its own KV key and
+// independent of the instance ring in ring.proto. A series maps to exactly one
+// partition, and a partition holds one replica per availability zone.
+message PartitionRingDesc {
+  map<string, PartitionDesc> partitions = 1 [(gogoproto.nullable) = false];
+}
+
+// PartitionDesc describes a single partition: the tokens it owns in the hash
+// ring, and the instances that replicate it.
+//
+// InstanceDesc is reused unchanged from ring.proto.
+message PartitionDesc {
+  PartitionState state = 1;
+
+  // Tokens owned by this partition in the hash ring. Assigned to the partition
+  // rather than to any individual instance, so they survive instance churn.
+  repeated uint32 tokens = 2;
+
+  // Instances replicating this partition, keyed by instance ID. At most one
+  // per availability zone.
+  map<string, InstanceDesc> instances = 3 [(gogoproto.nullable) = false];
+
+  // Unix timestamp (with seconds precision) of when the partition was
+  // registered in the ring. Fixed at registration, so it must not be used as a
+  // merge tiebreak. 0 means unknown.
+  int64 registered_timestamp = 4;
+
+  // Unix timestamp (with seconds precision) of the last state transition.
+  //
+  // This is the merge tiebreak for conflicting partition states, mirroring the
+  // role InstanceDesc.timestamp plays in Desc.Merge, and it is what ages out
+  // DELETED tombstones. It is deliberately NOT a liveness heartbeat: instance
+  // liveness is InstanceDesc.timestamp.
+  int64 state_timestamp = 5;
+}
+
+// PartitionState is the lifecycle state of a partition.
+//
+// Values carry a PARTITION_ prefix because protobuf enum values are siblings of
+// their type, not children of it, so they share the "ring" namespace with the
+// InstanceState values (ACTIVE, READONLY, LEFT) declared in ring.proto.
+enum PartitionState {
+  // Not writable. The zero value, so a default-constructed or partially
+  // deserialized PartitionDesc is never mistaken for a writable partition.
+  // Set on creation and held until one instance per availability zone has
+  // joined.
+  PARTITION_NON_READY = 0;
+
+  // Fully operational: one instance per availability zone has joined.
+  PARTITION_ACTIVE = 1;
+
+  // Scale-down in progress. Serves reads, accepts no new writes.
+  PARTITION_READONLY = 2;
+
+  // Tombstone. Gossip merges are additive, so a removed partition has to be
+  // represented by a state that propagates rather than by deleting the key,
+  // which a peer holding the old entry would simply undo. Mirrors
+  // InstanceState.LEFT. Reaped by age using state_timestamp.
+  PARTITION_DELETED = 3;
+}

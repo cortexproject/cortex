@@ -15,6 +15,11 @@ type TokenFile struct {
 	// survives a restart that removes the instance from the ring. 0 if it never renewed
 	// its tokens.
 	RenewedTimestamp int64 `json:"renewedTimestamp,omitempty"`
+
+	// PartitionID is the partition the instance owns in the partition ring, and is
+	// empty for an instance that owns none, including a file written before this
+	// field existed. A partition ID is never empty: the first one is "p-0".
+	PartitionID string `json:"partitionId,omitempty"`
 }
 
 // StoreToFile stores the tokens in the given directory.

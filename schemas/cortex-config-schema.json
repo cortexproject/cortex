@@ -3896,6 +3896,12 @@
           "type": "string",
           "x-cli-flag": "compactor.enabled-tenants"
         },
+        "global_no_compact_marks_enabled": {
+          "default": false,
+          "description": "[Experimental] When enabled, the compactor finds blocks marked for no compaction by listing the markers global location once per block sync, instead of looking up no-compact-mark.json in the location of every block. No-compact marks stored only inside the block location must be copied to the markers global location before enabling it. -compactor.block-deletion-marks-migration-enabled copies them at compactor startup, and logs 'migrated block deletion marks to the global markers location' for each tenant that it finished.",
+          "type": "boolean",
+          "x-cli-flag": "compactor.global-no-compact-marks-enabled"
+        },
         "meta_sync_concurrency": {
           "default": 20,
           "description": "Number of Go routines to use when syncing block meta files from the long term storage.",

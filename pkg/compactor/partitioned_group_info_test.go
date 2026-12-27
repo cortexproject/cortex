@@ -3,7 +3,9 @@ package compactor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/thanos-io/thanos/pkg/block/metadata"
 
 	"github.com/cortexproject/cortex/pkg/storage/bucket"
+	"github.com/cortexproject/cortex/pkg/storage/tsdb/bucketindex"
 	cortex_testutil "github.com/cortexproject/cortex/pkg/util/testutil"
 )
 
@@ -898,6 +901,91 @@ func TestGetPartitionedGroupStatus(t *testing.T) {
 				require.Contains(t, tcase.expectedResult.VisitMarkersToDelete, visitMarker)
 			}
 		})
+	}
+}
+
+func TestGetPartitionedGroupStatus_CopiesNoCompactMark(t *testing.T) {
+	blockID := ulid.MustNew(1, nil)
+	metaPath := path.Join(blockID.String(), metadata.MetaFilename)
+	markPath := path.Join(blockID.String(), metadata.NoCompactMarkFilename)
+	globalMarkPath := bucketindex.NoCompactMarkFilenameMarkFilepath(blockID)
+	mark := mockNoCompactBlockJSON(blockID.String())
+
+	for name, tcase := range map[string]struct {
+		marked         bool
+		uploadFailures map[string]error
+		wantObjects    map[string][]byte
+		wantUploads    int32
+	}{
+		"mark only in the block location": {
+			marked:      true,
+			wantObjects: map[string][]byte{metaPath: []byte("{}"), markPath: []byte(mark), globalMarkPath: []byte(mark)},
+			wantUploads: 1,
+		},
+		"failed copy": {
+			marked:         true,
+			uploadFailures: map[string]error{globalMarkPath: errors.New("upload failed")},
+			wantObjects:    map[string][]byte{metaPath: []byte("{}"), markPath: []byte(mark)},
+			wantUploads:    1,
+		},
+		"no mark": {
+			wantObjects: map[string][]byte{metaPath: []byte("{}")},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			inmem := objstore.NewInMemBucket()
+			require.NoError(t, inmem.Upload(ctx, metaPath, strings.NewReader("{}")))
+			if tcase.marked {
+				require.NoError(t, inmem.Upload(ctx, markPath, strings.NewReader(mark)))
+			}
+			bkt := &cortex_testutil.MockBucketFailure{Bucket: inmem, UploadFailures: tcase.uploadFailures}
+
+			group := PartitionedGroupInfo{PartitionCount: 1, Partitions: []Partition{{Blocks: []ulid.ULID{blockID}}}, copyNoCompactMarks: true}
+			status := group.getPartitionedGroupStatus(ctx, bucketindex.BucketWithGlobalMarkers(bkt), time.Minute, log.NewNopLogger())
+
+			require.Equal(t, tcase.marked, status.CanDelete)
+			require.Equal(t, tcase.wantObjects, inmem.Objects())
+			// One upload: the mark in the block location is not written again.
+			require.Equal(t, tcase.wantUploads, bkt.UploadCalls.Load())
+		})
+	}
+}
+
+func TestGlobalNoCompactMarksEnabled_CopiesNoCompactMark(t *testing.T) {
+	blockID := ulid.MustNew(1, nil)
+	group := PartitionedGroupInfo{PartitionedGroupID: 1, PartitionCount: 1, Partitions: []Partition{{Blocks: []ulid.ULID{blockID}}}, Version: PartitionedGroupInfoVersion1}
+
+	for name, check := range map[string]func(ctx context.Context, cfg Config, bkt objstore.InstrumentedBucket) error{
+		"cleaner": func(ctx context.Context, cfg Config, bkt objstore.InstrumentedBucket) error {
+			c := &BlocksCleaner{cfg: BlocksCleanerConfig{GlobalNoCompactMarksEnabled: cfg.GlobalNoCompactMarksEnabled}}
+			_, err := c.iterPartitionGroups(ctx, bkt, log.NewNopLogger())
+			return err
+		},
+		"grouper": func(ctx context.Context, cfg Config, bkt objstore.InstrumentedBucket) error {
+			g := &PartitionCompactionGrouper{ctx: ctx, logger: log.NewNopLogger(), bkt: bkt, compactorCfg: cfg}
+			existing := group
+			_, err := g.generatePartitionedGroups(nil, nil, map[uint32]*PartitionedGroupInfo{1: &existing}, nil)
+			return err
+		},
+	} {
+		for _, enabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, enabled=%t", name, enabled), func(t *testing.T) {
+				ctx := context.Background()
+				bkt := objstore.WithNoopInstr(objstore.NewInMemBucket())
+				groupJSON, err := json.Marshal(group)
+				require.NoError(t, err)
+				require.NoError(t, bkt.Upload(ctx, GetPartitionedGroupFile(1), strings.NewReader(string(groupJSON))))
+				require.NoError(t, bkt.Upload(ctx, path.Join(blockID.String(), metadata.MetaFilename), strings.NewReader("{}")))
+				require.NoError(t, bkt.Upload(ctx, path.Join(blockID.String(), metadata.NoCompactMarkFilename), strings.NewReader(mockNoCompactBlockJSON(blockID.String()))))
+
+				require.NoError(t, check(ctx, Config{GlobalNoCompactMarksEnabled: enabled}, bkt))
+
+				copied, err := bkt.Exists(ctx, bucketindex.NoCompactMarkFilenameMarkFilepath(blockID))
+				require.NoError(t, err)
+				require.Equal(t, enabled, copied)
+			})
+		}
 	}
 }
 

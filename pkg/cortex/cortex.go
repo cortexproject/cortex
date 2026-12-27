@@ -75,6 +75,7 @@ var (
 	errInvalidHTTPPrefix                          = errors.New("HTTP prefix should be empty or start with /")
 	errRulerFederatedRulesRequireTenantFederation = errors.New("-ruler.enable-federated-rules requires -tenant-federation.enabled")
 	errTimeoutClassificationRequiresQueryStats    = errors.New("timeout classification requires query stats to be enabled (frontend.query-stats-enabled)")
+	errPartitionRingRequiresShardByAllLabels      = errors.New("the partition ring (ingester.partition-ring.enabled) requires distributor.shard-by-all-labels: a query by metric name asks only the partition that owns the key, but a write walks on to the next ACTIVE partition when the owner isn't taking writes, so the query would miss the series")
 )
 
 // The design pattern for Cortex is a series of config objects, which are
@@ -357,6 +358,10 @@ func (c *Config) Validate(log log.Logger) error {
 		return errors.Wrap(err, "invalid ingester config")
 	}
 
+	if c.Ingester.PartitionRing.Enabled && !c.Distributor.ShardByAllLabels {
+		return errPartitionRingRequiresShardByAllLabels
+	}
+
 	if err := c.Tracing.Validate(); err != nil {
 		return errors.Wrap(err, "invalid tracing config")
 	}
@@ -512,7 +517,7 @@ type Cortex struct {
 
 	API                      *api.API
 	Server                   *server.Server
-	Ring                     *ring.Ring
+	Ring                     ring.ReadRing
 	TenantLimits             validation.TenantLimits
 	OverridesConfig          *validation.Overrides
 	Overrides                *overrides.API

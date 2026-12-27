@@ -243,7 +243,7 @@ func hashIntervals(intervals []tokenInterval) uint64 {
 }
 
 func (i *Ingester) ownedSeriesTrackingEnabled() bool {
-	return i.cfg.OwnedSeriesLimitEnabled && i.cfg.UseRingOwnershipForLimits && i.cfg.DistributorShardByAllLabels
+	return i.cfg.OwnedSeriesLimitEnabled && i.cfg.UseRingOwnershipForLimits && i.cfg.DistributorShardByAllLabels && !i.cfg.PartitionRing.Enabled
 }
 
 // setOwnedRanges updates the tenant's tracker and returns its owned series.

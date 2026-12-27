@@ -3,14 +3,19 @@ package cortex
 import (
 	"context"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-kit/log"
 	"github.com/gorilla/mux"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/promql/parser"
 	prom_storage "github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/assert"
@@ -19,7 +24,11 @@ import (
 
 	"github.com/cortexproject/cortex/pkg/configs"
 	"github.com/cortexproject/cortex/pkg/cortexpb"
+	"github.com/cortexproject/cortex/pkg/ingester"
+	"github.com/cortexproject/cortex/pkg/ring"
+	"github.com/cortexproject/cortex/pkg/ring/kv/consul"
 	"github.com/cortexproject/cortex/pkg/util/flagext"
+	"github.com/cortexproject/cortex/pkg/util/services"
 )
 
 func changeTargetConfig(c *Config) {
@@ -163,6 +172,178 @@ func TestCortex_InitRulerStorage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCortex_InitRing tests the flag picks the ring the distributor and querier
+// read, and that either ring gets a status page on the same routes.
+func TestCortex_InitRing(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		partitionRing bool
+		expectedRing  any
+		// expectedRingRoutes are the status page routes, as "<methods> <path>".
+		expectedRingRoutes []string
+	}{
+		{
+			name:               "the instance ring is the default",
+			partitionRing:      false,
+			expectedRing:       &ring.Ring{},
+			expectedRingRoutes: []string{"GET,POST /ingester/ring", "GET,POST /ring"},
+		},
+		{
+			name:          "the partition ring is used when enabled",
+			partitionRing: true,
+			expectedRing:  &ring.PartitionRing{},
+			expectedRingRoutes: []string{
+				"GET /ingester/ring", "GET /ring",
+				"POST /ingester/ring", "POST /ring",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The ring registers its metrics on the default registerer.
+			prepareGlobalMetricsRegistry(t)
+
+			store, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
+			t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+			cfg := newDefaultConfig()
+			cfg.Ingester.PartitionRing.Enabled = tc.partitionRing
+			cfg.Ingester.LifecyclerConfig.RingConfig.KVStore.Mock = store
+
+			cortex := &Cortex{
+				Server: &server.Server{HTTP: mux.NewRouter()},
+				Cfg:    *cfg,
+			}
+			_, err := cortex.initAPI()
+			require.NoError(t, err)
+
+			service, err := cortex.initRing()
+			require.NoError(t, err)
+			assert.IsType(t, tc.expectedRing, cortex.Ring)
+			assert.Same(t, cortex.Ring, service)
+			assert.Equal(t, tc.expectedRingRoutes, ringRoutes(t, cortex.Server.HTTP))
+		})
+	}
+}
+
+// TestCortex_InitRingReadsThePartitionRingKey tests the partition ring reads the
+// key the ingester's partition lifecycler writes.
+func TestCortex_InitRingReadsThePartitionRingKey(t *testing.T) {
+	const instanceID = "ingester-a"
+
+	prepareGlobalMetricsRegistry(t)
+
+	store, closer := consul.NewInMemoryClient(ring.GetPartitionRingCodec(), log.NewNopLogger(), nil)
+	t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+
+	desc := ring.NewPartitionRingDesc()
+	desc.Partitions[ring.FormatPartitionID(0)] = ring.PartitionDesc{
+		State:     ring.PARTITION_ACTIVE,
+		Tokens:    []uint32{1},
+		Instances: map[string]ring.InstanceDesc{instanceID: {Addr: instanceID, Zone: "zone-a", State: ring.ACTIVE, Timestamp: time.Now().Unix()}},
+	}
+	require.NoError(t, store.CAS(context.Background(), ingester.PartitionRingKey, func(any) (any, bool, error) {
+		return desc, true, nil
+	}))
+
+	cfg := newDefaultConfig()
+	cfg.Ingester.PartitionRing.Enabled = true
+	cfg.Ingester.LifecyclerConfig.RingConfig.KVStore.Mock = store
+
+	cortex := &Cortex{Server: &server.Server{HTTP: mux.NewRouter()}, Cfg: *cfg}
+	_, err := cortex.initAPI()
+	require.NoError(t, err)
+
+	service, err := cortex.initRing()
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), service))
+	t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), service) })
+
+	assert.True(t, cortex.Ring.HasInstance(instanceID))
+}
+
+// TestCortex_InitRingGivesThePartitionRingsWritesAClientOfTheirOwn tests the
+// page's write handler is not given the ring's KV client.
+func TestCortex_InitRingGivesThePartitionRingsWritesAClientOfTheirOwn(t *testing.T) {
+	prepareGlobalMetricsRegistry(t)
+
+	cfg := newDefaultConfig()
+	cfg.Ingester.PartitionRing.Enabled = true
+	// A backend the KV client factory builds a new client for, not the mock the other tests share.
+	cfg.Ingester.LifecyclerConfig.RingConfig.KVStore.Store = "mock"
+
+	cortex := &Cortex{Server: &server.Server{HTTP: mux.NewRouter()}, Cfg: *cfg}
+	_, err := cortex.initAPI()
+	require.NoError(t, err)
+
+	_, err = cortex.initRing()
+	require.NoError(t, err)
+
+	// One read per client, because a client reports nothing until it has served a
+	// request. The ring is read rather than started, because the mock's value will not decode.
+	partitionRing, ok := cortex.Ring.(*ring.PartitionRing)
+	require.True(t, ok)
+	_, err = partitionRing.KVClient.Get(context.Background(), ingester.PartitionRingKey)
+	require.NoError(t, err)
+
+	// A POST the write handler reads the ring for, through its own client.
+	rec := httptest.NewRecorder()
+	cortex.Server.HTTP.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/ingester/ring?forget=ingester-a", nil))
+	require.Equal(t, http.StatusFound, rec.Code, rec.Body.String())
+
+	assert.Equal(t, []string{"ingester-partition-ring", "ingester-partition-ring-admin"}, kvClientNames(t))
+}
+
+// kvClientNames returns the kv_name labels on the KV request metrics gathered
+// from the default registry, one per client that has made a request.
+func kvClientNames(t *testing.T) []string {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var names []string
+	for _, family := range families {
+		if family.GetName() != "cortex_kv_request_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "kv_name" {
+					names = append(names, label.GetValue())
+				}
+			}
+		}
+	}
+
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// ringRoutes returns the ingester ring status page routes, as "<methods> <path>".
+func ringRoutes(t *testing.T, router *mux.Router) []string {
+	t.Helper()
+
+	var routes []string
+	require.NoError(t, router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		path, err := route.GetPathTemplate()
+		if err != nil {
+			return err
+		}
+		if path != "/ingester/ring" && path != "/ring" {
+			return nil
+		}
+
+		methods, err := route.GetMethods()
+		if err != nil {
+			return err
+		}
+		routes = append(routes, strings.Join(methods, ",")+" "+path)
+		return nil
+	}))
+	slices.Sort(routes)
+	return routes
 }
 
 type myPusher struct{}

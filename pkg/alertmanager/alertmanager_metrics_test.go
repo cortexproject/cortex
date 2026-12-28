@@ -24,6 +24,45 @@ var integrations = []string{
 }
 var reason = "clientError"
 
+func TestAlertmanagerHTTPMetrics(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	metrics := newAlertmanagerMetrics()
+	reg.MustRegister(metrics)
+
+	addTenant := func(user string) *prometheus.HistogramVec {
+		tenantReg := prometheus.NewRegistry()
+		duration := promauto.With(tenantReg).NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "alertmanager_http_request_duration_seconds",
+			Help:    "Histogram of latencies for HTTP requests.",
+			Buckets: []float64{1},
+		}, []string{"handler", "method", "code"})
+		metrics.addUserRegistry(user, tenantReg)
+		return duration
+	}
+	first, second := addTenant("first"), addTenant("second")
+	first.WithLabelValues("/api/v2/alerts", "post", "200").Observe(0.5)
+	second.WithLabelValues("/api/v2/alerts", "post", "200").Observe(2)
+	second.WithLabelValues("/api/v2/silences", "post", "200").Observe(1)
+
+	const expected = `
+		# HELP cortex_alertmanager_http_request_duration_seconds Histogram of latencies for Alertmanager HTTP requests.
+		# TYPE cortex_alertmanager_http_request_duration_seconds histogram
+		cortex_alertmanager_http_request_duration_seconds_bucket{code="200",handler="/api/v2/alerts",method="post",le="1"} 1
+		cortex_alertmanager_http_request_duration_seconds_bucket{code="200",handler="/api/v2/alerts",method="post",le="+Inf"} 2
+		cortex_alertmanager_http_request_duration_seconds_sum{code="200",handler="/api/v2/alerts",method="post"} 2.5
+		cortex_alertmanager_http_request_duration_seconds_count{code="200",handler="/api/v2/alerts",method="post"} 2
+		cortex_alertmanager_http_request_duration_seconds_bucket{code="200",handler="/api/v2/silences",method="post",le="1"} 1
+		cortex_alertmanager_http_request_duration_seconds_bucket{code="200",handler="/api/v2/silences",method="post",le="+Inf"} 1
+		cortex_alertmanager_http_request_duration_seconds_sum{code="200",handler="/api/v2/silences",method="post"} 1
+		cortex_alertmanager_http_request_duration_seconds_count{code="200",handler="/api/v2/silences",method="post"} 1
+	`
+	const name = "cortex_alertmanager_http_request_duration_seconds"
+	require.NoError(t, testutil.GatherAndCompare(reg, bytes.NewBufferString(expected), name))
+
+	metrics.removeUserRegistry("first")
+	require.NoError(t, testutil.GatherAndCompare(reg, bytes.NewBufferString(expected), name))
+}
+
 func TestAlertmanagerMetricsStore(t *testing.T) {
 	mainReg := prometheus.NewPedanticRegistry()
 

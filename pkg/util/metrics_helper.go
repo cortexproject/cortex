@@ -469,9 +469,10 @@ func (s *SummaryData) Metric(desc *prometheus.Desc, labelValues ...string) prome
 
 // HistogramData keeps data required to build histogram Metric.
 //
-// For native histograms, the Schema and ZeroThreshold are set from the first
-// native histogram encountered. All aggregated histograms should use the same
-// schema, as bucket indices have different meanings across different schemas.
+// For native histograms, the ZeroThreshold is set from the first native histogram
+// encountered, so all aggregated histograms should use the same one. The schema can
+// differ between them: Schema is the lowest one encountered, and the buckets of the
+// other histograms are converted to it.
 type HistogramData struct {
 	sampleCount uint64
 	sampleSum   float64

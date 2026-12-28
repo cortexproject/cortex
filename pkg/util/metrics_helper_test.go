@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"testing"
@@ -1600,5 +1601,88 @@ func TestMergeHistogram(t *testing.T) {
 			mergeHistogram(tt.m1, tt.m2)
 			tt.validate(t, tt.m1.Histogram)
 		})
+	}
+}
+
+func TestMergeNativeHistogramsWithDifferentSchemas(t *testing.T) {
+	const (
+		// Bucket factors for which client_golang picks schema 3 and 2.
+		schema3Factor = 1.1
+		schema2Factor = 1.2
+	)
+
+	newHistogram := func(bucketFactor float64, maxBuckets uint32, observations ...float64) *dto.Metric {
+		h := prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:                           "test_histogram",
+			Buckets:                        prometheus.DefBuckets,
+			NativeHistogramBucketFactor:    bucketFactor,
+			NativeHistogramMaxBucketNumber: maxBuckets,
+		})
+		for _, v := range observations {
+			h.Observe(v)
+		}
+		m := &dto.Metric{}
+		require.NoError(t, h.Write(m))
+		return m
+	}
+
+	toMetric := func(hd *HistogramData) *dto.Metric {
+		m := &dto.Metric{}
+		require.NoError(t, hd.Metric(prometheus.NewDesc("test_histogram", "", nil, nil)).Write(m))
+		return m
+	}
+
+	narrow := []float64{-0.003, -0.002, 0, 0.001, 0.001, 0.0011, 0.0015, 0.002, 1, 1.05}
+	var wide []float64
+	for v := 0.00005; v < 2; v *= 1.08 {
+		wide = append(wide, v, -v)
+	}
+
+	// The merged histogram must be the same as a single histogram observing everything with the lower schema.
+	expected := newHistogram(schema2Factor, 0, slices.Concat(narrow, wide)...).Histogram
+	require.Equal(t, int32(2), expected.GetSchema())
+
+	merges := map[string]func(m1, m2 *dto.Metric) *dto.Metric{
+		"AddHistogram": func(m1, m2 *dto.Metric) *dto.Metric {
+			hd := &HistogramData{}
+			hd.AddHistogram(m1.Histogram)
+			hd.AddHistogram(m2.Histogram)
+			return toMetric(hd)
+		},
+		"AddHistogramData": func(m1, m2 *dto.Metric) *dto.Metric {
+			hd1, hd2 := &HistogramData{}, HistogramData{}
+			hd1.AddHistogram(m1.Histogram)
+			hd2.AddHistogram(m2.Histogram)
+			hd1.AddHistogramData(hd2)
+			return toMetric(hd1)
+		},
+		"mergeHistogram": func(m1, m2 *dto.Metric) *dto.Metric {
+			mergeHistogram(m1, m2)
+			return m1
+		},
+	}
+
+	for name, merge := range merges {
+		for _, lowerSchemaFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, lower schema first: %t", name, lowerSchemaFirst), func(t *testing.T) {
+				m1 := newHistogram(schema3Factor, 200, narrow...) // only 10 buckets, schema 3
+				m2 := newHistogram(schema3Factor, 200, wide...)   // exceeds 200 buckets
+				require.Equal(t, int32(3), m1.Histogram.GetSchema())
+				require.Equal(t, int32(2), m2.Histogram.GetSchema(), "the bucket limit should have lowered the schema")
+				if lowerSchemaFirst {
+					m1, m2 = m2, m1
+				}
+
+				actual := merge(m1, m2).Histogram
+				require.Equal(t, expected.GetSchema(), actual.GetSchema())
+				require.Equal(t, expected.GetZeroCount(), actual.GetZeroCount())
+				require.Equal(t, expected.GetPositiveSpan(), actual.GetPositiveSpan())
+				require.Equal(t, expected.GetPositiveDelta(), actual.GetPositiveDelta())
+				require.Equal(t, expected.GetNegativeSpan(), actual.GetNegativeSpan())
+				require.Equal(t, expected.GetNegativeDelta(), actual.GetNegativeDelta())
+				require.Equal(t, expected.GetSampleCount(), actual.GetSampleCount())
+				require.InDelta(t, expected.GetSampleSum(), actual.GetSampleSum(), 1e-9)
+			})
+		}
 	}
 }

@@ -839,15 +839,17 @@ func TestRuler_RulerGroupLimits(t *testing.T) {
 	a := NewAPI(r, r.store, log.NewNopLogger())
 
 	tc := []struct {
-		name   string
-		input  string
-		output string
-		err    error
-		status int
+		name      string
+		namespace string
+		input     string
+		output    string
+		err       error
+		status    int
 	}{
 		{
-			name:   "when pushing the first group within bounds of the limit",
-			status: 202,
+			name:      "when pushing the first group within bounds of the limit",
+			namespace: "namespace",
+			status:    202,
 			input: `
 name: test_first_group_will_succeed
 interval: 15s
@@ -858,10 +860,37 @@ rules:
 			output: "{\"status\":\"success\"}",
 		},
 		{
-			name:   "when exceeding the rule group limit after sending the first group",
-			status: 400,
+			name:      "when exceeding the rule group limit after sending the first group",
+			namespace: "namespace",
+			status:    400,
 			input: `
 name: test_second_group_will_fail
+interval: 15s
+rules:
+- record: up_rule
+  expr: up{}
+`,
+			output: "per-user rule groups limit (limit: 1 actual: 2) exceeded\n",
+		},
+		{
+			name:      "when updating an existing group while at the limit",
+			namespace: "namespace",
+			status:    202,
+			input: `
+name: test_first_group_will_succeed
+interval: 30s
+rules:
+- record: up_rule
+  expr: up{}
+`,
+			output: "{\"status\":\"success\"}",
+		},
+		{
+			name:      "when exceeding the rule group limit with an existing group name in another namespace",
+			namespace: "namespace2",
+			status:    400,
+			input: `
+name: test_first_group_will_succeed
 interval: 15s
 rules:
 - record: up_rule
@@ -878,7 +907,7 @@ rules:
 	for _, tt := range tc {
 		t.Run(tt.name, func(t *testing.T) {
 			// POST
-			req := requestFor(t, http.MethodPost, "https://localhost:8080/api/v1/rules/namespace", strings.NewReader(tt.input), "user1")
+			req := requestFor(t, http.MethodPost, "https://localhost:8080/api/v1/rules/"+tt.namespace, strings.NewReader(tt.input), "user1")
 			w := httptest.NewRecorder()
 
 			router.ServeHTTP(w, req)

@@ -6,6 +6,7 @@ import (
 	io "io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -617,10 +618,16 @@ func (a *API) CreateRuleGroup(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		if err := a.ruler.AssertMaxRuleGroups(userID, len(rgs)+1); err != nil {
-			level.Error(logger).Log("msg", "limit validation failure", "err", err.Error(), "user", userID)
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
+		// Updating an existing rule group doesn't increase the number of rule groups.
+		exists := slices.ContainsFunc(rgs, func(g *rulespb.RuleGroupDesc) bool {
+			return g.Namespace == namespace && g.Name == rg.Name
+		})
+		if !exists {
+			if err := a.ruler.AssertMaxRuleGroups(userID, len(rgs)+1); err != nil {
+				level.Error(logger).Log("msg", "limit validation failure", "err", err.Error(), "user", userID)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 		}
 	}
 

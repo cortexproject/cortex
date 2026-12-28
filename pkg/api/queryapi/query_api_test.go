@@ -150,6 +150,12 @@ func Test_CustomAPI(t *testing.T) {
 			expectedBody: "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"timeout\\\"; cannot parse \\\"dummy\\\" to a valid duration\"}",
 		},
 		{
+			name:         "[Range Query] NaN timeout",
+			path:         "/api/v1/query_range?end=1536673680&query=test&start=1536673665&step=5&timeout=NaN",
+			expectedCode: http.StatusBadRequest,
+			expectedBody: "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"invalid parameter \\\"timeout\\\"; cannot parse \\\"NaN\\\" to a valid duration\"}",
+		},
+		{
 			name:         "[Range Query] normal case",
 			path:         "/api/v1/query_range?end=1536673680&query=test&start=1536673665&step=5",
 			expectedCode: http.StatusOK,
@@ -166,6 +172,12 @@ func Test_CustomAPI(t *testing.T) {
 			path:         "/api/v1/query?lookback_delta=dummy",
 			expectedCode: http.StatusBadRequest,
 			expectedBody: "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"error parsing lookback delta duration: rpc error: code = Code(400) desc = cannot parse \\\"dummy\\\" to a valid duration\"}",
+		},
+		{
+			name:         "[Instant Query] NaN lookback delta",
+			path:         "/api/v1/query?query=test&time=1536673670&lookback_delta=NaN",
+			expectedCode: http.StatusBadRequest,
+			expectedBody: "{\"status\":\"error\",\"errorType\":\"bad_data\",\"error\":\"error parsing lookback delta duration: rpc error: code = Code(400) desc = cannot parse \\\"NaN\\\" to a valid duration\"}",
 		},
 		{
 			name:         "[Instant Query] invalid timeout",

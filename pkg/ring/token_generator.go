@@ -19,6 +19,11 @@ const (
 	minimizeSpreadTokenStrategy        = "minimize-spread"
 	minimizeSpreadOrdinalTokenStrategy = "minimize-spread-ordinal"
 	randomTokenStrategy                = "random"
+
+	// zoneStride is the distance between two tokens that a zone may take, see zoneOffset. It is small against
+	// the distance between two tokens that a zone has (8,192 with 1,024 instances of 512 tokens), so the
+	// spread stays even.
+	zoneStride = 256
 )
 
 var (
@@ -35,7 +40,8 @@ type TokenGenerator interface {
 
 type RandomTokenGenerator struct {
 	// seedFromID makes the tokens of an instance a function of its ID and the tokens in the ring, so
-	// every instance works out the same tokens for it. A renewal (ignoreReadOnly) stays random.
+	// every instance works out the same tokens for it. A renewal (ignoreReadOnly) stays random. Both take
+	// only tokens of the zone, see zoneOffset.
 	seedFromID bool
 }
 
@@ -43,7 +49,7 @@ func NewRandomTokenGenerator() TokenGenerator {
 	return &RandomTokenGenerator{}
 }
 
-func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numTokens int, _ bool, ignoreReadOnly bool) []uint32 {
+func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, zone string, numTokens int, _ bool, ignoreReadOnly bool) []uint32 {
 	if numTokens <= 0 {
 		return []uint32{}
 	}
@@ -62,9 +68,15 @@ func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numToken
 		used[v] = true
 	}
 
+	stride, offset := uint32(1), uint32(0)
+	if g.seedFromID {
+		stride, offset = zoneStride, zoneOffset(zone)
+	}
+
 	tokens := make([]uint32, 0, numTokens)
 	for i := 0; i < numTokens; {
 		candidate := r.Uint32()
+		candidate -= (candidate - offset) % stride
 		if used[candidate] {
 			continue
 		}
@@ -77,6 +89,17 @@ func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numToken
 	slices.Sort(tokens)
 
 	return tokens
+}
+
+// zoneOffset returns the offset of a zone. An instance that joins with the ordinal strategy takes only every
+// zoneStride-th token, from the offset of its zone. Instances of two zones that join at the same time do not
+// see each other, and with different offsets they still cannot take the same token. Names of the same length
+// that differ in one character, such as us-east-1a and us-east-1b, always have different offsets. Two other
+// names have the same one in about 1 of zoneStride cases, and their zones can then share tokens and be uneven.
+func zoneOffset(zone string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(zone))
+	return h.Sum32() % zoneStride
 }
 
 type MinimizeSpreadTokenGenerator struct {
@@ -99,7 +122,8 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 // lower ordinals only. The tokens of an instance then do not depend on when it joins, and every instance
 // works out the same tokens for it. The instances can join at the same time and in any order, and they
 // get the tokens that they would get by joining one after the other in the order of the ordinals.
-// Taking tokens costs one generation for each lower ordinal without tokens.
+// Taking tokens costs one generation for each lower ordinal without tokens. Each zone takes tokens of its
+// own, so instances of different zones can join at the same time too, see zoneOffset.
 //
 // This needs three things. The instances of a zone differ only in the ordinal, and the ordinals start at
 // 0 and have no gaps: the others leave room for a lower ordinal that never joins. They all use this
@@ -250,6 +274,11 @@ func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone strin
 
 	heap.Init(distancesHeap)
 
+	offset := uint32(0)
+	if g.byOrdinal {
+		offset = zoneOffset(zone)
+	}
+
 	expectedOwnership := float64(1) / (float64(len(tokensPerInstanceWithDistance) + 1))
 	expectedOwnershipDistance := int64(expectedOwnership * maxTokenValue)
 
@@ -287,9 +316,17 @@ func (g *MinimizeSpreadTokenGenerator) generateTokens(ring *Desc, id, zone strin
 			newToken = uint32(int64(tokenToSplit.prev) + expectedDistanceStep)
 		}
 
+		// With byOrdinal, move down to a token of the zone. A smaller step has no room for that: an instance
+		// that renews a few tokens can be that close to its share.
+		stride := uint32(1)
+		if g.byOrdinal && expectedDistanceStep >= zoneStride {
+			stride = zoneStride
+			newToken -= (newToken - offset) % stride
+		}
+
 		// If we hit a token we don't expect (e.g. readonly ingester), find the next available slot
 		for _, taken := usedTokens[newToken]; taken && newToken != tokenToSplit.token; _, taken = usedTokens[newToken] {
-			newToken++
+			newToken += stride
 		}
 
 		if _, ok := usedTokens[newToken]; !ok {

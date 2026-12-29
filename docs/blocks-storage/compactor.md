@@ -386,9 +386,6 @@ compactor:
   # instead of looking up no-compact-mark.json in the location of every block.
   # No-compact marks stored only inside the block location must be copied to the
   # markers global location before enabling it.
-  # -compactor.block-deletion-marks-migration-enabled copies them at compactor
-  # startup, and logs 'migrated block deletion marks to the global markers
-  # location' for each tenant that it finished.
   # CLI flag: -compactor.global-no-compact-marks-enabled
   [global_no_compact_marks_enabled: <boolean> | default = false]
 ```

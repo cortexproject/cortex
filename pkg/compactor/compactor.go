@@ -368,7 +368,7 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 	f.BoolVar(&cfg.AcceptMalformedIndex, "compactor.accept-malformed-index", false, "When enabled, index verification will ignore out of order label names.")
 	f.BoolVar(&cfg.CachingBucketEnabled, "compactor.caching-bucket-enabled", false, "When enabled, caching bucket will be used for compactor, except cleaner service, which serves as the source of truth for block status")
 	f.BoolVar(&cfg.CleanerCachingBucketEnabled, "compactor.cleaner-caching-bucket-enabled", false, "When enabled, caching bucket will be used for cleaner")
-	f.BoolVar(&cfg.GlobalNoCompactMarksEnabled, "compactor.global-no-compact-marks-enabled", false, "[Experimental] When enabled, the compactor finds blocks marked for no compaction by listing the markers global location once per block sync, instead of looking up no-compact-mark.json in the location of every block. No-compact marks stored only inside the block location must be copied to the markers global location before enabling it. -compactor.block-deletion-marks-migration-enabled copies them at compactor startup, and logs 'migrated block deletion marks to the global markers location' for each tenant that it finished.")
+	f.BoolVar(&cfg.GlobalNoCompactMarksEnabled, "compactor.global-no-compact-marks-enabled", false, "[Experimental] When enabled, the compactor finds blocks marked for no compaction by listing the markers global location once per block sync, instead of looking up no-compact-mark.json in the location of every block. No-compact marks stored only inside the block location must be copied to the markers global location before enabling it.")
 
 	f.DurationVar(&cfg.ShardingPlannerDelay, "compactor.sharding-planner-delay", 10*time.Second, "How long shuffle sharding planner would wait before running planning code. This delay would prevent double compaction when two compactors claimed same partition in grouper at same time.")
 }
@@ -807,7 +807,6 @@ func (c *Compactor) starting(ctx context.Context) (err error) {
 		TenantCleanupDelay:                 c.compactorCfg.TenantCleanupDelay,
 		ShardingStrategy:                   c.compactorCfg.ShardingStrategy,
 		CompactionStrategy:                 c.compactorCfg.CompactionStrategy,
-		GlobalNoCompactMarksEnabled:        c.compactorCfg.GlobalNoCompactMarksEnabled,
 		BlockRanges:                        c.compactorCfg.BlockRanges.ToMilliseconds(),
 	}, cleanerBucketClient, cleanerUsersScanner, c.compactorCfg.CompactionVisitMarkerTimeout, c.limits, c.parentLogger, cleanerRingLifecyclerID, c.registerer, c.compactorCfg.CleanerVisitMarkerTimeout, c.compactorCfg.CleanerVisitMarkerFileUpdateInterval,
 		c.compactorMetrics.syncerBlocksMarkedForDeletion, c.compactorMetrics.remainingPlannedCompactions)

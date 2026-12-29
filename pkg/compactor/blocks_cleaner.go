@@ -47,7 +47,6 @@ type BlocksCleanerConfig struct {
 	TenantCleanupDelay                 time.Duration // Delay before removing tenant deletion mark and "debug".
 	ShardingStrategy                   string
 	CompactionStrategy                 string
-	GlobalNoCompactMarksEnabled        bool
 	BlockRanges                        []int64
 }
 
@@ -987,7 +986,6 @@ func (c *BlocksCleaner) iterPartitionGroups(ctx context.Context, userBucket objs
 		}
 
 		partitionedGroupLogger := log.With(userLogger, "partitioned_group_id", partitionedGroupInfo.PartitionedGroupID, "partitioned_group_creation_time", partitionedGroupInfo.CreationTimeString())
-		partitionedGroupInfo.copyNoCompactMarks = c.cfg.GlobalNoCompactMarksEnabled
 		status := partitionedGroupInfo.getPartitionedGroupStatus(ctx, userBucket, c.compactionVisitMarkerTimeout, userLogger)
 		level.Debug(partitionedGroupLogger).Log("msg", "got partitioned group status", "partitioned_group_status", status.String())
 		existentPartitionedGroupInfo[partitionedGroupInfo] = struct {

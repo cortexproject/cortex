@@ -20,7 +20,6 @@ import (
 	"github.com/thanos-io/thanos/pkg/block/metadata"
 	"go.uber.org/atomic"
 
-	"github.com/cortexproject/cortex/pkg/storage/tsdb/bucketindex"
 	"github.com/cortexproject/cortex/pkg/util/concurrency"
 	"github.com/cortexproject/cortex/pkg/util/runutil"
 )
@@ -72,9 +71,6 @@ type PartitionedGroupInfo struct {
 	CreationTime       int64       `json:"creationTime"`
 	// Version of the file.
 	Version int `json:"version"`
-
-	// copyNoCompactMarks copies a no-compact mark found in the block location to the global markers location.
-	copyNoCompactMarks bool
 }
 
 func (p *PartitionedGroupInfo) rangeStartTime() time.Time {
@@ -239,24 +235,7 @@ func (p *PartitionedGroupInfo) isBlockNoCompact(ctx context.Context, userBucket 
 		level.Warn(partitionedGroupLogger).Log("msg", "unable to get stats of no-compact-mark.json for block", "block", blockID.String())
 		return false
 	}
-	if noCompactMarkerExists && p.copyNoCompactMarks {
-		if err := copyNoCompactMarkToGlobalLocation(ctx, userBucket, blockID); err != nil {
-			level.Warn(partitionedGroupLogger).Log("msg", "unable to copy no-compact-mark.json to the global markers location", "block", blockID.String(), "err", err)
-		}
-	}
 	return noCompactMarkerExists
-}
-
-// copyNoCompactMarkToGlobalLocation stores the no-compact mark of a block in the global markers location,
-// where globalNoCompactMarkFilter looks for it. Tools other than Cortex may write it only in the block location.
-func copyNoCompactMarkToGlobalLocation(ctx context.Context, userBucket objstore.Bucket, blockID ulid.ULID) error {
-	r, err := userBucket.Get(ctx, path.Join(blockID.String(), metadata.NoCompactMarkFilename))
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	return userBucket.Upload(ctx, bucketindex.NoCompactMarkFilenameMarkFilepath(blockID), r)
 }
 
 func (p *PartitionedGroupInfo) markAllBlocksForDeletion(ctx context.Context, userBucket objstore.InstrumentedBucket, userLogger log.Logger, blocksMarkedForDeletion *prometheus.CounterVec, userID string) (int, error) {

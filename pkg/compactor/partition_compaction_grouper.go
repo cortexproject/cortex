@@ -352,7 +352,6 @@ func (g *PartitionCompactionGrouper) sortBlockGroups(groups []blocksGroupWithPar
 func (g *PartitionCompactionGrouper) generatePartitionedGroups(blocks map[ulid.ULID]*metadata.Meta, groups []blocksGroupWithPartition, existingPartitionedGroups map[uint32]*PartitionedGroupInfo, timeRanges []int64) ([]*PartitionedGroupInfo, error) {
 	var allPartitionedGroup []*PartitionedGroupInfo
 	for _, partitionedGroup := range existingPartitionedGroups {
-		partitionedGroup.copyNoCompactMarks = g.compactorCfg.GlobalNoCompactMarksEnabled
 		status := partitionedGroup.getPartitionedGroupStatus(g.ctx, g.bkt, g.partitionVisitMarkerTimeout, g.logger)
 		if !status.IsCompleted {
 			allPartitionedGroup = append(allPartitionedGroup, partitionedGroup)

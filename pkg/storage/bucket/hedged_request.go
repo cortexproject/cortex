@@ -3,13 +3,15 @@ package bucket
 import (
 	"errors"
 	"flag"
+	"math"
 	"net/http"
 
 	"github.com/thanos-io/thanos/pkg/exthttp"
 )
 
 var (
-	errInvalidQuantile = errors.New("invalid hedged request quantile, it must be between 0 and 1")
+	errInvalidQuantile    = errors.New("invalid hedged request quantile, it must be between 0 and 1")
+	errInvalidMaxRequests = errors.New("invalid hedged request max requests, it must be greater than 0 when hedged requests are enabled")
 )
 
 type HedgedRequestConfig struct {
@@ -35,8 +37,12 @@ func (cfg *HedgedRequestConfig) GetHedgedRoundTripper() func(rt http.RoundTrippe
 }
 
 func (cfg *HedgedRequestConfig) Validate() error {
-	if cfg.Quantile > 1 || cfg.Quantile < 0 {
+	if math.IsNaN(cfg.Quantile) || cfg.Quantile > 1 || cfg.Quantile < 0 {
 		return errInvalidQuantile
+	}
+
+	if cfg.Enabled && cfg.MaxRequests == 0 {
+		return errInvalidMaxRequests
 	}
 
 	return nil

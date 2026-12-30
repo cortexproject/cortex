@@ -40,12 +40,9 @@ type ownedSeriesTracker struct {
 	intervals  []tokenInterval
 	rangesHash uint64
 
-	// Sum of the stripes' notOwned; read lock-free by PreCreation.
-	notOwned atomic.Int64
-	_        [56]byte // Keeps tracked on its own cache line.
-	// Sum of the stripes' total; read lock-free by PreCreation, which must not
+	// Sum of the stripes' owned; read lock-free by PreCreation, which must not
 	// use Head().NumSeries(): head GC lowers it only after all PostDeletions.
-	tracked atomic.Int64
+	ownedCount atomic.Int64
 }
 
 type ownedSeriesStripe struct {
@@ -61,7 +58,7 @@ type ownedSeriesStripe struct {
 	// Shared, read-only owned intervals; only meaningful when known.
 	known     bool
 	intervals []tokenInterval
-	notOwned  int64
+	owned     int64
 }
 
 func newOwnedSeriesTracker() *ownedSeriesTracker {
@@ -89,10 +86,9 @@ func (t *ownedSeriesTracker) add(token uint32) {
 		s.extra[token]++
 	}
 	s.total++
-	t.tracked.Inc()
-	if s.known && !ownsToken(s.intervals, token) {
-		s.notOwned++
-		t.notOwned.Inc()
+	if !s.known || ownsToken(s.intervals, token) {
+		s.owned++
+		t.ownedCount.Inc()
 	}
 }
 
@@ -105,10 +101,9 @@ func (t *ownedSeriesTracker) remove(token uint32) {
 		return
 	}
 	s.total--
-	t.tracked.Dec()
-	if s.known && !ownsToken(s.intervals, token) {
-		s.notOwned--
-		t.notOwned.Dec()
+	if !s.known || ownsToken(s.intervals, token) {
+		s.owned--
+		t.ownedCount.Dec()
 	}
 }
 
@@ -153,9 +148,10 @@ func (t *ownedSeriesTracker) setRanges(ranges []ring.TokenRange) {
 				owned += int64(c)
 			}
 		}
-		notOwned := s.total - owned
-		t.notOwned.Add(notOwned - s.notOwned)
-		s.known, s.intervals, s.notOwned = true, intervals, notOwned
+		if delta := owned - s.owned; delta != 0 {
+			t.ownedCount.Add(delta)
+		}
+		s.known, s.intervals, s.owned = true, intervals, owned
 		s.mtx.Unlock()
 	}
 }
@@ -168,28 +164,17 @@ func (t *ownedSeriesTracker) clearRanges() {
 	for i := range t.stripes {
 		s := &t.stripes[i]
 		s.mtx.Lock()
-		t.notOwned.Sub(s.notOwned)
-		s.known, s.intervals, s.notOwned = false, nil, 0
+		if delta := s.total - s.owned; delta != 0 {
+			t.ownedCount.Add(delta)
+		}
+		s.known, s.intervals, s.owned = false, nil, s.total
 		s.mtx.Unlock()
 	}
-}
-
-// totals returns tracked and not-owned series, consistent per stripe.
-func (t *ownedSeriesTracker) totals() (total, notOwned int64) {
-	for i := range t.stripes {
-		s := &t.stripes[i]
-		s.mtx.Lock()
-		total += s.total
-		notOwned += s.notOwned
-		s.mtx.Unlock()
-	}
-	return total, notOwned
 }
 
 // owned returns the number of tracked series in the owned ranges.
 func (t *ownedSeriesTracker) owned() int64 {
-	total, notOwned := t.totals()
-	return total - notOwned
+	return t.ownedCount.Load()
 }
 
 // ownsToken reports whether token is in the sorted intervals.

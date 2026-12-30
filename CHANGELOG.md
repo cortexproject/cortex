@@ -72,6 +72,7 @@
 * [BUGFIX] Ruler: Stop logging `error starting notifier discovery manager` with `err="context canceled"` when a tenant's notifier is stopped, which happens whenever a tenant no longer has rule groups on a ruler (for example after rule groups are resharded) and for every tenant on ruler shutdown. #8013
 * [BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing `msg` key or an unpaired value. #8030
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
+* [BUGFIX] Ingester: Fix series being rejected by the owned series limit while series the ingester does not own are added or removed. #8035
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
 * [BUGFIX] Ruler: Allow updating an existing rule group through the ruler API when the tenant is at or over `ruler_max_rule_groups_per_tenant`. The update was counted as an additional rule group and rejected with a `400`. #8047

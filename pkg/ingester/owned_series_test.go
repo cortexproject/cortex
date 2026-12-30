@@ -138,7 +138,7 @@ func TestOwnedSeries_ShardSizeChange(t *testing.T) {
 	tenantLimit.IngestionTenantShardSize = ownedTestSmallShard
 	i.ownershipRefresher.refresh(context.Background(), []string{tenant})
 	assert.Equal(t, int64(ownedTestSeries+1), db.ownedSeries.owned())
-	assert.Zero(t, db.ownedSeries.notOwned.Load())
+	assert.Equal(t, int64(ownedTestSeries+1), db.ownedSeries.total())
 
 	db.PostDeletion(map[chunks.HeadSeriesRef]labels.Labels{1: ownedTestSeriesLabels(0)})
 	assert.Equal(t, int64(ownedTestSeries), db.ownedSeries.owned())
@@ -181,7 +181,7 @@ func TestOwnedSeriesTracker_TokenCollision(t *testing.T) {
 	tr.add(token)
 	tr.add(other)
 	assert.Equal(t, int64(2), tr.owned())
-	assert.Equal(t, int64(1), tr.notOwned.Load())
+	assert.Equal(t, int64(3), tr.total())
 
 	// Recount includes the extra series of the shared token.
 	tr.setRanges([]ring.TokenRange{{Start: token, End: token + 1}})
@@ -197,7 +197,7 @@ func TestOwnedSeriesTracker_TokenCollision(t *testing.T) {
 	tr.remove(token) // Untracked: no-op.
 	tr.remove(other)
 	assert.Equal(t, int64(0), tr.total())
-	assert.Zero(t, tr.notOwned.Load())
+	assert.Zero(t, tr.owned())
 }
 
 // The head can delete a series before its creator runs PostCreation, so a
@@ -215,7 +215,7 @@ func TestOwnedSeriesTracker_RemoveBeforeAdd(t *testing.T) {
 		tr.remove(token)
 		tr.add(token)
 		assert.Equal(t, int64(0), tr.total())
-		assert.Zero(t, tr.notOwned.Load())
+		assert.Zero(t, tr.owned())
 		assert.False(t, tr.contains(token))
 
 		// A recount does not bring it back, and later series count normally.
@@ -244,7 +244,7 @@ func TestOwnedSeriesTracker_RemoveBeforeAdd(t *testing.T) {
 		tr.remove(token) // Removes the other series' copy; the add restores it.
 		tr.add(token)
 		assert.Equal(t, int64(1), tr.total())
-		assert.Equal(t, int64(1), tr.notOwned.Load())
+		assert.Zero(t, tr.owned())
 		assert.True(t, tr.contains(token))
 	})
 }
@@ -284,7 +284,7 @@ func TestOwnedSeriesTracker_RecountMatchesBruteForce(t *testing.T) {
 	assert.Equal(t, int64(tokens), tr.owned())
 }
 
-// Hooks running during recounts keep notOwned consistent with the final state.
+// Hooks running during recounts keep owned consistent with the final state.
 func TestOwnedSeriesTracker_ConcurrentHooksAndRecount(t *testing.T) {
 	rangeSets := [][]ring.TokenRange{
 		{{Start: 0, End: 1 << 31}},
@@ -463,6 +463,18 @@ func ownedBenchRanges(b *testing.B) [][]ring.TokenRange {
 }
 
 // Test helpers.
+
+// totals returns tracked and owned series, consistent per stripe.
+func (t *ownedSeriesTracker) totals() (total, owned int64) {
+	for i := range t.stripes {
+		s := &t.stripes[i]
+		s.mtx.Lock()
+		total += s.total
+		owned += s.owned
+		s.mtx.Unlock()
+	}
+	return total, owned
+}
 
 func (t *ownedSeriesTracker) total() int64 {
 	total, _ := t.totals()

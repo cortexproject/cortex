@@ -124,6 +124,100 @@ func TestDistributorQuerier_SelectShouldHonorQueryIngestersWithin(t *testing.T) 
 	}
 }
 
+func TestDistributorQuerier_MetadataShouldHonorQueryIngestersWithin(t *testing.T) {
+	now := time.Now()
+	matchers := []*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, labels.MetricName, "up")}
+
+	tests := map[string]struct {
+		queryIngestersWithin time.Duration
+		queryMinT            int64
+		queryMaxT            int64
+		expectedMinT         int64
+		expectedMaxT         int64
+		expectedSkipped      bool
+	}{
+		"should not clamp when queryIngestersWithin is disabled": {
+			queryIngestersWithin: 0,
+			queryMinT:            util.TimeToMillis(now.Add(-100 * time.Minute)),
+			queryMaxT:            util.TimeToMillis(now.Add(-30 * time.Minute)),
+			expectedMinT:         util.TimeToMillis(now.Add(-100 * time.Minute)),
+			expectedMaxT:         util.TimeToMillis(now.Add(-30 * time.Minute)),
+		},
+		"should clamp minT when queryIngestersWithin is enabled and minT is older": {
+			queryIngestersWithin: time.Hour,
+			queryMinT:            util.TimeToMillis(now.Add(-100 * time.Minute)),
+			queryMaxT:            util.TimeToMillis(now.Add(-30 * time.Minute)),
+			expectedMinT:         util.TimeToMillis(now.Add(-60 * time.Minute)),
+			expectedMaxT:         util.TimeToMillis(now.Add(-30 * time.Minute)),
+		},
+		"should skip metadata call when maxT is older than queryIngestersWithin": {
+			queryIngestersWithin: time.Hour,
+			queryMinT:            util.TimeToMillis(now.Add(-100 * time.Minute)),
+			queryMaxT:            util.TimeToMillis(now.Add(-90 * time.Minute)),
+			expectedSkipped:      true,
+		},
+	}
+
+	for testName, tc := range tests {
+		t.Run(testName, func(t *testing.T) {
+			t.Parallel()
+			ctx := user.InjectOrgID(context.Background(), "test")
+
+			limits := DefaultLimitsConfig()
+			limits.QueryIngestersWithin = model.Duration(tc.queryIngestersWithin)
+			overrides := validation.NewOverrides(limits, nil)
+
+			for _, op := range []string{"label_values", "label_names", "label_names_with_matchers"} {
+				t.Run(op, func(t *testing.T) {
+					distributor := &MockDistributor{}
+					distributor.On("LabelValuesForLabelNameStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{}, nil)
+					distributor.On("LabelNamesStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{}, nil)
+					distributor.On("MetricsForLabelMatchersStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]labels.Labels{}, nil)
+
+					labelNamesWithMatchers := op != "label_names_with_matchers"
+					queryable := newDistributorQueryable(distributor, labelNamesWithMatchers, nil, nil, 1, overrides, func() time.Time { return now })
+					q, err := queryable.Querier(tc.queryMinT, tc.queryMaxT)
+					require.NoError(t, err)
+
+					switch op {
+					case "label_values":
+						_, _, err = q.LabelValues(ctx, labels.MetricName, nil)
+					case "label_names":
+						_, _, err = q.LabelNames(ctx, nil)
+					case "label_names_with_matchers":
+						_, _, err = q.LabelNames(ctx, nil, matchers...)
+					}
+					require.NoError(t, err)
+
+					if tc.expectedSkipped {
+						assert.Empty(t, distributor.Calls)
+					} else {
+						require.Len(t, distributor.Calls, 1)
+						assert.Equal(t, tc.expectedMinT, int64(distributor.Calls[0].Arguments.Get(1).(model.Time)))
+						assert.Equal(t, tc.expectedMaxT, int64(distributor.Calls[0].Arguments.Get(2).(model.Time)))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDistributorQuerier_SelectWithoutTenantIDReturnsError(t *testing.T) {
+	t.Parallel()
+
+	distributor := &MockDistributor{}
+	overrides := validation.NewOverrides(DefaultLimitsConfig(), nil)
+	queryable := newDistributorQueryable(distributor, true, nil, nil, 1, overrides, nil)
+
+	q, err := queryable.Querier(1000, 2000)
+	require.NoError(t, err)
+
+	ss := q.Select(context.Background(), true, &storage.SelectHints{Start: 1000, End: 2000})
+	require.False(t, ss.Next())
+	require.ErrorIs(t, ss.Err(), user.ErrNoOrgID)
+	assert.Empty(t, distributor.Calls)
+}
+
 func TestDistributorQueryableFilter(t *testing.T) {
 	t.Parallel()
 

@@ -51,6 +51,13 @@ const (
 	// character classes, lookaheads, etc. Per-call cost includes the full RE2
 	// fallback or multi-step containsInOrder.
 	regexCostComplex
+	// regexCostPresence covers label presence matchers (see
+	// isLabelPresenceMatcher): l="", l!="", l=~"", l!~"", l=~".+" and l!~".+".
+	// None of them evaluates the matcher per label value. The eager path calls
+	// PostingsForAllLabelValues, which walks every value of the label under the
+	// head postings read lock and then merges the postings of all values. The
+	// lazy path only checks whether each selected series has the label.
+	regexCostPresence
 )
 
 // Calibrated default cost ratios. Used both as struct field defaults and by
@@ -59,7 +66,35 @@ const (
 const (
 	defaultSimpleCostRatio  = 6
 	defaultComplexCostRatio = 2
+	// defaultPresenceCostRatio was measured with the same eager vs lazy
+	// benchmark used for the regex classes. Lazy iteration matched the eager
+	// cost at a cardinality:postings ratio of 1.3 to 1.6 for every presence
+	// form, so a ratio of 2 keeps the lazy path cheaper than the eager path in
+	// CPU. The benchmark does not measure the time the eager path holds the
+	// head postings read lock, which also blocks series creation.
+	defaultPresenceCostRatio = 2
 )
+
+// isLabelPresenceMatcher reports whether m only checks whether a series has
+// the label m.Name set: l="", l!="", l=~"", l!~"", l=~".+" or l!~".+".
+//
+// Prometheus resolves all of these with PostingsForAllLabelValues, either
+// directly (l=~".+", l!~".+") or through inversePostingsForMatcher (the four
+// empty-value forms), so their eager cost grows with the label's cardinality.
+// __name__ matchers are excluded because every series has a metric name.
+func isLabelPresenceMatcher(m *labels.Matcher) bool {
+	if m.Name == labels.MetricName {
+		return false
+	}
+	switch m.Type {
+	case labels.MatchEqual, labels.MatchNotEqual:
+		return m.Value == ""
+	case labels.MatchRegexp, labels.MatchNotRegexp:
+		return m.Value == "" || m.Value == ".+"
+	default:
+		return false
+	}
+}
 
 // regexCostClass returns the per-call cost class of a regex matcher.
 //
@@ -177,6 +212,10 @@ type lazyMatcherConfig struct {
 	// ComplexRatio is the cardinality:postings ratio above which complex regex
 	// matchers are deferred. 0 means "use defaultComplexCostRatio".
 	ComplexRatio int
+	// PresenceRatio is the cardinality:postings ratio above which label
+	// presence matchers (see isLabelPresenceMatcher) are deferred.
+	// 0 means "use defaultPresenceCostRatio".
+	PresenceRatio int
 }
 
 // splitMatchersForHeadWithConfig separates matchers into those used for postings
@@ -185,10 +224,11 @@ type lazyMatcherConfig struct {
 //
 // A matcher is deferred only when ALL of:
 //   - The query already contains a __name__ equality matcher (anchors selectivity)
-//   - The matcher is a regex or negative regex on a non-__name__ label
+//   - The matcher is a regex or negative regex on a non-__name__ label, or a
+//     label presence matcher (see isLabelPresenceMatcher)
 //   - The label's cardinality exceeds MaxCardinality
 //   - cardinality > minSelectPostings * ratio, where ratio depends on the
-//     regex's per-call cost class (see regexCostClass)
+//     matcher's cost class (see regexCostClass and isLabelPresenceMatcher)
 func splitMatchersForHeadWithConfig(ctx context.Context, ix prom_tsdb.IndexReader, ms []*labels.Matcher, cfg lazyMatcherConfig, cardinalityCache *expirable.LRU[string, int]) (selectMatchers, lazyMatchers []*labels.Matcher) {
 	if cfg.MaxCardinality <= 0 || len(ms) < 2 {
 		return ms, nil
@@ -202,6 +242,9 @@ func splitMatchersForHeadWithConfig(ctx context.Context, ix prom_tsdb.IndexReade
 	}
 	if cfg.ComplexRatio < 1 {
 		cfg.ComplexRatio = defaultComplexCostRatio
+	}
+	if cfg.PresenceRatio < 1 {
+		cfg.PresenceRatio = defaultPresenceCostRatio
 	}
 
 	hasMetricNameMatcher := false
@@ -228,6 +271,24 @@ func splitMatchersForHeadWithConfig(ctx context.Context, ix prom_tsdb.IndexReade
 	minSelectPostings := 0
 
 	for _, m := range ms {
+		// Presence matchers are checked before the regex rules below: their
+		// SetMatches() is empty and their cost class differs from any regex.
+		// They must not feed minSelectPostings: l="" is an equality matcher,
+		// but it selects the series that do not have the label.
+		if isLabelPresenceMatcher(m) {
+			cardinality := labelCardinality(ctx, ix, m.Name, cardinalityCache)
+			if cardinality <= cfg.MaxCardinality {
+				selectMatchers = append(selectMatchers, m)
+				continue
+			}
+			candidates = append(candidates, regexCandidate{
+				matcher:     m,
+				cardinality: cardinality,
+				cost:        regexCostPresence,
+			})
+			continue
+		}
+
 		if m.Type == labels.MatchRegexp || m.Type == labels.MatchNotRegexp {
 			// Never defer __name__ regex matchers.
 			if m.Name == labels.MetricName {
@@ -274,8 +335,11 @@ func splitMatchersForHeadWithConfig(ctx context.Context, ix prom_tsdb.IndexReade
 
 	for _, c := range candidates {
 		ratio := cfg.SimpleRatio
-		if c.cost == regexCostComplex {
+		switch c.cost {
+		case regexCostComplex:
 			ratio = cfg.ComplexRatio
+		case regexCostPresence:
+			ratio = cfg.PresenceRatio
 		}
 		// Defer only when lazy iteration is cheaper than the eager scan.
 		// Cost model: cardinality * regex_per_call > selective_postings * (LV + regex).

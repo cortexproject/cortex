@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 	"github.com/prometheus/prometheus/rules"
@@ -15,6 +18,8 @@ import (
 	"github.com/weaveworks/common/httpgrpc"
 	"github.com/weaveworks/common/user"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/querier/tripperware"
@@ -35,7 +40,73 @@ func TestTimeout(t *testing.T) {
 	ctx = user.InjectOrgID(ctx, "userID")
 	frontendClient := NewFrontendClient(mockHTTPGRPCClient(mockClientFn), time.Second*5, "/prometheus", "json")
 	_, err := frontendClient.InstantQuery(ctx, "query", time.Now())
-	require.Equal(t, context.DeadlineExceeded, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestFailedQueriesMetricViaQueryFrontend(t *testing.T) {
+	for name, tc := range map[string]struct {
+		response              *httpgrpc.HTTPResponse
+		returnedError         error
+		expectedError         string
+		expectedFailedQueries int
+	}{
+		"500 error": {
+			returnedError:         httpgrpc.Errorf(http.StatusInternalServerError, "test error"),
+			expectedFailedQueries: 1,
+		},
+		"503 error": {
+			returnedError:         httpgrpc.Errorf(http.StatusServiceUnavailable, "test error"),
+			expectedFailedQueries: 1,
+		},
+		"504 error": {
+			returnedError:         httpgrpc.Errorf(http.StatusGatewayTimeout, "test error"),
+			expectedFailedQueries: 1,
+		},
+		"query frontend unavailable": {
+			returnedError:         status.Error(codes.Unavailable, "test error"),
+			expectedFailedQueries: 1,
+		},
+		"client timeout": {
+			returnedError:         status.Error(codes.DeadlineExceeded, "test error"),
+			expectedFailedQueries: 1,
+		},
+		"canceled": {
+			returnedError:         status.Error(codes.Canceled, "test error"),
+			expectedFailedQueries: 0, // Canceled queries are not reported as failures.
+		},
+		"4xx response": {
+			// The Query Frontend returns 4xx as a response, not as a gRPC error.
+			response: &httpgrpc.HTTPResponse{
+				Code:    http.StatusUnprocessableEntity,
+				Headers: []*httpgrpc.Header{{Key: "Content-Type", Values: []string{"application/json"}}},
+				Body:    []byte(`{"status":"error","errorType":"execution","error":"test user error"}`),
+			},
+			expectedError:         "test user error",
+			expectedFailedQueries: 0, // User errors are not reported as failures.
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mockClientFn := func(context.Context, *httpgrpc.HTTPRequest, ...grpc.CallOption) (*httpgrpc.HTTPResponse, error) {
+				return tc.response, tc.returnedError
+			}
+			client := &frontendClient{
+				FrontendClient: NewFrontendClient(mockHTTPGRPCClient(mockClientFn), time.Second*5, "/prometheus", "protobuf"),
+			}
+			metrics := NewRuleEvalMetrics(Config{}, prometheus.NewPedanticRegistry())
+			queryFunc := buildQueryFunc(nil, client, nil, &ruleLimits{}, "userID", Config{}, metrics, log.NewNopLogger())
+
+			_, err := queryFunc(user.InjectOrgID(context.Background(), "userID"), "query", time.Now())
+			if tc.returnedError != nil {
+				// The error must reach the rule evaluation unwrapped.
+				require.Equal(t, tc.returnedError, err)
+			} else {
+				require.EqualError(t, err, tc.expectedError)
+			}
+
+			require.Equal(t, 1, int(testutil.ToFloat64(metrics.TotalQueriesVec.WithLabelValues("userID"))))
+			require.Equal(t, tc.expectedFailedQueries, int(testutil.ToFloat64(metrics.FailedQueriesVec.WithLabelValues("userID"))))
+		})
+	}
 }
 
 func TestNoOrgId(t *testing.T) {

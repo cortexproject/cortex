@@ -381,7 +381,7 @@ func (c *BlocksCleaner) cleanUpActiveUsers(ctx context.Context, users []string, 
 func (c *BlocksCleaner) runDeleteUserCleanup(ctx context.Context, jobChan chan *cleanerJob) {
 	for job := range jobChan {
 		if job.timestamp < time.Now().Add(-c.cfg.CleanupInterval).Unix() {
-			level.Warn(c.logger).Log("Delete users cleaner job too old. Ignoring to get recent data")
+			level.Warn(c.logger).Log("msg", "Delete users cleaner job too old. Ignoring to get recent data")
 			continue
 		}
 		err := c.cleanDeletedUsers(ctx, job.users)
@@ -805,8 +805,13 @@ func (c *BlocksCleaner) updateBucketMetrics(userID string, parquetEnabled bool, 
 	if parquetEnabled {
 		c.tenantParquetBlocks.WithLabelValues(userID).Set(float64(len(idx.ParquetBlocks())))
 		remainingBlocksToConvert := 0
+		now := time.Now().UnixMilli()
 		for _, b := range idx.NonParquetBlocks() {
-			if cortex_parquet.ShouldConvertBlockToParquet(b.MinTime, b.MaxTime, c.cfg.BlockRanges) {
+			hasNoCompactMark := func() bool {
+				_, ok := blocksMarkedForNoCompaction[b.ID]
+				return ok
+			}
+			if cortex_parquet.ShouldConvertBlockToParquet(b.MinTime, b.MaxTime, now, c.cfg.BlockRanges, hasNoCompactMark) {
 				remainingBlocksToConvert++
 			}
 		}

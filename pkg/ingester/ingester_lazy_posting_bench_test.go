@@ -35,6 +35,12 @@ import (
 //   - "small_select_complex_regex": __name__ selects 1%, but regex is complex
 //     (.*lit.*lit.*) — exercises both the cardinality saving and the cost of
 //     running complex regex per-series during lazy filter.
+//   - "small_select_presence_*": __name__ selects 1%, and a label presence
+//     matcher (pod!="", pod="") targets a 100K-cardinality label. The eager
+//     path calls PostingsForAllLabelValues; the lazy path checks the label on
+//     the 2K selected series.
+//   - "balanced_select_presence": __name__ selects 50%. The cardinality:postings
+//     ratio is 2, which is not above the presence ratio, so it is not deferred.
 //
 // Each scenario runs:
 //   - cache_disabled    : baseline; no cache, eager regex
@@ -114,6 +120,44 @@ func BenchmarkIngester_LazyPosting(b *testing.B) {
 				labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric_0"),
 				// (foo|bar).* — capture group alternation, common in envoy_authority
 				labels.MustNewMatcher(labels.MatchRegexp, "pod", "(pod-1|pod-2).*"),
+			},
+			expectMatches: true,
+		},
+		{
+			name:                "small_select_presence_not_empty",
+			nameValues:          50,
+			seriesPerName:       2000,
+			podCardinality:      100000,
+			podSharedAcrossName: false,
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric_0"),
+				labels.MustNewMatcher(labels.MatchNotEqual, "pod", ""),
+			},
+			expectMatches: true,
+		},
+		{
+			// Every series has pod, so nothing matches. The eager path still
+			// builds postings for every pod value.
+			name:                "small_select_presence_empty",
+			nameValues:          50,
+			seriesPerName:       2000,
+			podCardinality:      100000,
+			podSharedAcrossName: false,
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric_0"),
+				labels.MustNewMatcher(labels.MatchEqual, "pod", ""),
+			},
+			expectMatches: false,
+		},
+		{
+			name:                "balanced_select_presence",
+			nameValues:          2,
+			seriesPerName:       50000,
+			podCardinality:      100000,
+			podSharedAcrossName: false,
+			matchers: []*labels.Matcher{
+				labels.MustNewMatcher(labels.MatchEqual, model.MetricNameLabel, "metric_0"),
+				labels.MustNewMatcher(labels.MatchNotEqual, "pod", ""),
 			},
 			expectMatches: true,
 		},

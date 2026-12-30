@@ -12,8 +12,9 @@ type alertmanagerMetrics struct {
 	regs *util.UserRegistries
 
 	// exported metrics, gathered from Alertmanager API
-	alertsReceived *prometheus.Desc
-	alertsInvalid  *prometheus.Desc
+	alertsReceived  *prometheus.Desc
+	alertsInvalid   *prometheus.Desc
+	requestDuration *prometheus.Desc
 
 	// exported metrics, gathered from Alertmanager PipelineBuilder
 	numNotifications                   *prometheus.Desc
@@ -83,6 +84,10 @@ func newAlertmanagerMetrics() *alertmanagerMetrics {
 			"cortex_alertmanager_alerts_invalid_total",
 			"The total number of received alerts that were invalid.",
 			[]string{"user"}, nil),
+		requestDuration: prometheus.NewDesc(
+			"cortex_alertmanager_http_request_duration_seconds",
+			"Histogram of latencies for Alertmanager HTTP requests.",
+			[]string{"handler", "method", "code"}, nil),
 		numNotifications: prometheus.NewDesc(
 			"cortex_alertmanager_notifications_total",
 			"The total number of attempted notifications.",
@@ -275,6 +280,7 @@ func (m *alertmanagerMetrics) removeUserRegistry(user string) {
 func (m *alertmanagerMetrics) Describe(out chan<- *prometheus.Desc) {
 	out <- m.alertsReceived
 	out <- m.alertsInvalid
+	out <- m.requestDuration
 	out <- m.numNotifications
 	out <- m.numFailedNotifications
 	out <- m.numNotificationRequestsTotal
@@ -326,6 +332,7 @@ func (m *alertmanagerMetrics) Collect(out chan<- prometheus.Metric) {
 
 	data.SendSumOfCountersPerUserWithLabels(out, m.alertsReceived, "alertmanager_alerts_received_total", "status")
 	data.SendSumOfCountersPerUser(out, m.alertsInvalid, "alertmanager_alerts_invalid_total")
+	data.SendSumOfHistogramsWithLabels(out, m.requestDuration, "alertmanager_http_request_duration_seconds", "handler", "method", "code")
 
 	data.SendSumOfCountersPerUserWithLabels(out, m.numNotifications, "alertmanager_notifications_total", "integration")
 	data.SendSumOfCountersPerUserWithLabels(out, m.numFailedNotifications, "alertmanager_notifications_failed_total", "integration", "reason")

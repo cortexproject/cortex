@@ -1033,11 +1033,14 @@ func TestCompactor_ShouldSkipOutOrOrderBlocks(t *testing.T) {
 		return false
 	})
 
-	assert.NoError(t, prom_testutil.GatherAndCompare(registry, strings.NewReader(`
+	// The counter is incremented after the marker is uploaded, so wait for it too.
+	cortex_testutil.Poll(t, 5*time.Second, nil, func() any {
+		return prom_testutil.GatherAndCompare(registry, strings.NewReader(`
 			# HELP cortex_compactor_blocks_marked_for_no_compaction_total Total number of blocks marked for no compact during a compaction run.
 			# TYPE cortex_compactor_blocks_marked_for_no_compaction_total counter
 			cortex_compactor_blocks_marked_for_no_compaction_total 1
-		`), "cortex_compactor_blocks_marked_for_no_compaction_total"))
+		`), "cortex_compactor_blocks_marked_for_no_compaction_total")
+	})
 }
 
 func TestCompactor_ShouldCompactAllUsersOnShardingEnabledButOnlyOneInstanceRunning(t *testing.T) {
@@ -3000,7 +3003,7 @@ func (l *mockTenantLimits) setLimits(userID string, limits *validation.Limits) {
 
 func TestCompactor_UserIndexUpdateLoop(t *testing.T) {
 	// Prepare test dependencies
-	bucketClient, _ := testutil.PrepareFilesystemBucket(t)
+	bucketClient := objstore.WithNoopInstr(objstore.NewInMemBucket())
 	bucketClient = bucketindex.BucketWithGlobalMarkers(bucketClient)
 
 	ringStore, closer := consul.NewInMemoryClient(ring.GetCodec(), log.NewNopLogger(), nil)
@@ -3016,6 +3019,12 @@ func TestCompactor_UserIndexUpdateLoop(t *testing.T) {
 
 	// Start the compactor service
 	require.NoError(t, services.StartAndAwaitRunning(context.Background(), compactor))
+	t.Cleanup(func() {
+		// Stopping during the initial compaction jitter returns context.Canceled.
+		if err := services.StopAndAwaitTerminated(context.Background(), compactor); err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	})
 
 	// Wait for the user index file to be created
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

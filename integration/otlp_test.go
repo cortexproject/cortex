@@ -240,8 +240,6 @@ func TestOTLPPromoteResourceAttributesPerTenant(t *testing.T) {
 	require.NoError(t, err)
 
 	// Push some series to Cortex.
-	now := time.Now()
-
 	labels := []prompb.Label{
 		{Name: "service.name", Value: "test-service"},
 		{Name: "attr1", Value: "value"},
@@ -260,6 +258,8 @@ func TestOTLPPromoteResourceAttributesPerTenant(t *testing.T) {
 	res, err = c3.OTLPPushExemplar("series_1", "", pmetric.AggregationTemporalityCumulative, labels...)
 	require.NoError(t, err)
 	require.Equal(t, 200, res.StatusCode)
+
+	now := time.Now()
 
 	labelSet1, err := c1.LabelNames(now.Add(-time.Minute*5), now, "series_1")
 	require.NoError(t, err)

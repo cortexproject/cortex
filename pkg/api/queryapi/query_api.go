@@ -315,7 +315,7 @@ func (q *QueryAPI) respond(w http.ResponseWriter, req *http.Request, data any, w
 
 	b, err := codec.Encode(resp)
 	if err != nil {
-		level.Error(q.logger).Log("error marshaling response", "url", req.URL, "err", err)
+		level.Error(q.logger).Log("msg", "error marshaling response", "url", req.URL, "err", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -324,7 +324,7 @@ func (q *QueryAPI) respond(w http.ResponseWriter, req *http.Request, data any, w
 	w.Header().Set("X-Uncompressed-Length", strconv.Itoa(len(b)))
 	w.WriteHeader(http.StatusOK)
 	if n, err := w.Write(b); err != nil {
-		level.Error(q.logger).Log("error writing response", "url", req.URL, "bytesWritten", n, "err", err)
+		level.Error(q.logger).Log("msg", "error writing response", "url", req.URL, "bytesWritten", n, "err", err)
 	}
 }
 

@@ -1033,11 +1033,14 @@ func TestCompactor_ShouldSkipOutOrOrderBlocks(t *testing.T) {
 		return false
 	})
 
-	assert.NoError(t, prom_testutil.GatherAndCompare(registry, strings.NewReader(`
+	// The counter is incremented after the marker is uploaded, so wait for it too.
+	cortex_testutil.Poll(t, 5*time.Second, nil, func() any {
+		return prom_testutil.GatherAndCompare(registry, strings.NewReader(`
 			# HELP cortex_compactor_blocks_marked_for_no_compaction_total Total number of blocks marked for no compact during a compaction run.
 			# TYPE cortex_compactor_blocks_marked_for_no_compaction_total counter
 			cortex_compactor_blocks_marked_for_no_compaction_total 1
-		`), "cortex_compactor_blocks_marked_for_no_compaction_total"))
+		`), "cortex_compactor_blocks_marked_for_no_compaction_total")
+	})
 }
 
 func TestCompactor_ShouldCompactAllUsersOnShardingEnabledButOnlyOneInstanceRunning(t *testing.T) {

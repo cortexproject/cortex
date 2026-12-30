@@ -9,7 +9,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/go-redis/redis/v8"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/cortexproject/cortex/pkg/util/flagext"
 )
@@ -53,13 +53,14 @@ type RedisClient struct {
 // NewRedisClient creates Redis client
 func NewRedisClient(cfg *RedisConfig) *RedisClient {
 	opt := &redis.UniversalOptions{
-		Addrs:       strings.Split(cfg.Endpoint, ","),
-		MasterName:  cfg.MasterName,
-		Password:    cfg.Password.Value,
-		DB:          cfg.DB,
-		PoolSize:    cfg.PoolSize,
-		IdleTimeout: cfg.IdleTimeout,
-		MaxConnAge:  cfg.MaxConnAge,
+		Addrs:                 strings.Split(cfg.Endpoint, ","),
+		MasterName:            cfg.MasterName,
+		Password:              cfg.Password.Value,
+		DB:                    cfg.DB,
+		PoolSize:              cfg.PoolSize,
+		ConnMaxIdleTime:       cfg.IdleTimeout,
+		ConnMaxLifetime:       cfg.MaxConnAge,
+		ContextTimeoutEnabled: true,
 	}
 	if cfg.EnableTLS {
 		opt.TLSConfig = &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}
@@ -175,12 +176,7 @@ func (c *RedisClient) Close() error {
 	return c.rdb.Close()
 }
 
-// StringToBytes converts string to byte slice. (copied from vendor/github.com/go-redis/redis/v8/internal/util/unsafe.go)
+// StringToBytes converts string to byte slice. (copied from vendor/github.com/redis/go-redis/v9/internal/util/unsafe.go)
 func StringToBytes(s string) []byte {
-	return *(*[]byte)(unsafe.Pointer(
-		&struct {
-			string
-			Cap int
-		}{s, len(s)},
-	))
+	return unsafe.Slice(unsafe.StringData(s), len(s))
 }

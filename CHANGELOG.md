@@ -43,6 +43,7 @@
 * [ENHANCEMENT] Parquet Converter: Convert 2h blocks that have a `no-compact-mark.json` file, since they are never compacted. The marker is checked once the block is older than the second `-compactor.block-ranges` entry (12h by default). #6865
 * [ENHANCEMENT] Alertmanager: Expose `cortex_alertmanager_http_request_duration_seconds` by API handler, HTTP method and status code, aggregated across tenants. #8042
 * [BUGFIX] Querier: Reject `NaN`, `Inf` and out of range numeric timestamps in the `start`, `end` and `time` query parameters with a `400` instead of silently converting them to a bogus time. #8032
+* [BUGFIX] Querier: Reject `NaN` in the `step`, `timeout` and `lookback_delta` query parameters with a `400`. Before, `timeout=NaN` failed the query with a `503` and `lookback_delta=NaN` was ignored. #8053
 * [BUGFIX] Update prometheus alertmanager version to v0.34.1 to apply upstream inhibit rule bug fixes. #7877
 * [BUGFIX] Querier: Clamp distributor metadata queries (`LabelValues`, `LabelNames`, and `labelNamesWithMatchers`) to `query_ingesters_within`, matching `Select`, so ingesters are not queried for ranges older than `now - query_ingesters_within`. #8017
 * [BUGFIX] Tenant Federation: Fix regex tenant federation not working in single binary mode, and failing with `multiple org IDs present` when a matched tenant ID contains regex metacharacters and also matches other tenants as a regex. #7869

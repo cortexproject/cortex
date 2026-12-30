@@ -73,6 +73,7 @@
 * [BUGFIX] Ring: Fix an instance being added back to the ring after it stopped. The first heartbeat ran on a timer that was not stopped on shutdown, so it could fire after the instance was removed from the ring. #8025
 * [BUGFIX] Distributor, Querier, Compactor: Fix malformed log lines with a missing `msg` key or an unpaired value. #8030
 * [BUGFIX] Purger: Fix `delete_tenant_status` taking more than a minute for a tenant that still has blocks in S3. The S3 bucket client retried the sentinel used to stop the block listing early. #8034
+* [BUGFIX] Querier: Do not classify canceled queries as timeouts. They were logged as `query shard timed out with classification`, and returned 504 or 422 instead of 499 when `-querier.timeout-classification-enabled` is set. #8037
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
 * [BUGFIX] Ruler: Allow updating an existing rule group through the ruler API when the tenant is at or over `ruler_max_rule_groups_per_tenant`. The update was counted as an additional rule group and rejected with a `400`. #8047

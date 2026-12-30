@@ -2,6 +2,7 @@ package queryapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -157,7 +158,7 @@ func (q *QueryAPI) RangeQueryHandler(r *http.Request) (result apiFuncResult) {
 
 	res := qry.Exec(ctx)
 	if res.Err != nil {
-		// If the context was cancelled/timed out, apply timeout classification.
+		// If the context timed out, apply timeout classification.
 		if ctx.Err() != nil {
 			if classified := q.classifyTimeout(ctx, queryStats, cfg, res.Warnings, qry.Close); classified != nil {
 				return *classified
@@ -251,7 +252,7 @@ func (q *QueryAPI) InstantQueryHandler(r *http.Request) (result apiFuncResult) {
 
 	res := qry.Exec(ctx)
 	if res.Err != nil {
-		// If the context was cancelled/timed out, apply timeout classification.
+		// If the context timed out, apply timeout classification.
 		if ctx.Err() != nil {
 			if classified := q.classifyTimeout(ctx, queryStats, cfg, res.Warnings, qry.Close); classified != nil {
 				return *classified
@@ -351,10 +352,15 @@ func applyTimeoutClassification(ctx context.Context, queryStats *stats.QueryStat
 	return ctx, cancel, nil
 }
 
-// classifyTimeout inspects phase timings after a context cancellation/timeout
-// and returns an apiFuncResult if the timeout should be converted to a 4XX user error.
+// classifyTimeout inspects phase timings after a context timeout and returns an
+// apiFuncResult if the timeout should be converted to a 4XX user error.
 // Returns nil if no conversion applies and the caller should use the default error path.
+// Canceled queries are not timeouts, so they always use the default error path.
 func (q *QueryAPI) classifyTimeout(ctx context.Context, queryStats *stats.QueryStats, cfg stats.PhaseTrackerConfig, warnings annotations.Annotations, closer func()) *apiFuncResult {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+
 	if !stats.IsEnabled(ctx) {
 		return nil
 	}

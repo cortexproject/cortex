@@ -183,3 +183,5 @@ Currently experimental features are:
   - `-querier.optimizers` / `-ruler.optimizers` (string) CLI flags
   - `-querier.decoding-concurrency` / `-ruler.decoding-concurrency` (int) CLI flags
   - `-querier.selector-batch-size` / `-ruler.selector-batch-size` (int) CLI flags
+- Compactor: Global no-compact marks
+  - Find blocks marked for no compaction by listing the global markers location via `-compactor.global-no-compact-marks-enabled=true`

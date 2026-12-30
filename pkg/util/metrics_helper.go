@@ -469,9 +469,10 @@ func (s *SummaryData) Metric(desc *prometheus.Desc, labelValues ...string) prome
 
 // HistogramData keeps data required to build histogram Metric.
 //
-// For native histograms, the Schema and ZeroThreshold are set from the first
-// native histogram encountered. All aggregated histograms should use the same
-// schema, as bucket indices have different meanings across different schemas.
+// For native histograms, the ZeroThreshold is set from the first native histogram
+// encountered, so all aggregated histograms should use the same one. The schema can
+// differ between them: Schema is the lowest one encountered, and the buckets of the
+// other histograms are converted to it.
 type HistogramData struct {
 	sampleCount uint64
 	sampleSum   float64
@@ -541,6 +542,42 @@ func mergeBucketMaps(dst, src map[int]int64) map[int]int64 {
 	return dst
 }
 
+// reduceBucketResolution converts the bucket indexes from one schema to a lower one. Each time the
+// schema is lowered by one, two adjacent buckets are merged into one. The input map is not modified.
+func reduceBucketResolution(buckets map[int]int64, fromSchema, toSchema int32) map[int]int64 {
+	if fromSchema <= toSchema {
+		return buckets
+	}
+	reduced := make(map[int]int64, len(buckets))
+	for idx, count := range buckets {
+		reduced[((idx-1)>>(fromSchema-toSchema))+1] += count
+	}
+	return reduced
+}
+
+// addNative merges native histogram data into this one. The schema can differ between histograms with
+// the same options, because client_golang lowers it when a histogram exceeds its bucket limit. A bucket
+// index maps to different boundaries in each schema, so both sides are converted to the lower one first.
+func (d *HistogramData) addNative(schema int32, zeroThreshold float64, zeroCount uint64, positive, negative map[int]int64) {
+	if !d.hasNative() {
+		d.Schema = schema
+		d.ZeroThreshold = zeroThreshold
+		d.nativeMode = true
+	}
+
+	target := min(d.Schema, schema)
+	d.PositiveBuckets = mergeBucketMaps(
+		reduceBucketResolution(d.PositiveBuckets, d.Schema, target),
+		reduceBucketResolution(positive, schema, target),
+	)
+	d.NegativeBuckets = mergeBucketMaps(
+		reduceBucketResolution(d.NegativeBuckets, d.Schema, target),
+		reduceBucketResolution(negative, schema, target),
+	)
+	d.Schema = target
+	d.ZeroCount += zeroCount
+}
+
 // AddHistogram adds histogram from gathered metrics to this histogram data.
 // Do not call this function after Metric() has been invoked, because histogram created by Metric
 // is using the buckets map (doesn't make a copy), and it's not allowed to change the buckets
@@ -550,22 +587,13 @@ func (d *HistogramData) AddHistogram(histo *dto.Histogram) {
 	d.sampleSum += histo.GetSampleSum()
 
 	if isNative(histo) {
-		// Initialize schema/threshold on first native histogram
-		if !d.hasNative() {
-			d.Schema = histo.GetSchema()
-			d.ZeroThreshold = histo.GetZeroThreshold()
-			d.nativeMode = true
-		}
-		d.ZeroCount += histo.GetZeroCount()
-
 		posCounts := deltasToCountsInt(histo.GetPositiveDelta())
 		negCounts := deltasToCountsInt(histo.GetNegativeDelta())
 
 		posMap := spansCountsToBucketMap(histo.GetPositiveSpan(), posCounts)
 		negMap := spansCountsToBucketMap(histo.GetNegativeSpan(), negCounts)
 
-		d.PositiveBuckets = mergeBucketMaps(d.PositiveBuckets, posMap)
-		d.NegativeBuckets = mergeBucketMaps(d.NegativeBuckets, negMap)
+		d.addNative(histo.GetSchema(), histo.GetZeroThreshold(), histo.GetZeroCount(), posMap, negMap)
 	}
 
 	// Always collect classic buckets
@@ -588,14 +616,7 @@ func (d *HistogramData) AddHistogramData(histo HistogramData) {
 	d.sampleCount += histo.sampleCount
 	d.sampleSum += histo.sampleSum
 	if histo.hasNative() {
-		if !d.hasNative() {
-			d.Schema = histo.Schema
-			d.ZeroThreshold = histo.ZeroThreshold
-			d.nativeMode = true
-		}
-		d.ZeroCount += histo.ZeroCount
-		d.PositiveBuckets = mergeBucketMaps(d.PositiveBuckets, histo.PositiveBuckets)
-		d.NegativeBuckets = mergeBucketMaps(d.NegativeBuckets, histo.NegativeBuckets)
+		d.addNative(histo.Schema, histo.ZeroThreshold, histo.ZeroCount, histo.PositiveBuckets, histo.NegativeBuckets)
 	}
 
 	// Always merge classic buckets.
@@ -1081,14 +1102,20 @@ func mergeHistogram(mf1, mf2 *dto.Metric) {
 	// We'll process both native AND classic data below and expose in both formats
 	if isNative(h1) || isNative(h2) {
 		// Use schema/threshold from whichever side has native data.
-		// Assumption: when both have native data, they share the same schema/zero_threshold.
+		// Assumption: when both have native data, they share the same zero_threshold.
 		// This holds for SendSumOfHistograms use case which aggregates metrics from the same
 		// prometheus client library histogram across multiple instances.
+		// The schema can differ, so buckets are converted to the lower one before merging.
 		if !isNative(h1) {
 			schema := h2.GetSchema()
 			h1.Schema = &schema
 			zt := h2.GetZeroThreshold()
 			h1.ZeroThreshold = &zt
+		}
+
+		targetSchema := h1.GetSchema()
+		if isNative(h2) {
+			targetSchema = min(targetSchema, h2.GetSchema())
 		}
 
 		// Merge zero bucket counts
@@ -1102,14 +1129,15 @@ func mergeHistogram(mf1, mf2 *dto.Metric) {
 		negCounts2 := deltasToCountsInt(h2.GetNegativeDelta())
 
 		posMap := mergeBucketMaps(
-			spansCountsToBucketMap(h1.GetPositiveSpan(), posCounts1),
-			spansCountsToBucketMap(h2.GetPositiveSpan(), posCounts2),
+			reduceBucketResolution(spansCountsToBucketMap(h1.GetPositiveSpan(), posCounts1), h1.GetSchema(), targetSchema),
+			reduceBucketResolution(spansCountsToBucketMap(h2.GetPositiveSpan(), posCounts2), h2.GetSchema(), targetSchema),
 		)
 		negMap := mergeBucketMaps(
-			spansCountsToBucketMap(h1.GetNegativeSpan(), negCounts1),
-			spansCountsToBucketMap(h2.GetNegativeSpan(), negCounts2),
+			reduceBucketResolution(spansCountsToBucketMap(h1.GetNegativeSpan(), negCounts1), h1.GetSchema(), targetSchema),
+			reduceBucketResolution(spansCountsToBucketMap(h2.GetNegativeSpan(), negCounts2), h2.GetSchema(), targetSchema),
 		)
 
+		h1.Schema = &targetSchema
 		h1.PositiveSpan, h1.PositiveDelta = makeBucketsFromMap(posMap)
 		h1.NegativeSpan, h1.NegativeDelta = makeBucketsFromMap(negMap)
 	}

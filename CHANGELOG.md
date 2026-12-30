@@ -75,6 +75,7 @@
 * [BUGFIX] Ruler: Count failed queries in `cortex_ruler_queries_failed_total` when rules are evaluated through the Query Frontend (`-ruler.frontend-address`). Previously the metric always stayed at 0 in this mode. #8044
 * [BUGFIX] Ruler: Reject namespaces that are not a plain file name in the local rule store. #8045
 * [BUGFIX] Ruler: Allow updating an existing rule group through the ruler API when the tenant is at or over `ruler_max_rule_groups_per_tenant`. The update was counted as an additional rule group and rejected with a `400`. #8047
+* [BUGFIX] Fix wrong native histogram buckets when aggregating histograms with different schemas across tenants. #8050
 
 ## 1.22.0 2026-11-19
 

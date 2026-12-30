@@ -168,11 +168,7 @@ func (s *ConcreteService) Stop() error {
 
 	s.Wait()
 
-	// Ensure the container is fully removed before returning. Even though
-	// containers are started with --rm, Docker removes them asynchronously
-	// after the process exits. Without this explicit removal, restarting a
-	// container with the same name can fail with "name already in use".
-	_, _ = RunCommandAndGetOutput("docker", "rm", "--force", s.containerName())
+	s.removeContainer()
 
 	s.usedNetworkName = ""
 
@@ -199,15 +195,42 @@ func (s *ConcreteService) Kill() error {
 
 	s.Wait()
 
-	// Ensure the container is fully removed before returning. Even though
-	// containers are started with --rm, Docker removes them asynchronously
-	// after the process exits. Without this explicit removal, restarting a
-	// container with the same name can fail with "name already in use".
-	_, _ = RunCommandAndGetOutput("docker", "rm", "--force", s.containerName())
+	s.removeContainer()
 
 	s.usedNetworkName = ""
 
 	return nil
+}
+
+// containerRemovalTimeout is how long removeContainer waits for a container
+// to be gone.
+const containerRemovalTimeout = 30 * time.Second
+
+// removeContainer ensures the container is fully removed before returning.
+// Even though containers are started with --rm, Docker removes them
+// asynchronously after the process exits, and "docker rm" can fail while that
+// removal is in progress. Without waiting until the container is gone,
+// restarting a container with the same name can fail with "name already in use".
+func (s *ConcreteService) removeContainer() {
+	if out, err := RunCommandAndGetOutput("docker", "rm", "--force", s.containerName()); err != nil && !isNoSuchContainer(out) && !isRemovalInProgress(out) {
+		logger.Log("Removing", s.name, "failed:", string(out))
+	}
+
+	for start := time.Now(); time.Since(start) < containerRemovalTimeout; {
+		if out, err := RunCommandAndGetOutput("docker", "container", "inspect", s.containerName()); err != nil && isNoSuchContainer(out) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	logger.Log("Container", s.containerName(), "still exists", containerRemovalTimeout, "after stopping", s.name)
+}
+
+func isNoSuchContainer(out []byte) bool {
+	return strings.Contains(strings.ToLower(string(out)), "no such container")
+}
+
+func isRemovalInProgress(out []byte) bool {
+	return strings.Contains(strings.ToLower(string(out)), "is already in progress")
 }
 
 // Wait waits until the service is stopped.

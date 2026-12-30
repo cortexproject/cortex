@@ -2,6 +2,7 @@ package queryapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -61,6 +62,10 @@ func NewQueryAPI(
 
 func (q *QueryAPI) RangeQueryHandler(r *http.Request) (result apiFuncResult) {
 	// TODO(Sungjin1212): Change to emit basic error (not gRPC)
+	limit, err := util.ParseLimitParam(r.FormValue(util.QueryLimitParam))
+	if err != nil {
+		return invalidParamError(err, util.QueryLimitParam)
+	}
 	start, err := util.ParseTime(r.FormValue("start"))
 	if err != nil {
 		return invalidParamError(err, "start")
@@ -168,6 +173,9 @@ func (q *QueryAPI) RangeQueryHandler(r *http.Request) (result apiFuncResult) {
 	}
 
 	warnings := res.Warnings
+	if truncateResults(res, limit) {
+		warnings = warnings.Add(errors.New(util.QueryResultsTruncatedWarning))
+	}
 	qs := q.statsRenderer(ctx, qry.Stats(), r.FormValue("stats"))
 
 	return apiFuncResult{&v1.QueryData{
@@ -179,6 +187,10 @@ func (q *QueryAPI) RangeQueryHandler(r *http.Request) (result apiFuncResult) {
 
 func (q *QueryAPI) InstantQueryHandler(r *http.Request) (result apiFuncResult) {
 	// TODO(Sungjin1212): Change to emit basic error (not gRPC)
+	limit, err := util.ParseLimitParam(r.FormValue(util.QueryLimitParam))
+	if err != nil {
+		return invalidParamError(err, util.QueryLimitParam)
+	}
 	ts, err := util.ParseTimeParam(r, "time", q.now().Unix())
 	if err != nil {
 		return invalidParamError(err, "time")
@@ -262,6 +274,9 @@ func (q *QueryAPI) InstantQueryHandler(r *http.Request) (result apiFuncResult) {
 	}
 
 	warnings := res.Warnings
+	if truncateResults(res, limit) {
+		warnings = warnings.Add(errors.New(util.QueryResultsTruncatedWarning))
+	}
 	qs := q.statsRenderer(ctx, qry.Stats(), r.FormValue("stats"))
 
 	return apiFuncResult{&v1.QueryData{

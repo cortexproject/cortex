@@ -92,6 +92,13 @@ func (s shardBy) Do(ctx context.Context, r Request) (Response, error) {
 
 func (s shardBy) shardQuery(l log.Logger, verticalShardSize int, r Request, analysis querysharding.QueryAnalysis) []Request {
 	reqs := make([]Request, verticalShardSize)
+	// Instant query results are not sorted by the querier, so each shard would keep an arbitrary
+	// subset of its series, which is not necessarily the subset kept after merging and sorting the
+	// shard results. Range query results are always sorted by labels, which is also the merge order,
+	// so each shard can be limited and the merged response is truncated again.
+	if r.GetStep() == 0 {
+		r = WithoutLimit(r)
+	}
 	for i := range verticalShardSize {
 		q, err := cquerysharding.InjectShardingInfo(r.GetQuery(), &storepb.ShardInfo{
 			TotalShards: int64(verticalShardSize),

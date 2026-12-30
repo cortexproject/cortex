@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/opentracing/opentracing-go"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -23,6 +25,7 @@ import (
 	"github.com/cortexproject/cortex/pkg/cortexpb"
 	"github.com/cortexproject/cortex/pkg/util/grpcclient"
 	"github.com/cortexproject/cortex/pkg/util/grpcencoding/snappyblock"
+	util_log "github.com/cortexproject/cortex/pkg/util/log"
 	"github.com/cortexproject/cortex/pkg/util/users"
 )
 
@@ -78,6 +81,7 @@ type closableHealthAndIngesterClient struct {
 	streamPushChan          chan *streamWriteJob
 	streamCtx               context.Context
 	streamCancel            context.CancelFunc
+	logger                  log.Logger
 }
 
 func (c *closableHealthAndIngesterClient) PushPreAlloc(ctx context.Context, in *cortexpb.PreallocWriteRequest, opts ...grpc.CallOption) (*cortexpb.WriteResponse, error) {
@@ -115,6 +119,11 @@ func (c *closableHealthAndIngesterClient) PushStreamConnection(ctx context.Conte
 			Request:  in,
 		}
 
+		if err := cortexpb.InjectSpanIntoStreamWriteRequest(opentracing.GlobalTracer(), opentracing.SpanFromContext(ctx), streamReq); err != nil {
+			// Tracing must not fail the write: send the request without the trace context.
+			level.Warn(util_log.WithContext(ctx, c.logger)).Log("msg", "failed to inject trace context into stream write request", "err", err)
+		}
+
 		job := &streamWriteJob{
 			req:      streamReq,
 			sendDone: make(chan struct{}),
@@ -143,7 +152,10 @@ func (c *closableHealthAndIngesterClient) handlePushRequest(mainFunc func() (*co
 }
 
 // MakeIngesterClient makes a new IngesterClient
-func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool) (HealthAndIngesterClient, error) {
+func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool, logger log.Logger) (HealthAndIngesterClient, error) {
+	if logger == nil {
+		logger = log.NewNopLogger()
+	}
 	unaryClientInterceptor, streamClientInterceptor := grpcclient.Instrument(ingesterClientRequestDuration)
 	if useStreamConnection {
 		unaryClientInterceptor, streamClientInterceptor = grpcclient.InstrumentReusableStream(ingesterClientRequestDuration)
@@ -163,6 +175,7 @@ func MakeIngesterClient(addr string, cfg Config, useStreamConnection bool) (Heal
 		addr:                    addr,
 		maxInflightPushRequests: cfg.MaxInflightPushRequests,
 		inflightPushRequests:    ingesterClientInflightPushRequests,
+		logger:                  logger,
 	}
 	if useStreamConnection {
 		streamCtx, streamCancel := context.WithCancel(context.Background())

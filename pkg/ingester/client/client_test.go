@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -438,7 +439,7 @@ func TestMakeIngesterClient_StreamSetupFailureClosesConnection(t *testing.T) {
 
 	baseline := grpcGoroutines()
 
-	c, err := MakeIngesterClient(addr, cfg, true)
+	c, err := MakeIngesterClient(addr, cfg, true, log.NewNopLogger())
 	require.Error(t, err, "opening the push streams should fail against an address that refuses connections")
 	require.Nil(t, c)
 

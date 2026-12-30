@@ -154,10 +154,31 @@ type Replicator interface {
 	ReadFullStateForUser(context.Context, string) ([]*clusterpb.FullState, error)
 }
 
+// Alertmanager uses the request path as the handler label, even for unmatched
+// URLs. Only expose known API routes in the cross-tenant histogram.
+func alertmanagerHandlerLabel(path string) string {
+	switch path {
+	case "/api/v2/alerts", "/api/v2/alerts/groups", "/api/v2/receivers",
+		"/api/v2/silence/{silenceID}", "/api/v2/silences", "/api/v2/status":
+		return path
+	default:
+		return "other"
+	}
+}
+
 // New creates a new Alertmanager.
 func New(cfg *Config, reg *prometheus.Registry) (*Alertmanager, error) {
 	if cfg.TenantDataDir == "" {
 		return nil, fmt.Errorf("directory for tenant-specific AlertManager is not configured")
+	}
+
+	requestDurationOpts := prometheus.HistogramOpts{
+		Name:                            "alertmanager_http_request_duration_seconds",
+		Help:                            "Histogram of latencies for HTTP requests.",
+		Buckets:                         prometheus.DefBuckets,
+		NativeHistogramBucketFactor:     1.1,
+		NativeHistogramMaxBucketNumber:  100,
+		NativeHistogramMinResetDuration: 1 * time.Hour,
 	}
 
 	am := &Alertmanager{
@@ -174,19 +195,17 @@ func New(cfg *Config, reg *prometheus.Registry) (*Alertmanager, error) {
 			Help: "Number of rate-limited notifications per integration.",
 		}, []string{"integration"}), // "integration" is consistent with other alertmanager metrics.
 
-		requestDuration: promauto.With(reg).NewHistogramVec(
-			prometheus.HistogramOpts{
-				Name:                            "alertmanager_http_request_duration_seconds",
-				Help:                            "Histogram of latencies for HTTP requests.",
-				Buckets:                         prometheus.DefBuckets,
-				NativeHistogramBucketFactor:     1.1,
-				NativeHistogramMaxBucketNumber:  100,
-				NativeHistogramMinResetDuration: 1 * time.Hour,
+		requestDuration: prometheus.V2.NewHistogramVec(prometheus.HistogramVecOpts{
+			HistogramOpts: requestDurationOpts,
+			VariableLabels: prometheus.ConstrainedLabels{
+				{Name: "handler", Constraint: alertmanagerHandlerLabel},
+				{Name: "method"},
+				{Name: "code"},
 			},
-			[]string{"handler", "method", "code"},
-		),
+		}),
 	}
 
+	reg.MustRegister(am.requestDuration)
 	am.registry = reg
 
 	// We currently have 3 operational modes:

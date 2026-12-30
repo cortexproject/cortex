@@ -116,7 +116,8 @@ func (p *FrontendClient) InstantQuery(ctx context.Context, qs string, t time.Tim
 
 	if err != nil {
 		level.Error(log).Log("err", err, "query", qs)
-		return nil, err
+		// Wrap the error so that metricsQueryFunc can count it as a failed query.
+		return nil, WrapQueryableErrors(err)
 	}
 
 	contentType := extractHeader(resp.Headers, "Content-Type")

@@ -77,6 +77,18 @@ func TestParseTime(t *testing.T) {
 			input: "30s",
 			fail:  true,
 		}, {
+			input: "NaN",
+			fail:  true,
+		}, {
+			input: "+Inf",
+			fail:  true,
+		}, {
+			input: "-Inf",
+			fail:  true,
+		}, {
+			input: "1e30",
+			fail:  true,
+		}, {
 			input:  "123",
 			result: time.Unix(123, 0),
 		}, {

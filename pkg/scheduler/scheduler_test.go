@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -994,4 +995,27 @@ func TestSchedulerTenantResolver(t *testing.T) {
 		resp := enqueue(t, users.NewMultiResolver())
 		require.Equal(t, schedulerpb.OK, resp.Status)
 	})
+}
+
+func TestSchedulerFailsWhenSubserviceFails(t *testing.T) {
+	cfg := Config{}
+	flagext.DefaultValues(&cfg)
+	s, err := NewScheduler(cfg, frontendv1.MockLimits{}, nil, log.NewNopLogger(), nil, false)
+	require.NoError(t, err)
+
+	// Replace the subservices with one that fails once it is running.
+	fail := make(chan struct{})
+	s.subservices, err = services.NewManager(services.NewBasicService(nil, func(context.Context) error {
+		<-fail
+		return errors.New("subservice error")
+	}, nil))
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), s))
+
+	close(fail)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.ErrorContains(t, s.AwaitTerminated(ctx), "scheduler subservice failed")
+	require.Equal(t, services.Failed, s.State())
 }

@@ -26,6 +26,7 @@ import (
 
 var (
 	errInvalidTokensGeneratorStrategy = errors.New("invalid token generator strategy")
+	errOrdinalStrategyNeedsOrdinal    = errors.New("the minimize-spread-ordinal tokens generator strategy requires an instance ID that ends in a '-' and an ordinal, such as ingester-zone-a-12")
 )
 
 type LifecyclerDelegate interface {
@@ -82,7 +83,7 @@ func (cfg *LifecyclerConfig) RegisterFlagsWithPrefix(prefix string, f *flag.Flag
 	}
 
 	f.IntVar(&cfg.NumTokens, prefix+"num-tokens", 128, "Number of tokens for each ingester.")
-	f.StringVar(&cfg.TokensGeneratorStrategy, prefix+"tokens-generator-strategy", randomTokenStrategy, fmt.Sprintf("EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values: %s", strings.Join(supportedTokenStrategy, ",")))
+	f.StringVar(&cfg.TokensGeneratorStrategy, prefix+"tokens-generator-strategy", randomTokenStrategy, fmt.Sprintf("EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values: %s. With minimize-spread, an instance waits until the instances of its zone that registered before it have tokens. With minimize-spread-ordinal, the instances of a zone can join at the same time. Their IDs must differ only in the ordinal at the end, as the pods of a StatefulSet do (ingester-zone-a-12), with ordinals that start at 0 and have no gaps, and they must all use this strategy with the same num-tokens. With Consul, etcd, or memberlist, a large batch can use up the retries of the ring update and fail to join.", strings.Join(supportedTokenStrategy, ",")))
 	f.DurationVar(&cfg.HeartbeatPeriod, prefix+"heartbeat-period", 5*time.Second, "Period at which to heartbeat to consul. 0 = disabled.")
 	f.DurationVar(&cfg.JoinAfter, prefix+"join-after", 0*time.Second, "Period to wait for a claim from another member; will join automatically after this.")
 	f.DurationVar(&cfg.ObservePeriod, prefix+"observe-period", 0*time.Second, "Observe tokens after generating to resolve collisions. Useful when using gossiping ring.")
@@ -188,6 +189,19 @@ func NewLifecycler(
 	logger log.Logger,
 	reg prometheus.Registerer,
 ) (*Lifecycler, error) {
+	tg := NewRandomTokenGenerator()
+
+	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
+		tg = NewMinimizeSpreadTokenGenerator()
+	} else if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
+		// Not in Validate: every component validates this config, but only the one that creates this
+		// lifecycler needs an instance ID with an ordinal.
+		if _, _, ok := instanceOrdinal(cfg.ID); !ok {
+			return nil, errOrdinalStrategyNeedsOrdinal
+		}
+		tg = NewMinimizeSpreadOrdinalTokenGenerator()
+	}
+
 	addr, err := GetInstanceAddr(cfg.Addr, cfg.InfNames, logger)
 	if err != nil {
 		return nil, err
@@ -211,12 +225,6 @@ func NewLifecycler(
 	// it's always set, so we use a noop FlushTransferer
 	if flushTransferer == nil {
 		flushTransferer = NewNoopFlushTransferer()
-	}
-
-	tg := NewRandomTokenGenerator()
-
-	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
-		tg = NewMinimizeSpreadTokenGenerator()
 	}
 
 	l := &Lifecycler{
@@ -1065,9 +1073,20 @@ func (i *Lifecycler) autoJoin(ctx context.Context, targetState InstanceState, al
 
 		// At this point, we should not have any tokens, and we should be in PENDING state.
 		// Need to make sure we didn't change the num of tokens configured
-		myTokens, _ := ringDesc.TokensFor(i.ID)
+		myTokens, ringTokens := ringDesc.TokensFor(i.ID)
 		if !alreadyInRing {
 			myTokens = i.getTokens()
+			if strings.EqualFold(i.cfg.TokensGeneratorStrategy, minimizeSpreadOrdinalTokenStrategy) {
+				// The strategy works out the same tokens for an instance that has none in the ring. Add
+				// the restored tokens to the ring first, so that it does not return them again. Leave out
+				// a token that another instance took while this one was out of the ring, or during an
+				// update that failed.
+				myTokens = slices.DeleteFunc(slices.Clone(myTokens), func(token uint32) bool {
+					_, taken := slices.BinarySearch(ringTokens, token)
+					return taken && !slices.Contains(ringDesc.Ingesters[i.ID].Tokens, token)
+				})
+				i.addToRing(ringDesc, myTokens)
+			}
 		}
 		needTokens := i.cfg.NumTokens - len(myTokens)
 

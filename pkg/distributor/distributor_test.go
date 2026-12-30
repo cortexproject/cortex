@@ -1345,6 +1345,10 @@ func TestDistributor_PushInstanceLimits(t *testing.T) {
 				})
 
 				d := distributors[0]
+				// Stop the distributor's background ticker, so that the ingestion rate
+				// only changes on the explicit Tick() calls below.
+				require.NoError(t, services.StopAndAwaitTerminated(context.Background(), d))
+
 				d.inflightPushRequests.Add(int64(testData.preInflight))
 				d.inflightClientRequests.Add(int64(testData.preInflightClient))
 				d.ingestionRate.Add(int64(testData.preRateSamples))

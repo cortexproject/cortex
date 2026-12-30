@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +17,14 @@ import (
 	"github.com/go-kit/log"
 	"github.com/gorilla/mux"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/common/model"
+	promRules "github.com/prometheus/prometheus/rules"
 	"github.com/stretchr/testify/require"
+	"github.com/weaveworks/common/middleware"
 	"github.com/weaveworks/common/user"
 
 	"github.com/cortexproject/cortex/pkg/ruler/rulespb"
+	"github.com/cortexproject/cortex/pkg/ruler/rulestore/local"
 	util_api "github.com/cortexproject/cortex/pkg/util/api"
 	"github.com/cortexproject/cortex/pkg/util/services"
 )
@@ -732,6 +738,41 @@ func TestRuler_DeleteNamespace(t *testing.T) {
 	require.Equal(t, "{\"status\":\"error\",\"errorType\":\"server_error\",\"error\":\"unable to delete rg\"}", w.Body.String())
 }
 
+func TestRuler_ListRules_LocalStoreTenantIsolation(t *testing.T) {
+	dir := t.TempDir()
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		content := fmt.Sprintf("groups:\n- name: %s-group\n  rules:\n  - record: test_rule\n    expr: up\n", tenant)
+		require.NoError(t, os.Mkdir(filepath.Join(dir, tenant), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, tenant, "rules.yaml"), []byte(content), 0644))
+	}
+
+	store, err := local.NewLocalRulesClient(local.Config{Directory: dir}, promRules.FileLoader{}, model.UTF8Validation)
+	require.NoError(t, err)
+
+	// Use the encoded path and read the tenant from the header, like the Cortex API does.
+	a := NewAPI(nil, store, log.NewNopLogger())
+	router := mux.NewRouter().UseEncodedPath()
+	router.Path("/api/v1/rules/{namespace}").Methods(http.MethodGet).Handler(middleware.AuthenticateUser.Wrap(http.HandlerFunc(a.ListRules)))
+
+	listRules := func(namespace string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://localhost:8080/api/v1/rules/"+namespace, nil)
+		req.Header.Set(user.OrgIDHeaderName, "tenant-a")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// The tenant can read its own rules.
+	w := listRules("rules.yaml")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "tenant-a-group")
+
+	// The tenant can't read the rules of another tenant.
+	w = listRules("..%2Ftenant-b%2Frules.yaml")
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "invalid namespace: it must be a file name without any path\n", w.Body.String())
+}
+
 func TestRuler_LimitsPerGroup(t *testing.T) {
 	store := newMockRuleStore(make(map[string]rulespb.RuleGroupList), nil)
 	cfg := defaultRulerConfig(t)
@@ -798,15 +839,17 @@ func TestRuler_RulerGroupLimits(t *testing.T) {
 	a := NewAPI(r, r.store, log.NewNopLogger())
 
 	tc := []struct {
-		name   string
-		input  string
-		output string
-		err    error
-		status int
+		name      string
+		namespace string
+		input     string
+		output    string
+		err       error
+		status    int
 	}{
 		{
-			name:   "when pushing the first group within bounds of the limit",
-			status: 202,
+			name:      "when pushing the first group within bounds of the limit",
+			namespace: "namespace",
+			status:    202,
 			input: `
 name: test_first_group_will_succeed
 interval: 15s
@@ -817,10 +860,37 @@ rules:
 			output: "{\"status\":\"success\"}",
 		},
 		{
-			name:   "when exceeding the rule group limit after sending the first group",
-			status: 400,
+			name:      "when exceeding the rule group limit after sending the first group",
+			namespace: "namespace",
+			status:    400,
 			input: `
 name: test_second_group_will_fail
+interval: 15s
+rules:
+- record: up_rule
+  expr: up{}
+`,
+			output: "per-user rule groups limit (limit: 1 actual: 2) exceeded\n",
+		},
+		{
+			name:      "when updating an existing group while at the limit",
+			namespace: "namespace",
+			status:    202,
+			input: `
+name: test_first_group_will_succeed
+interval: 30s
+rules:
+- record: up_rule
+  expr: up{}
+`,
+			output: "{\"status\":\"success\"}",
+		},
+		{
+			name:      "when exceeding the rule group limit with an existing group name in another namespace",
+			namespace: "namespace2",
+			status:    400,
+			input: `
+name: test_first_group_will_succeed
 interval: 15s
 rules:
 - record: up_rule
@@ -837,7 +907,7 @@ rules:
 	for _, tt := range tc {
 		t.Run(tt.name, func(t *testing.T) {
 			// POST
-			req := requestFor(t, http.MethodPost, "https://localhost:8080/api/v1/rules/namespace", strings.NewReader(tt.input), "user1")
+			req := requestFor(t, http.MethodPost, "https://localhost:8080/api/v1/rules/"+tt.namespace, strings.NewReader(tt.input), "user1")
 			w := httptest.NewRecorder()
 
 			router.ServeHTTP(w, req)

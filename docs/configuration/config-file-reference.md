@@ -3064,6 +3064,12 @@ tsdb:
     # CLI flag: -blocks-storage.expanded_postings_cache.head.lazy-matcher-complex-cost-ratio
     [lazy_matcher_complex_cost_ratio: <int> | default = 2]
 
+    # [EXPERIMENTAL] Cardinality:postings ratio above which a label presence
+    # matcher (l="", l!="", l=~"", l!~"", l=~".+", l!~".+") is deferred. Lower =
+    # more aggressive deferral. Calibrated empirically; defaults to 2.
+    # CLI flag: -blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio
+    [lazy_matcher_presence_cost_ratio: <int> | default = 2]
+
 users_scanner:
   # Strategy to use to scan users. Supported values are: list, user_index.
   # CLI flag: -blocks-storage.users-scanner.strategy
@@ -4140,7 +4146,14 @@ lifecycler:
   [num_tokens: <int> | default = 128]
 
   # EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values:
-  # random,minimize-spread
+  # random,minimize-spread,minimize-spread-ordinal. With minimize-spread, an
+  # instance waits until the instances of its zone that registered before it
+  # have tokens. With minimize-spread-ordinal, the instances of a zone can join
+  # at the same time. Their IDs must differ only in the ordinal at the end, as
+  # the pods of a StatefulSet do (ingester-zone-a-12), with ordinals that start
+  # at 0 and have no gaps, and they must all use this strategy with the same
+  # num-tokens. With Consul, etcd, or memberlist, a large batch can use up the
+  # retries of the ring update and fail to join.
   # CLI flag: -ingester.tokens-generator-strategy
   [tokens_generator_strategy: <string> | default = "random"]
 
@@ -5792,10 +5805,8 @@ grpc_client_config:
 The `query_range_config` configures the query splitting and caching in the Cortex query-frontend.
 
 ```yaml
-# Split queries by an interval and execute in parallel, 0 disables it. You
-# should use a multiple of 24 hours (same as the storage bucketing scheme), to
-# avoid queriers downloading and processing the same chunks. This also
-# determines how cache keys are chosen when result caching is enabled
+# Split queries by an interval and execute in parallel, 0 disables it. This also
+# determines how cache keys are chosen when result caching is enabled.
 # CLI flag: -querier.split-queries-by-interval
 [split_queries_by_interval: <duration> | default = 0s]
 

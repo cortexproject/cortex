@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/prometheus/common/model"
@@ -17,6 +18,8 @@ import (
 const (
 	Name = "local"
 )
+
+var errInvalidNamespace = errors.New("invalid namespace: it must be a file name without any path")
 
 type Config struct {
 	Directory string `yaml:"directory"`
@@ -101,6 +104,10 @@ func (l *Client) ListAllRuleGroups(ctx context.Context) (map[string]rulespb.Rule
 // ListRuleGroupsForUserAndNamespace implements rules.RuleStore. This method also loads the rules.
 func (l *Client) ListRuleGroupsForUserAndNamespace(ctx context.Context, userID string, namespace string) (rulespb.RuleGroupList, error) {
 	if namespace != "" {
+		if err := validateNamespace(namespace); err != nil {
+			return nil, err
+		}
+
 		return l.loadAllRulesGroupsForUserAndNamespace(ctx, userID, namespace)
 	}
 
@@ -134,6 +141,16 @@ func (l *Client) GetUserIndexUpdater() *users.UserIndexUpdater {
 // DeleteNamespace implements RulerStore
 func (l *Client) DeleteNamespace(ctx context.Context, userID, namespace string) error {
 	return errors.New("DeleteNamespace unsupported in rule local store")
+}
+
+// validateNamespace ensures the namespace is a plain file name, so that it can't be
+// used to read files outside of the user's rules directory.
+func validateNamespace(namespace string) error {
+	if namespace == "." || namespace == ".." || strings.Contains(namespace, "/") {
+		return errInvalidNamespace
+	}
+
+	return nil
 }
 
 func (l *Client) loadAllRulesGroupsForUser(ctx context.Context, userID string) (rulespb.RuleGroupList, error) {

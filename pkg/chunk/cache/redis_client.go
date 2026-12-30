@@ -53,13 +53,14 @@ type RedisClient struct {
 // NewRedisClient creates Redis client
 func NewRedisClient(cfg *RedisConfig) *RedisClient {
 	opt := &redis.UniversalOptions{
-		Addrs:           strings.Split(cfg.Endpoint, ","),
-		MasterName:      cfg.MasterName,
-		Password:        cfg.Password.Value,
-		DB:              cfg.DB,
-		PoolSize:        cfg.PoolSize,
-		ConnMaxIdleTime: cfg.IdleTimeout,
-		ConnMaxLifetime: cfg.MaxConnAge,
+		Addrs:                 strings.Split(cfg.Endpoint, ","),
+		MasterName:            cfg.MasterName,
+		Password:              cfg.Password.Value,
+		DB:                    cfg.DB,
+		PoolSize:              cfg.PoolSize,
+		ConnMaxIdleTime:       cfg.IdleTimeout,
+		ConnMaxLifetime:       cfg.MaxConnAge,
+		ContextTimeoutEnabled: true,
 	}
 	if cfg.EnableTLS {
 		opt.TLSConfig = &tls.Config{InsecureSkipVerify: cfg.InsecureSkipVerify}

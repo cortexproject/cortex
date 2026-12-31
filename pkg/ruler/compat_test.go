@@ -509,6 +509,49 @@ func TestRecordAndReportRuleQueryMetrics(t *testing.T) {
 	require.Equal(t, testutil.ToFloat64(metrics.RulerQueryDataBytes.WithLabelValues("userID")), float64(14))
 }
 
+func TestRecordAndReportRuleQueryMetrics_LogsSamplesScannedViaFrontend(t *testing.T) {
+	metrics := NewRuleEvalMetrics(Config{EnableQueryStats: true}, prometheus.NewPedanticRegistry())
+	buf := &bytes.Buffer{}
+	mockFunc := func(ctx context.Context, q string, t time.Time) (promql.Vector, error) {
+		stats.FromContext(ctx).AddExtraFields("samples_scanned", int64(870))
+		return promql.Vector{}, nil
+	}
+	ctx := rules.NewOriginContext(context.Background(), rules.RuleDetail{Name: "rule", Kind: "recording"})
+
+	qf := recordAndReportRuleQueryMetrics(mockFunc, "userID", metrics, log.NewLogfmtLogger(buf), true)
+	_, _ = qf(ctx, "test", time.Now())
+
+	logLine := buf.String()
+	require.Contains(t, logLine, "samples_scanned=870")
+	require.NotContains(t, logLine, "fetched_samples_count=")
+}
+
+func TestRecordAndReportRuleQueryMetrics_LogsLineOnFailure(t *testing.T) {
+	for name, queryViaFrontend := range map[string]bool{
+		"query via engine":   false,
+		"query via frontend": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			metrics := NewRuleEvalMetrics(Config{EnableQueryStats: true}, prometheus.NewPedanticRegistry())
+			buf := &bytes.Buffer{}
+			mockFunc := func(ctx context.Context, q string, t time.Time) (promql.Vector, error) {
+				return nil, errors.New("query failed")
+			}
+			ctx := rules.NewOriginContext(context.Background(), rules.RuleDetail{Name: "rule", Kind: "recording"})
+
+			qf := recordAndReportRuleQueryMetrics(mockFunc, "userID", metrics, log.NewLogfmtLogger(buf), queryViaFrontend)
+			_, err := qf(ctx, "test", time.Now())
+			require.Error(t, err)
+
+			logLine := buf.String()
+			require.Contains(t, logLine, `msg="query stats"`)
+			require.Contains(t, logLine, "rule=rule")
+			require.Contains(t, logLine, "cortex_ruler_query_seconds_total=")
+			require.NotContains(t, logLine, "samples_scanned=")
+		})
+	}
+}
+
 func TestRecordAndReportRuleQueryMetrics_LogFields(t *testing.T) {
 	statsFields := []string{"query_wall_time_seconds", "query_storage_wall_time_seconds", "fetched_series_count", "fetched_chunks_count", "fetched_samples_count", "fetched_chunks_bytes", "fetched_data_bytes"}
 

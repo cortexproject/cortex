@@ -15,6 +15,7 @@ import (
 	"github.com/weaveworks/common/httpgrpc"
 	"github.com/weaveworks/common/user"
 
+	"github.com/cortexproject/cortex/pkg/querier/stats"
 	"github.com/cortexproject/cortex/pkg/querier/tripperware"
 	"github.com/cortexproject/cortex/pkg/util/spanlogger"
 )
@@ -52,6 +53,7 @@ func NewFrontendClient(client httpgrpc.HTTPClient, timeout time.Duration, promet
 func (p *FrontendClient) makeRequest(ctx context.Context, qs string, ts time.Time) (*httpgrpc.HTTPRequest, error) {
 	args := make(url.Values)
 	args.Set("query", qs)
+	args.Set("stats", "all")
 	if !ts.IsZero() {
 		args.Set("time", ts.Format(time.RFC3339Nano))
 	}
@@ -128,17 +130,21 @@ func (p *FrontendClient) InstantQuery(ctx context.Context, qs string, t time.Tim
 		return nil, err
 	}
 
-	vector, warning, err := decoder.Decode(resp.Body)
+	res, err := decoder.Decode(resp.Body)
 	if err != nil {
 		level.Error(log).Log("err", err, "query", qs)
 		return nil, err
 	}
 
-	if len(warning) > 0 {
-		level.Warn(log).Log("warnings", warning, "query", qs)
+	if len(res.Warnings) > 0 {
+		level.Warn(log).Log("warnings", res.Warnings, "query", qs)
 	}
 
-	return vector, nil
+	if queryStats := stats.FromContext(ctx); queryStats != nil && res.HasStats {
+		queryStats.AddExtraFields("samples_scanned", res.TotalQueryableSamples)
+	}
+
+	return res.Vector, nil
 }
 
 func extractHeader(headers []*httpgrpc.Header, target string) string {

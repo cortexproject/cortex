@@ -193,9 +193,9 @@ func TestProtoDecode(t *testing.T) {
 			b, err := test.resp.Marshal()
 			require.NoError(t, err)
 
-			vector, _, err := protobufDecoder.Decode(b)
+			res, err := protobufDecoder.Decode(b)
 			require.Equal(t, test.expectedErr, err)
-			require.Equal(t, test.expectedVector, vector)
+			require.Equal(t, test.expectedVector, res.Vector)
 			require.Equal(t, test.expectedWarning, test.resp.Warnings)
 		})
 	}
@@ -304,10 +304,91 @@ func TestJsonDecode(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
-			vector, warning, err := jsonDecoder.Decode([]byte(test.body))
-			require.Equal(t, test.expectedVector, vector)
-			require.Equal(t, test.expectedWarning, warning)
+			res, err := jsonDecoder.Decode([]byte(test.body))
+			require.Equal(t, test.expectedVector, res.Vector)
+			require.Equal(t, test.expectedWarning, res.Warnings)
 			require.Equal(t, test.expectedErr, err)
+		})
+	}
+}
+
+func TestJsonDecodeTotalQueryableSamples(t *testing.T) {
+	tests := map[string]struct {
+		body             string
+		expected         int64
+		expectedHasStats bool
+	}{
+		"vector with stats": {
+			body:             `{"status":"success","data":{"resultType":"vector","result":[],"stats":{"samples":{"totalQueryableSamples":870}}}}`,
+			expected:         870,
+			expectedHasStats: true,
+		},
+		"scalar with stats": {
+			body:             `{"status":"success","data":{"resultType":"scalar","result":[1724146338.123,"1.234"],"stats":{"samples":{"totalQueryableSamples":12}}}}`,
+			expected:         12,
+			expectedHasStats: true,
+		},
+		"no stats block": {
+			body: `{"status":"success","data":{"resultType":"vector","result":[]}}`,
+		},
+		"stats block without samples": {
+			body: `{"status":"success","data":{"resultType":"vector","result":[],"stats":{}}}`,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			res, err := jsonDecoder.Decode([]byte(test.body))
+			require.NoError(t, err)
+			require.Equal(t, test.expected, res.TotalQueryableSamples)
+			require.Equal(t, test.expectedHasStats, res.HasStats)
+		})
+	}
+}
+
+func TestProtoDecodeTotalQueryableSamples(t *testing.T) {
+	vectorData := func(stats *tripperware.PrometheusResponseStats) tripperware.PrometheusData {
+		return tripperware.PrometheusData{
+			ResultType: "vector",
+			Result: tripperware.PrometheusQueryResult{
+				Result: &tripperware.PrometheusQueryResult_Vector{Vector: &tripperware.Vector{}},
+			},
+			Stats: stats,
+		}
+	}
+
+	tests := map[string]struct {
+		resp             *tripperware.PrometheusResponse
+		expected         int64
+		expectedHasStats bool
+	}{
+		"with stats": {
+			resp: &tripperware.PrometheusResponse{
+				Status: "success",
+				Data: vectorData(&tripperware.PrometheusResponseStats{
+					Samples: &tripperware.PrometheusResponseSamplesStats{TotalQueryableSamples: 870},
+				}),
+			},
+			expected:         870,
+			expectedHasStats: true,
+		},
+		"no stats block": {
+			resp: &tripperware.PrometheusResponse{Status: "success", Data: vectorData(nil)},
+		},
+		"stats block without samples": {
+			resp: &tripperware.PrometheusResponse{Status: "success", Data: vectorData(&tripperware.PrometheusResponseStats{})},
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			b, err := test.resp.Marshal()
+			require.NoError(t, err)
+
+			res, err := protobufDecoder.Decode(b)
+			require.NoError(t, err)
+			require.Equal(t, test.expected, res.TotalQueryableSamples)
+			require.Equal(t, test.expectedHasStats, res.HasStats)
 		})
 	}
 }

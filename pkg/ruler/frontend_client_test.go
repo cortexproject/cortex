@@ -1,6 +1,7 @@
 package ruler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/cortexproject/cortex/pkg/cortexpb"
+	"github.com/cortexproject/cortex/pkg/querier/stats"
 	"github.com/cortexproject/cortex/pkg/querier/tripperware"
 )
 
@@ -137,6 +139,7 @@ func TestMakeRequestRuleInfo(t *testing.T) {
 			ctx: ctx,
 			expected: url.Values{
 				"query": []string{"up"},
+				"stats": []string{"all"},
 				"time":  []string{ts.Format(time.RFC3339Nano)},
 			},
 		},
@@ -144,6 +147,7 @@ func TestMakeRequestRuleInfo(t *testing.T) {
 			ctx: ruleCtx,
 			expected: url.Values{
 				"query":          []string{"up"},
+				"stats":          []string{"all"},
 				"time":           []string{ts.Format(time.RFC3339Nano)},
 				"rule_group":     []string{"group"},
 				"rule_namespace": []string{"namespace"},
@@ -155,6 +159,7 @@ func TestMakeRequestRuleInfo(t *testing.T) {
 			ctx: promql.NewOriginContext(ctx, map[string]any{"ruleGroup": "invalid"}),
 			expected: url.Values{
 				"query": []string{"up"},
+				"stats": []string{"all"},
 				"time":  []string{ts.Format(time.RFC3339Nano)},
 			},
 		},
@@ -468,6 +473,141 @@ func Test_extractHeader(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.description, func(t *testing.T) {
 			require.Equal(t, test.expectedOutput, extractHeader(test.headers, target))
+		})
+	}
+}
+
+func jsonQueryResponse(code int32, body string) *httpgrpc.HTTPResponse {
+	return &httpgrpc.HTTPResponse{
+		Code:    code,
+		Headers: []*httpgrpc.Header{{Key: "Content-Type", Values: []string{"application/json"}}},
+		Body:    []byte(body),
+	}
+}
+
+func TestInstantQuery_RecordsSamplesScanned(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body     string
+		expected []any
+	}{
+		"stats in response":           {body: `{"status":"success","data":{"resultType":"vector","result":[],"stats":{"samples":{"totalQueryableSamples":870}}}}`, expected: []any{"samples_scanned", "870"}},
+		"zero samples in response":    {body: `{"status":"success","data":{"resultType":"vector","result":[],"stats":{"samples":{"totalQueryableSamples":0}}}}`, expected: []any{"samples_scanned", "0"}},
+		"no stats in response":        {body: `{"status":"success","data":{"resultType":"vector","result":[]}}`, expected: []any{}},
+		"stats without samples block": {body: `{"status":"success","data":{"resultType":"vector","result":[],"stats":{}}}`, expected: []any{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewFrontendClient(mockHTTPGRPCClient(func(context.Context, *httpgrpc.HTTPRequest, ...grpc.CallOption) (*httpgrpc.HTTPResponse, error) {
+				return jsonQueryResponse(http.StatusOK, tc.body), nil
+			}), time.Second*5, "/prometheus", "json")
+
+			queryStats, ctx := stats.ContextWithEmptyStats(user.InjectOrgID(context.Background(), "userID"))
+			_, err := c.InstantQuery(ctx, "up", time.Now())
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, queryStats.LoadExtraFields())
+		})
+	}
+}
+
+func TestBuildQueryFunc_ViaFrontendLogsSamplesScanned(t *testing.T) {
+	protoBody := func(t *testing.T, samples int64) []byte {
+		resp := tripperware.PrometheusResponse{
+			Status: "success",
+			Data: tripperware.PrometheusData{
+				ResultType: "vector",
+				Result: tripperware.PrometheusQueryResult{
+					Result: &tripperware.PrometheusQueryResult_Vector{Vector: &tripperware.Vector{}},
+				},
+				Stats: &tripperware.PrometheusResponseStats{
+					Samples: &tripperware.PrometheusResponseSamplesStats{TotalQueryableSamples: samples},
+				},
+			},
+		}
+		b, err := resp.Marshal()
+		require.NoError(t, err)
+		return b
+	}
+
+	for _, tc := range []struct {
+		name           string
+		format         string
+		resp           func(t *testing.T) (*httpgrpc.HTTPResponse, error)
+		expectErr      bool
+		expectedSample string
+	}{
+		{
+			name:   "json with stats",
+			format: "json",
+			resp: func(*testing.T) (*httpgrpc.HTTPResponse, error) {
+				return jsonQueryResponse(http.StatusOK, `{"status":"success","data":{"resultType":"vector","result":[],"stats":{"samples":{"totalQueryableSamples":870}}}}`), nil
+			},
+			expectedSample: "samples_scanned=870",
+		},
+		{
+			name:   "protobuf with stats",
+			format: "protobuf",
+			resp: func(t *testing.T) (*httpgrpc.HTTPResponse, error) {
+				return &httpgrpc.HTTPResponse{
+					Code:    http.StatusOK,
+					Headers: []*httpgrpc.Header{{Key: "Content-Type", Values: []string{tripperware.QueryResponseCortexMIMEType}}},
+					Body:    protoBody(t, 1234),
+				}, nil
+			},
+			expectedSample: "samples_scanned=1234",
+		},
+		{
+			name:   "json without stats",
+			format: "json",
+			resp: func(*testing.T) (*httpgrpc.HTTPResponse, error) {
+				return jsonQueryResponse(http.StatusOK, `{"status":"success","data":{"resultType":"vector","result":[]}}`), nil
+			},
+		},
+		{
+			name:   "4xx response",
+			format: "json",
+			resp: func(*testing.T) (*httpgrpc.HTTPResponse, error) {
+				return jsonQueryResponse(http.StatusUnprocessableEntity, `{"status":"error","errorType":"execution","error":"test user error"}`), nil
+			},
+			expectErr: true,
+		},
+		{
+			name:   "503 error",
+			format: "json",
+			resp: func(*testing.T) (*httpgrpc.HTTPResponse, error) {
+				return nil, httpgrpc.Errorf(http.StatusServiceUnavailable, "test error")
+			},
+			expectErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &frontendClient{
+				FrontendClient: NewFrontendClient(mockHTTPGRPCClient(func(context.Context, *httpgrpc.HTTPRequest, ...grpc.CallOption) (*httpgrpc.HTTPResponse, error) {
+					return tc.resp(t)
+				}), time.Second*5, "/prometheus", tc.format),
+			}
+
+			buf := &bytes.Buffer{}
+			cfg := Config{EnableQueryStats: true}
+			metrics := NewRuleEvalMetrics(cfg, prometheus.NewPedanticRegistry())
+			queryFunc := buildQueryFunc(nil, client, nil, &ruleLimits{}, "userID", cfg, metrics, log.NewLogfmtLogger(buf))
+
+			ctx := rules.NewOriginContext(user.InjectOrgID(context.Background(), "userID"), rules.RuleDetail{Name: "rule", Kind: "recording"})
+			_, err := queryFunc(ctx, "up", time.Now())
+			if tc.expectErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			logLine := buf.String()
+			require.Contains(t, logLine, `msg="query stats"`)
+			require.Contains(t, logLine, "rule=rule")
+			require.Contains(t, logLine, "cortex_ruler_query_seconds_total=")
+			require.NotContains(t, logLine, "fetched_samples_count=")
+			if tc.expectedSample == "" {
+				require.NotContains(t, logLine, "samples_scanned=")
+			} else {
+				require.Contains(t, logLine, tc.expectedSample)
+			}
 		})
 	}
 }

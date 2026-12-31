@@ -358,8 +358,8 @@ func recordAndReportRuleQueryMetrics(qf rules.QueryFunc, userID string, evalMetr
 					"fetched_chunks_bytes", queryStats.FetchedChunkBytes,
 					"fetched_data_bytes", queryStats.FetchedDataBytes,
 				)
-				logMessage = append(logMessage, queryStats.LoadExtraFields()...)
 			}
+			logMessage = append(logMessage, queryStats.LoadExtraFields()...)
 			level.Info(util_log.WithContext(ctx, logger)).Log(logMessage...)
 		}()
 

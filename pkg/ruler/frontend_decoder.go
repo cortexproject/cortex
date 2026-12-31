@@ -22,8 +22,16 @@ type JsonDecoder struct{}
 type ProtobufDecoder struct{}
 type Warnings []string
 
+type DecodedResult struct {
+	Vector                promql.Vector
+	Warnings              Warnings
+	TotalQueryableSamples int64
+	// HasStats is false when the response has no samples stats.
+	HasStats bool
+}
+
 type Decoder interface {
-	Decode(body []byte) (promql.Vector, Warnings, error)
+	Decode(body []byte) (DecodedResult, error)
 	ContentType() string
 }
 
@@ -31,43 +39,54 @@ func (j JsonDecoder) ContentType() string {
 	return "application/json"
 }
 
-func (j JsonDecoder) Decode(body []byte) (promql.Vector, Warnings, error) {
+func (j JsonDecoder) Decode(body []byte) (DecodedResult, error) {
 	var response api.Response
 
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&response); err != nil {
-		return nil, nil, err
+		return DecodedResult{}, err
 	}
 	if response.Status == statusError {
-		return nil, response.Warnings, errors.New(response.Error)
+		return DecodedResult{Warnings: response.Warnings}, errors.New(response.Error)
 	}
 	data := struct {
 		Type   model.ValueType `json:"resultType"`
 		Result json.RawMessage `json:"result"`
+		Stats  *struct {
+			Samples *struct {
+				TotalQueryableSamples int64 `json:"totalQueryableSamples"`
+			} `json:"samples"`
+		} `json:"stats,omitempty"`
 	}{}
 
 	if responseDataBytes, err := json.Marshal(response.Data); err != nil {
-		return nil, response.Warnings, err
+		return DecodedResult{Warnings: response.Warnings}, err
 	} else {
 		if err = json.Unmarshal(responseDataBytes, &data); err != nil {
-			return nil, response.Warnings, err
+			return DecodedResult{Warnings: response.Warnings}, err
 		}
+	}
+
+	var samples int64
+	hasStats := data.Stats != nil && data.Stats.Samples != nil
+	if hasStats {
+		samples = data.Stats.Samples.TotalQueryableSamples
 	}
 
 	switch data.Type {
 	case model.ValScalar:
 		var scalar model.Scalar
 		if err := json.Unmarshal(data.Result, &scalar); err != nil {
-			return nil, nil, err
+			return DecodedResult{}, err
 		}
-		return scalarToPromQLVector(scalar), response.Warnings, nil
+		return DecodedResult{Vector: scalarToPromQLVector(scalar), Warnings: response.Warnings, TotalQueryableSamples: samples, HasStats: hasStats}, nil
 	case model.ValVector:
 		var vector model.Vector
 		if err := json.Unmarshal(data.Result, &vector); err != nil {
-			return nil, nil, err
+			return DecodedResult{}, err
 		}
-		return j.vectorToPromQLVector(vector), response.Warnings, nil
+		return DecodedResult{Vector: j.vectorToPromQLVector(vector), Warnings: response.Warnings, TotalQueryableSamples: samples, HasStats: hasStats}, nil
 	default:
-		return nil, response.Warnings, errors.New("rule result is not a vector or scalar")
+		return DecodedResult{Warnings: response.Warnings}, errors.New("rule result is not a vector or scalar")
 	}
 }
 
@@ -91,15 +110,18 @@ func (p ProtobufDecoder) ContentType() string {
 	return tripperware.QueryResponseCortexMIMEType
 }
 
-func (p ProtobufDecoder) Decode(body []byte) (promql.Vector, Warnings, error) {
+func (p ProtobufDecoder) Decode(body []byte) (DecodedResult, error) {
 	resp := tripperware.PrometheusResponse{}
 	if err := resp.Unmarshal(body); err != nil {
-		return nil, nil, err
+		return DecodedResult{}, err
 	}
 
 	if resp.Status == statusError {
-		return nil, resp.Warnings, errors.New(resp.Error)
+		return DecodedResult{Warnings: resp.Warnings}, errors.New(resp.Error)
 	}
+
+	samples := resp.Data.GetStats().GetSamples().GetTotalQueryableSamples()
+	hasStats := resp.Data.GetStats().GetSamples() != nil
 
 	switch resp.Data.ResultType {
 	case "scalar":
@@ -109,18 +131,18 @@ func (p ProtobufDecoder) Decode(body []byte) (promql.Vector, Warnings, error) {
 		}{}
 
 		if err := json.Unmarshal(resp.Data.Result.GetRawBytes(), &data); err != nil {
-			return nil, nil, err
+			return DecodedResult{}, err
 		}
 
 		var s model.Scalar
 		if err := json.Unmarshal(data.Result, &s); err != nil {
-			return nil, nil, err
+			return DecodedResult{}, err
 		}
-		return scalarToPromQLVector(s), resp.Warnings, nil
+		return DecodedResult{Vector: scalarToPromQLVector(s), Warnings: resp.Warnings, TotalQueryableSamples: samples, HasStats: hasStats}, nil
 	case "vector":
-		return p.vectorToPromQLVector(resp.Data.Result.GetVector()), resp.Warnings, nil
+		return DecodedResult{Vector: p.vectorToPromQLVector(resp.Data.Result.GetVector()), Warnings: resp.Warnings, TotalQueryableSamples: samples, HasStats: hasStats}, nil
 	default:
-		return nil, resp.Warnings, errors.New("rule result is not a vector or scalar")
+		return DecodedResult{Warnings: resp.Warnings}, errors.New("rule result is not a vector or scalar")
 	}
 }
 

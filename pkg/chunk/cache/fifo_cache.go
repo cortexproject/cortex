@@ -41,8 +41,18 @@ func (cfg *FifoCacheConfig) RegisterFlagsWithPrefix(prefix, description string, 
 }
 
 func (cfg *FifoCacheConfig) Validate() error {
-	_, err := parsebytes(cfg.MaxSizeBytes)
-	return err
+	if _, err := parsebytes(cfg.MaxSizeBytes); err != nil {
+		return err
+	}
+	// A negative item limit disables the eviction check in put(), so the
+	// cache would grow without bound instead of being capped.
+	if cfg.MaxSizeItems < 0 {
+		return errors.Errorf("invalid FifoCache config: max_size_items must not be negative, got %d", cfg.MaxSizeItems)
+	}
+	if cfg.Validity < 0 {
+		return errors.Errorf("invalid FifoCache config: validity must not be negative, got %s", cfg.Validity)
+	}
+	return nil
 }
 
 func parsebytes(s string) (uint64, error) {

@@ -506,16 +506,44 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 	// again, we have to hide it using a type indirection.  See prometheus/config.
 
 	// During startup we won't have a default value so we don't want to overwrite them
-	if defaultLimits != nil {
-		*l = *defaultLimits
-		// Make copy of default limits. Otherwise unmarshalling would modify map in default limits.
-		l.copyNotificationIntegrationLimits(defaultLimits.NotificationRateLimitPerIntegration)
-	}
+	l.resetTo(defaultLimits)
 	type plain Limits
 	if err := unmarshal((*plain)(l)); err != nil {
 		return err
 	}
 
+	return l.afterUnmarshal()
+}
+
+// UnmarshalLimitsWithBase decodes a single tenant's limits with unmarshal, the
+// callback a yaml.Unmarshaler receives, starting from a copy of base instead of
+// the global defaults used by UnmarshalYAML. Fields that are not set keep the
+// value from base, exactly as UnmarshalYAML keeps the value from the defaults.
+func UnmarshalLimitsWithBase(unmarshal func(any) error, base *Limits) (*Limits, error) {
+	l := &Limits{}
+	l.resetTo(base)
+	type plain Limits
+	if err := unmarshal((*plain)(l)); err != nil {
+		return nil, err
+	}
+	if err := l.afterUnmarshal(); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// resetTo sets l to a copy of base. A nil base leaves l unchanged.
+func (l *Limits) resetTo(base *Limits) {
+	if base == nil {
+		return
+	}
+	*l = *base
+	// Make copy of the base map. Otherwise unmarshalling would modify the map in base.
+	l.copyNotificationIntegrationLimits(base.NotificationRateLimitPerIntegration)
+}
+
+// afterUnmarshal computes derived fields and validates them after l has been decoded.
+func (l *Limits) afterUnmarshal() error {
 	if err := l.compileQueryAttributeRegex(); err != nil {
 		return err
 	}
@@ -524,11 +552,7 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 
-	if err := l.ActiveSeriesTrackers.Validate(); err != nil {
-		return err
-	}
-
-	return nil
+	return l.ActiveSeriesTrackers.Validate()
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface.
@@ -536,11 +560,7 @@ func (l *Limits) UnmarshalJSON(data []byte) error {
 	// Like the YAML method above, we want to set l to the defaults and then overwrite
 	// it with the input. We prevent an infinite loop of calling UnmarshalJSON by hiding
 	// behind type indirection.
-	if defaultLimits != nil {
-		*l = *defaultLimits
-		// Make copy of default limits. Otherwise unmarshalling would modify map in default limits.
-		l.copyNotificationIntegrationLimits(defaultLimits.NotificationRateLimitPerIntegration)
-	}
+	l.resetTo(defaultLimits)
 
 	type plain Limits
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -550,19 +570,7 @@ func (l *Limits) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	if err := l.compileQueryAttributeRegex(); err != nil {
-		return err
-	}
-
-	if err := l.calculateMaxSeriesPerLabelSetId(); err != nil {
-		return err
-	}
-
-	if err := l.ActiveSeriesTrackers.Validate(); err != nil {
-		return err
-	}
-
-	return nil
+	return l.afterUnmarshal()
 }
 
 func (l *Limits) calculateMaxSeriesPerLabelSetId() error {
@@ -709,8 +717,9 @@ type TenantLimits interface {
 // Overrides periodically fetch a set of per-user overrides, and provides convenience
 // functions for fetching the correct value.
 type Overrides struct {
-	defaultLimits *Limits
-	tenantLimits  TenantLimits
+	defaultLimits   *Limits
+	tenantLimits    TenantLimits
+	defaultTenantID string
 }
 
 // NewOverrides makes a new Overrides.
@@ -718,6 +727,20 @@ func NewOverrides(defaults Limits, tenantLimits TenantLimits) *Overrides {
 	return &Overrides{
 		tenantLimits:  tenantLimits,
 		defaultLimits: &defaults,
+	}
+}
+
+// NewOverridesWithDefaultTenantID creates Overrides with a synthetic default tenant ID.
+// When a tenant has no per-tenant override and defaultTenantID is non-empty,
+// the overrides for defaultTenantID are used before falling back to CLI flag defaults.
+// Per-tenant overrides inherit the unset fields from defaultTenantID when the
+// runtime config is loaded, so tenantLimits is expected to already be layered.
+// This is an experimental feature.
+func NewOverridesWithDefaultTenantID(defaults Limits, tenantLimits TenantLimits, defaultTenantID string) *Overrides {
+	return &Overrides{
+		tenantLimits:    tenantLimits,
+		defaultLimits:   &defaults,
+		defaultTenantID: defaultTenantID,
 	}
 }
 
@@ -1315,6 +1338,12 @@ func (o *Overrides) GetOverridesForUser(userID string) *Limits {
 		l := o.tenantLimits.ByUserID(userID)
 		if l != nil {
 			return l
+		}
+		if o.defaultTenantID != "" && userID != o.defaultTenantID {
+			l = o.tenantLimits.ByUserID(o.defaultTenantID)
+			if l != nil {
+				return l
+			}
 		}
 	}
 	return o.defaultLimits

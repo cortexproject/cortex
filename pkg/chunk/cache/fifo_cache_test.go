@@ -321,3 +321,14 @@ func TestBytesParsing(t *testing.T) {
 		assert.Equal(t, test.expected, output)
 	}
 }
+
+func TestFifoCacheConfigValidateRejectsNegativeValues(t *testing.T) {
+	for _, cfg := range []FifoCacheConfig{
+		{MaxSizeItems: -1},
+		{MaxSizeItems: 10, Validity: -time.Second},
+	} {
+		require.Error(t, cfg.Validate())
+	}
+	require.NoError(t, (&FifoCacheConfig{MaxSizeItems: 10, Validity: time.Minute}).Validate())
+	require.NoError(t, (&FifoCacheConfig{}).Validate())
+}

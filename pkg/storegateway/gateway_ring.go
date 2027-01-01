@@ -64,6 +64,10 @@ type RingConfig struct {
 	HeartbeatPeriod                 time.Duration `yaml:"heartbeat_period"`
 	HeartbeatTimeout                time.Duration `yaml:"heartbeat_timeout"`
 	ReplicationFactor               int           `yaml:"replication_factor"`
+	RecentMaxAge                    time.Duration `yaml:"recent_max_age"`
+	RecentReplicationFactor         int           `yaml:"recent_replication_factor"`
+	MidMaxAge                       time.Duration `yaml:"mid_max_age"`
+	MidReplicationFactor            int           `yaml:"mid_replication_factor"`
 	TokensFilePath                  string        `yaml:"tokens_file_path"`
 	ZoneAwarenessEnabled            bool          `yaml:"zone_awareness_enabled"`
 	KeepInstanceInTheRingOnShutdown bool          `yaml:"keep_instance_in_the_ring_on_shutdown"`
@@ -104,6 +108,10 @@ func (cfg *RingConfig) RegisterFlags(f *flag.FlagSet) {
 	f.DurationVar(&cfg.HeartbeatPeriod, ringFlagsPrefix+"heartbeat-period", 15*time.Second, "Period at which to heartbeat to the ring. 0 = disabled.")
 	f.DurationVar(&cfg.HeartbeatTimeout, ringFlagsPrefix+"heartbeat-timeout", time.Minute, "The heartbeat timeout after which store gateways are considered unhealthy within the ring. 0 = never (timeout disabled)."+sharedOptionWithQuerier)
 	f.IntVar(&cfg.ReplicationFactor, ringFlagsPrefix+"replication-factor", 3, "The replication factor to use when sharding blocks."+sharedOptionWithQuerier)
+	f.DurationVar(&cfg.RecentMaxAge, ringFlagsPrefix+"recent-max-age", 0, "Blocks whose most recent sample is younger than this are replicated with -"+ringFlagsPrefix+"recent-replication-factor instead of -"+ringFlagsPrefix+"replication-factor. 0 to disable."+sharedOptionWithQuerier)
+	f.IntVar(&cfg.RecentReplicationFactor, ringFlagsPrefix+"recent-replication-factor", 0, "The replication factor to use for blocks younger than -"+ringFlagsPrefix+"recent-max-age."+sharedOptionWithQuerier)
+	f.DurationVar(&cfg.MidMaxAge, ringFlagsPrefix+"mid-max-age", 0, "Blocks whose most recent sample is younger than this, and that are not covered by -"+ringFlagsPrefix+"recent-max-age, are replicated with -"+ringFlagsPrefix+"mid-replication-factor instead of -"+ringFlagsPrefix+"replication-factor. Must be greater than -"+ringFlagsPrefix+"recent-max-age when both are set. 0 to disable."+sharedOptionWithQuerier)
+	f.IntVar(&cfg.MidReplicationFactor, ringFlagsPrefix+"mid-replication-factor", 0, "The replication factor to use for blocks younger than -"+ringFlagsPrefix+"mid-max-age."+sharedOptionWithQuerier)
 	f.StringVar(&cfg.TokensFilePath, ringFlagsPrefix+"tokens-file-path", "", "File path where tokens are stored. If empty, tokens are not stored at shutdown and restored at startup.")
 	f.BoolVar(&cfg.ZoneAwarenessEnabled, ringFlagsPrefix+"zone-awareness-enabled", false, "True to enable zone-awareness and replicate blocks across different availability zones.")
 	f.BoolVar(&cfg.KeepInstanceInTheRingOnShutdown, ringFlagsPrefix+"keep-instance-in-the-ring-on-shutdown", false, "True to keep the store gateway instance in the ring when it shuts down. The instance will then be auto-forgotten from the ring after 10*heartbeat_timeout.")
@@ -143,6 +151,16 @@ func (cfg *RingConfig) ToRingConfig() ring.Config {
 	rc.DetailedMetricsEnabled = cfg.DetailedMetricsEnabled
 
 	return rc
+}
+
+// ToReplicationFactorTiers returns the age-based replication factor tiers.
+func (cfg *RingConfig) ToReplicationFactorTiers() ReplicationFactorTiers {
+	return ReplicationFactorTiers{
+		RecentMaxAge:            cfg.RecentMaxAge,
+		RecentReplicationFactor: cfg.RecentReplicationFactor,
+		MidMaxAge:               cfg.MidMaxAge,
+		MidReplicationFactor:    cfg.MidReplicationFactor,
+	}
 }
 
 func (cfg *RingConfig) ToLifecyclerConfig(logger log.Logger) (ring.BasicLifecyclerConfig, error) {
